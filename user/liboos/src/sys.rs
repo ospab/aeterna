@@ -53,6 +53,7 @@ pub mod nr {
     pub const AUDIO_QUEUED: u64 = 273;
     pub const AUDIO_CLOSE: u64 = 274;
     pub const AUDIO_VOLUME: u64 = 275;
+    pub const OSTP_CTL: u64 = 280;
 }
 
 /// Kernel error codes (negated in RAX).
@@ -101,5 +102,21 @@ pub unsafe fn syscall3(n: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     let r: i64;
     core::arch::asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a1, in("rsi") a2,
         in("rdx") a3, out("rcx") _, out("r11") _, options(nostack));
+    r
+}
+
+#[inline(always)]
+pub unsafe fn syscall4(n: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    let r: i64;
+    core::arch::asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a1, in("rsi") a2,
+        in("rdx") a3, in("r10") a4, out("rcx") _, out("r11") _, options(nostack));
+    r
+}
+
+#[inline(always)]
+pub unsafe fn syscall5(n: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let r: i64;
+    core::arch::asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a1, in("rsi") a2,
+        in("rdx") a3, in("r10") a4, in("r8") a5, out("rcx") _, out("r11") _, options(nostack));
     r
 }

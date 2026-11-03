@@ -69,6 +69,7 @@ pub struct PlumShell {
     /// Saved values for `local` (one frame per active function call)
     pub locals: Vec<Vec<(String, Option<String>)>>,
     pub expanding_aliases: Vec<String>,
+    pub background: bool,
 }
 
 static mut SHELL: Option<PlumShell> = None;
@@ -93,6 +94,7 @@ pub fn shell() -> &'static mut PlumShell {
                 script_depth: 0,
                 locals: Vec::new(),
                 expanding_aliases: Vec::new(),
+                background: false,
             };
             for (k, v) in [
                 ("HOME", "/home/live"),

@@ -74,8 +74,11 @@ fn run_inner(n: &Node) -> i32 {
             run_node(b)
         }
         Node::Background(inner) => {
-            io::note("plum: background jobs are not supported yet; running in the foreground\n");
-            run_node(inner)
+            let prev = shell().background;
+            shell().background = true;
+            let st = run_node(inner);
+            shell().background = prev;
+            st
         }
         Node::If { branches, else_body } => {
             for (cond, body) in branches {
@@ -516,13 +519,18 @@ pub fn run_argv(argv: &[String]) -> i32 {
         return st;
     }
 
-    // 3. axon coreutils
+    // 3. program on $PATH (ELF executables installed via tomato / userland packages)
+    if let Some(path) = find_in_path(name) {
+        return exec_file(name, &path, args);
+    }
+
+    // 4. axon coreutils
     io::begin_command();
     if crate::userspace::axon::run(name, args) {
         return io::end_command();
     }
 
-    // 4. path to a script
+    // 5. path to a script
     if name.contains('/') {
         let path = super::resolve_path(name);
         return match crate::fs::stat(&path) {
@@ -542,7 +550,7 @@ pub fn run_argv(argv: &[String]) -> i32 {
         };
     }
 
-    // 5. console commands (help, date, ...)
+    // 6. console commands (help, date, ...)
     if super::CONSOLE_COMMANDS.contains(&name) {
         if let Some(handler) = super::external_handler() {
             let mut joined = String::new();
@@ -563,11 +571,6 @@ pub fn run_argv(argv: &[String]) -> i32 {
         io::err(name);
         io::err(": built into the console; it cannot be used inside pipelines, scripts or with redirections yet\n");
         return 126;
-    }
-
-    // 6. program on $PATH (ELF executables are run as ring-3 processes)
-    if let Some(path) = find_in_path(name) {
-        return exec_file(name, &path, args);
     }
 
     io::err("plum: ");
@@ -610,7 +613,7 @@ fn run_elf(name: &str, image: &[u8], args: &[String]) -> i32 {
     argv.push(name);
     for a in args { argv.push(a.as_str()); }
     let prog = name.rsplit('/').next().unwrap_or(name);
-    let caps = alloc::vec![Capability::Serial, Capability::FsRead, Capability::FsWrite, Capability::Framebuf];
+    let caps = alloc::vec![Capability::Serial, Capability::FsRead, Capability::FsWrite, Capability::Framebuf, Capability::Net];
     let pid = match crate::core::elf::spawn(prog, image, &argv, caps) {
         Ok(pid) => pid,
         Err(e) => {
@@ -622,6 +625,10 @@ fn run_elf(name: &str, image: &[u8], args: &[String]) -> i32 {
             return 126;
         }
     };
+    if shell().background {
+        io::out(&alloc::format!("[1] {}\n", pid));
+        return 0;
+    }
     // Wait; Ctrl+C (flagged by the keyboard IRQ) kills the process.
     let mut killed = false;
     while scheduler::task_alive(pid) {

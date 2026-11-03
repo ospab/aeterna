@@ -24,6 +24,7 @@ pub mod mem;
 pub mod hw;
 pub mod screen;
 pub mod audio;
+pub mod ostp;
 mod heap;
 mod rt;
 

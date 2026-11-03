@@ -19,6 +19,7 @@ extern crate alloc;
 pub mod audio;
 pub mod drv;
 pub mod objects;
+pub mod ostp;
 pub mod screen;
 
 /// Syscall numbers for AETERNA microkernel
@@ -80,6 +81,9 @@ pub enum SyscallNumber {
     /// Kernel objects, IPC, memory regions, interrupts, I/O ports: 200..=253,
     /// see docs/en/syscall-abi.md (dispatched from DISPATCH_TABLE).
     HandleClose = 200,
+
+    /// OSTP control: tunnel setup, ping, status, dns, proxy
+    OstpCtl = 280,
 }
 
 /// Syscall result codes
@@ -189,6 +193,8 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (273, |a| audio::audio_queued(a.arg1)),
     (274, |a| audio::audio_close(a.arg1)),
     (275, |a| audio::audio_volume(a.arg1, a.arg2)),
+    // OSTP control (tunnel, status, ping, dns, proxy)
+    (280, |a| ostp::ostp_ctl(a.arg1, a.arg2, a.arg3, a.arg4, a.arg5)),
     // Kernel objects and handles (docs/en/syscall-abi.md)
     (200, |a| objects::handle_close(a.arg1)),
     (201, |a| objects::handle_dup(a.arg1, a.arg2)),

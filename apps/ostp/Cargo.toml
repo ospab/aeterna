@@ -1,0 +1,10 @@
+[package]
+name = "ostp"
+description = "OSTP tunnel client: CLI, subscriptions and proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+liboos = { path = "../../user/liboos" }
+ostp-core = { path = "../../../ostp-nostd/ostp-core", default-features = false }

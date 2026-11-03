@@ -102,12 +102,16 @@ fn link_label(l: &ShareLink) -> String {
 }
 
 fn params_for(l: &ShareLink) -> Result<ConnParams, String> {
-    if l.tls {
-        return Err("this link uses TLS (type=tls / tls=1): only the udp and uot (plain TCP) transports are supported".to_string());
-    }
     let ip = crate::net::resolver::resolve_host(&l.host)
         .map_err(|e| format!("cannot resolve {}: {}", l.host, e.as_str()))?;
-    Ok(ConnParams { ip, port: l.port, key: l.key.clone(), tcp: l.transport == LinkTransport::Uot })
+    Ok(ConnParams {
+        ip,
+        port: l.port,
+        key: l.key.clone(),
+        tcp: l.transport == LinkTransport::Uot || l.tls,
+        tls: l.tls,
+        sni: l.sni.clone().unwrap_or_else(|| l.host.clone()),
+    })
 }
 
 // ─── Subscription ────────────────────────────────────────────────────────────
@@ -223,12 +227,11 @@ fn list() {
         let mark = if i == c.selected { '*' } else { ' ' };
         match l {
             Ok(l) => io::out(&format!(
-                "{} [{}] {}  ({}{})\n",
+                "{} [{}] {}  ({})\n",
                 mark,
                 i + 1,
                 link_label(l),
                 if l.tls { "tls" } else { l.transport.as_str() },
-                if l.tls { ", unsupported" } else { "" }
             )),
             Err(e) => io::out(&format!("{} [{}] invalid link: {}\n", mark, i + 1, e)),
         }
@@ -272,7 +275,7 @@ fn check() {
     io::out(&format!("  Server: {}\n", cur.server()));
     let k: String = cur.key.chars().take(8).collect();
     io::out(&format!("  Key: {}...\n", k));
-    io::out(&format!("  Transport: {}{}\n", cur.transport.as_str(), if cur.tls { " + tls (not supported in AETERNA)" } else { "" }));
+    io::out(&format!("  Transport: {}{}\n", cur.transport.as_str(), if cur.tls { " + tls" } else { "" }));
     io::out(&format!("  Servers: {} (selected {})\n", c.links.len(), c.selected + 1));
     match &c.subscription {
         Some(u) => io::out(&format!("  Subscription: {} (refresh every {} h)\n", u, c.interval_h)),
@@ -366,7 +369,7 @@ fn connect(args: Vec<&str>) {
                 None => (*hp, DEFAULT_PORT),
             };
             crate::net::resolver::resolve_host(h)
-                .map(|ip| ConnParams { ip, port: p, key: key.to_string(), tcp: false })
+                .map(|ip| ConnParams { ip, port: p, key: key.to_string(), tcp: false, tls: false, sni: String::new() })
                 .map_err(|e| format!("cannot resolve {}: {}", h, e.as_str()))
         }
         _ => {

@@ -135,6 +135,9 @@ pub struct ConnParams {
     pub key: String,
     /// UoT (OSTP over plain TCP) instead of UDP.
     pub tcp: bool,
+    /// OSTP over TLS 1.2
+    pub tls: bool,
+    pub sni: String,
 }
 
 static PARAMS: Mutex<Option<ConnParams>> = Mutex::new(None);
@@ -162,6 +165,7 @@ pub fn recent_events() -> Vec<String> {
 enum Transport {
     Udp { local_port: u16 },
     Tcp { conn: usize, acc: Vec<u8> },
+    Tls { conn: crate::net::tls::handshake::TlsConn, acc: Vec<u8> },
 }
 
 struct Tunnel {
@@ -224,7 +228,11 @@ pub fn status() -> Option<Status> {
     let now = crate::time::monotonic_ns();
     Some(Status {
         server: format!("{}:{}", fmt_ip(t.server_ip), t.server_port),
-        transport: if matches!(t.tr, Transport::Tcp { .. }) { "uot (tcp)" } else { "udp" },
+        transport: match &t.tr {
+            Transport::Tls { .. } => "tls (tcp)",
+            Transport::Tcp { .. } => "uot (tcp)",
+            Transport::Udp { .. } => "udp",
+        },
         state,
         uptime_ms: now.saturating_sub(t.started_ns) / 1_000_000,
         tx_dgrams: t.tx_dgrams,
@@ -241,7 +249,7 @@ impl Tunnel {
     fn send(&mut self, frame: &[u8]) {
         self.tx_dgrams += 1;
         self.tx_bytes += frame.len() as u64;
-        match &self.tr {
+        match &mut self.tr {
             Transport::Udp { local_port } => {
                 crate::net::udp::send_udp(self.server_ip, *local_port, self.server_port, frame)
             }
@@ -267,6 +275,14 @@ impl Tunnel {
                             return;
                         }
                     }
+                }
+            }
+            Transport::Tls { conn, .. } => {
+                let mut buf = Vec::with_capacity(2 + frame.len());
+                buf.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+                buf.extend_from_slice(frame);
+                if conn.send(&buf).is_err() {
+                    self.broken = true;
                 }
             }
         }
@@ -322,6 +338,27 @@ impl Tunnel {
                             self.broken = true;
                             break;
                         }
+                    }
+                }
+                while acc.len() >= 2 {
+                    let len = u16::from_be_bytes([acc[0], acc[1]]) as usize;
+                    if acc.len() < 2 + len {
+                        break;
+                    }
+                    out.push(acc[2..2 + len].to_vec());
+                    acc.drain(..2 + len);
+                }
+            }
+            Transport::Tls { conn, acc } => {
+                let mut buf = [0u8; 2048];
+                loop {
+                    match conn.recv(&mut buf, 1) {
+                        Ok(0) => {
+                            self.broken = true;
+                            break;
+                        }
+                        Ok(n) => acc.extend_from_slice(&buf[..n]),
+                        Err(_) => break,
                     }
                 }
                 while acc.len() >= 2 {
@@ -439,8 +476,8 @@ fn establish(p: &ConnParams) -> Result<(Tunnel, u64), String> {
         max_padding: MTU.saturating_sub(48).max(256),
     })
     .map_err(|e| e.to_string())?;
-    // UoT rides TCP: no timer-driven resends (TCP over TCP).
-    machine.set_reliable_carrier(p.tcp);
+    // UoT rides TCP or TLS: no timer-driven resends (TCP over TCP).
+    machine.set_reliable_carrier(p.tcp || p.tls);
 
     // ARP-warm the path so the first datagram is not lost to resolution.
     let (our, mask, gw) = unsafe { (crate::net::OUR_IP, crate::net::SUBNET_MASK, crate::net::GATEWAY_IP) };
@@ -458,7 +495,12 @@ fn establish(p: &ConnParams) -> Result<(Tunnel, u64), String> {
         }
     }
 
-    let tr = if p.tcp {
+    let tr = if p.tls {
+        let sni = if p.sni.is_empty() { fmt_ip(p.ip) } else { p.sni.clone() };
+        let tls = crate::net::tls::connect(p.ip, p.port, &sni)
+            .map_err(|e| format!("TLS connect failed: {}", e))?;
+        Transport::Tls { conn: tls, acc: Vec::new() }
+    } else if p.tcp {
         let conn = crate::net::tcp::tcp_connect(p.ip, p.port)
             .map_err(|_| "TCP connect failed (refused, unreachable or timed out)".to_string())?;
         Transport::Tcp { conn, acc: Vec::new() }
@@ -488,10 +530,10 @@ fn establish(p: &ConnParams) -> Result<(Tunnel, u64), String> {
     };
 
     let fail = |t: &mut Tunnel, msg: &str| -> Result<(Tunnel, u64), String> {
-        if let Transport::Tcp { conn, .. } = &t.tr {
-            crate::net::tcp::tcp_close(*conn);
-        } else {
-            LOCAL_PORT.store(0, Ordering::Relaxed);
+        match &mut t.tr {
+            Transport::Tcp { conn, .. } => crate::net::tcp::tcp_close(*conn),
+            Transport::Tls { conn, .. } => conn.close(),
+            Transport::Udp { .. } => LOCAL_PORT.store(0, Ordering::Relaxed),
         }
         Err(msg.to_string())
     };
@@ -501,7 +543,7 @@ fn establish(p: &ConnParams) -> Result<(Tunnel, u64), String> {
         _ => return fail(&mut t, "protocol did not emit a handshake datagram"),
     };
 
-    let (attempts, window_ns) = if p.tcp { (1, 8_000_000_000u64) } else { (6, 800_000_000u64) };
+    let (attempts, window_ns) = if p.tcp || p.tls { (1, 8_000_000_000u64) } else { (6, 800_000_000u64) };
     let start = crate::time::monotonic_ns();
     let mut established = false;
     'attempts: for _ in 0..attempts {
@@ -544,8 +586,10 @@ fn establish(p: &ConnParams) -> Result<(Tunnel, u64), String> {
 
 fn drop_tunnel(mut t: Tunnel) {
     let _ = t.event(OstpEvent::Close);
-    if let Transport::Tcp { conn, .. } = &t.tr {
-        crate::net::tcp::tcp_close(*conn);
+    match &mut t.tr {
+        Transport::Tcp { conn, .. } => crate::net::tcp::tcp_close(*conn),
+        Transport::Tls { conn, .. } => conn.close(),
+        Transport::Udp { .. } => LOCAL_PORT.store(0, Ordering::Relaxed),
     }
 }
 
