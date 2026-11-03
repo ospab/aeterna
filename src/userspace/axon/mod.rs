@@ -34,7 +34,6 @@ pub mod guidemo;
 pub mod lspci;
 pub mod net_tools;
 pub mod netstat;
-pub mod ostp;
 pub mod clip;
 pub mod display;
 pub mod ping;
@@ -109,7 +108,6 @@ pub fn run(name: &str, args: &[String]) -> bool {
         "top" => proc_tools::cmd_top(&joined()),
         "kill" => proc_tools::cmd_kill(&joined()),
         "netstat" => netstat::run(&joined()),
-        "ostp" => ostp::run(&joined()),
         "clip" => clip::run(&joined()),
         "display" => display::run(&joined()),
         "ping" => ping::run(&joined()),
@@ -142,7 +140,7 @@ pub fn command_list() -> &'static [&'static str] {
         "find", "tee", "wc", "head", "tail", "grep", "egrep", "sort", "uniq", "cut", "tr", "rev",
         "nl", "xxd", "diff", "awk", "basename", "dirname", "seq", "yes", "printf", "xargs",
         "sleep", "ps", "top", "kill", "netstat", "ping", "traceroute", "ip", "curl", "nslookup",
-        "lspci", "irqstat", "desktop", "fdisk", "lsblk", "mkfs", "mount", "fsck", "snap", "ostp", "clip", "display",
+        "lspci", "irqstat", "desktop", "fdisk", "lsblk", "mkfs", "mount", "fsck", "snap", "clip", "display",
         "verify_mem", "verify_sched", "verify_net", "verify_audio",
     ]
 }
