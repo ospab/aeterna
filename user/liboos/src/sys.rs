@@ -10,6 +10,10 @@ pub mod nr {
     pub const OPEN: u64 = 3;
     pub const CLOSE: u64 = 4;
     pub const SEEK: u64 = 5;
+    pub const MKDIR: u64 = 6;
+    pub const REMOVE: u64 = 7;
+    pub const RENAME: u64 = 8;
+    pub const STAT: u64 = 9;
     pub const YIELD: u64 = 20;
     pub const SLEEP: u64 = 21;
     pub const GETPID: u64 = 22;
@@ -47,6 +51,7 @@ pub mod nr {
     pub const SCREEN_FLUSH: u64 = 262;
     pub const KBD_MODE: u64 = 263;
     pub const KBD_EVENT: u64 = 264;
+    pub const MOUSE_POLL: u64 = 265;
     pub const CLOCK_NS: u64 = 270;
     pub const AUDIO_OPEN: u64 = 271;
     pub const AUDIO_WRITE: u64 = 272;
@@ -54,6 +59,7 @@ pub mod nr {
     pub const AUDIO_CLOSE: u64 = 274;
     pub const AUDIO_VOLUME: u64 = 275;
     pub const OSTP_CTL: u64 = 280;
+    pub const FS_READDIR: u64 = 297;
 }
 
 /// Kernel error codes (negated in RAX).

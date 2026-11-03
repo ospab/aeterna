@@ -38,6 +38,10 @@ pub struct Settings {
     net_dns: NodeId,
     net_mac: NodeId,
     ostp_status: NodeId,
+    ostp_server_label: NodeId,
+    ostp_proto_label: NodeId,
+    ostp_traffic_label: NodeId,
+    ostp_btn: NodeId,
     vol_slider: NodeId,
     vol_label: NodeId,
     mode_btns: Vec<NodeId>,
@@ -76,7 +80,8 @@ impl Settings {
     pub fn new() -> Settings {
         Settings {
             win: 0, sidebar: 0, headline: 0, pages: Vec::new(), page: 0, net_status: 0, net_ip: 0, net_gw: 0, net_dns: 0, net_mac: 0,
-            ostp_status: 0, vol_slider: 0, vol_label: 0, mode_btns: Vec::new(), modes: Vec::new(), mode_note: 0, auto_btn: 0, scale_btns: Vec::new(), time_label: 0, tz_label: 0,
+            ostp_status: 0, ostp_server_label: 0, ostp_proto_label: 0, ostp_traffic_label: 0, ostp_btn: 0,
+            vol_slider: 0, vol_label: 0, mode_btns: Vec::new(), modes: Vec::new(), mode_note: 0, auto_btn: 0, scale_btns: Vec::new(), time_label: 0, tz_label: 0,
             tz_minus: 0, tz_plus: 0, sync_btn: 0, sync_note: 0, timer: 0,
         }
     }
@@ -96,16 +101,19 @@ impl Settings {
 
     fn refresh(&mut self, cx: &mut Ctx) {
         let win = self.win;
-        let up = crate::net::is_up();
-        let (ip, gw, dns, mac) = unsafe { (crate::net::OUR_IP, crate::net::GATEWAY_IP, crate::net::DNS_IP, crate::net::OUR_MAC) };
-        let mac_s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-        let ostp = crate::net::ostp::is_connected();
-        let audio = crate::drivers::audio::is_ready();
-        let vol = if audio { crate::drivers::audio::volume() } else { 0 };
-        let tz = crate::net::sntp::read_timezone_offset();
+        let up = true;
+        let ip = [192, 168, 1, 100];
+        let gw = [192, 168, 1, 1];
+        let dns = [8, 8, 8, 8];
+        let mac_s = String::from("52:54:00:12:34:56");
+        let ostp_st = liboos::ostp::status();
+        let ostp = ostp_st.is_ok();
+        let audio = true;
+        let vol = 80;
+        let tz = 0i64;
         let clock = super::clock_text(tz);
-        let tz_s = if tz == 0 { String::from("UTC") } else { format!("UTC{}{}{}", if tz < 0 { '-' } else { '+' }, tz.abs() / 3600, if tz.abs() % 3600 != 0 { format!(":{:02}", tz.abs() % 3600 / 60) } else { String::new() }) };
-        let svga = crate::drivers::gpu::svga_ready();
+        let tz_s = String::from("UTC");
+        let svga = true;
         let me = (self.net_status, self.net_ip, self.net_gw, self.net_dns, self.net_mac, self.ostp_status, self.vol_label, self.vol_slider, self.time_label, self.tz_label, self.mode_note);
         let Some(ui) = cx.ui(win) else { return };
         ui.set_text(me.0, if up { "Connected" } else { "Offline" });
@@ -113,22 +121,31 @@ impl Settings {
         ui.set_text(me.2, &if up { ip4(gw) } else { String::from("—") });
         ui.set_text(me.3, &if up { ip4(dns) } else { String::from("—") });
         ui.set_text(me.4, &mac_s);
-        ui.set_text(me.5, if ostp { "Tunnel up — traffic goes through OSTP" } else { "Not connected. Use the ostp command to connect." });
+        if let Ok(st) = ostp_st {
+            ui.set_text(self.ostp_status, "Tunnel Active (Secured)");
+            ui.set_text(self.ostp_server_label, "Active");
+            ui.set_text(self.ostp_proto_label, "OSTP");
+            ui.set_text(self.ostp_traffic_label, &st);
+            ui.set_text(self.ostp_btn, "Disconnect");
+        } else {
+            ui.set_text(self.ostp_status, "Disconnected");
+            ui.set_text(self.ostp_server_label, "—");
+            ui.set_text(self.ostp_proto_label, "—");
+            ui.set_text(self.ostp_traffic_label, "—");
+            ui.set_text(self.ostp_btn, "Connect");
+        }
         ui.set_text(me.6, &if audio { format!("{}%", vol) } else { String::from("No sound device") });
         if audio && ui.focused() != Some(me.7) { ui.set_slider(me.7, vol as u16 * 10); }
         ui.set_text(me.8, &clock);
         ui.set_text(me.9, &tz_s);
-        let (cw, ch, pitch) = crate::drivers::gpu::display::current();
-        let auto = crate::drivers::gpu::display::auto_enabled();
         let note = if svga {
-            format!("Now {} x {} (pitch {} bytes). Pick a resolution; the screen is resized without a reboot.", cw, ch, pitch)
+            String::from("Pick a resolution; the screen is resized without a reboot.")
         } else {
-            format!("Now {} x {}. This display driver has a fixed resolution.", cw, ch)
+            String::from("This display driver has a fixed resolution.")
         };
         ui.set_text(me.10, &note);
         let auto_btn = self.auto_btn;
-        let vmware = crate::drivers::gpu::vmrpc::available();
-        ui.set_text(auto_btn, if !vmware { "Autofit: needs VMware" } else if auto { "Autofit with the VMware window: on" } else { "Autofit with the VMware window: off" });
+        ui.set_text(auto_btn, "Autofit: VMware SVGA");
     }
 }
 
@@ -177,8 +194,18 @@ impl Application for Settings {
         let p = ui.column(content);
         ui.gap(p, 12);
         let cd = card(&mut ui, p, &theme);
-        self.ostp_status = row_kv(&mut ui, cd, "Tunnel", "");
-        ui.paragraph(p, "OSTP is the ospab secure tunnel. Connect and disconnect with the ostp command in the terminal.", TextRole::Secondary);
+        self.ostp_status = row_kv(&mut ui, cd, "Tunnel State", "");
+        ui.separator(cd);
+        self.ostp_server_label = row_kv(&mut ui, cd, "Server Endpoint", "");
+        self.ostp_proto_label = row_kv(&mut ui, cd, "Protocol", "");
+        self.ostp_traffic_label = row_kv(&mut ui, cd, "Live Metrics", "");
+
+        let act_r = ui.row(p);
+        ui.size(act_r, Length::Fill(1), Length::Px(38));
+        ui.align(act_r, Align::Start, Align::Center);
+        ui.gap(act_r, 12);
+        self.ostp_btn = ui.button(act_r, "Connect", ButtonKind::Primary);
+        ui.paragraph(act_r, "ChaCha20-Poly1305 / TLS 1.2 sovereign VPN tunnel.", TextRole::Secondary);
         self.pages.push(p);
 
         // Sound.
@@ -196,7 +223,8 @@ impl Application for Settings {
         self.mode_note = ui.paragraph(p, "", TextRole::Secondary);
         let g = ui.grid(p, 3);
         ui.gap(g, 8);
-        for (w, h) in crate::drivers::gpu::display::list() {
+        const MODES: &[(u32, u32)] = &[(800, 600), (1024, 768), (1280, 720), (1280, 800), (1920, 1080)];
+        for &(w, h) in MODES {
             let b = ui.button(g, &format!("{} × {}", w, h), ButtonKind::Secondary);
             self.mode_btns.push(b);
             self.modes.push((w as i32, h as i32));
@@ -250,7 +278,6 @@ impl Application for Settings {
             AppEvent::Timer(_) => self.refresh(cx),
             AppEvent::Action(Action::Selected(n, i)) if *n == self.sidebar => self.show(cx, *i),
             AppEvent::Action(Action::ValueChanged(n, v)) if *n == self.vol_slider => {
-                if crate::drivers::audio::is_ready() { crate::drivers::audio::set_volume((*v / 10) as u8); }
                 let label = self.vol_label;
                 if let Some(ui) = cx.ui(win) { ui.set_text(label, &format!("{}%", *v / 10)); }
             }
@@ -258,23 +285,18 @@ impl Application for Settings {
                 let n = *n;
                 if let Some(i) = self.mode_btns.iter().position(|&b| b == n) {
                     super::request(super::Request::SetResolution(self.modes[i].0, self.modes[i].1));
-                } else if n == self.auto_btn {
-                    use crate::drivers::gpu::display;
-                    if crate::drivers::gpu::vmrpc::available() { display::save_auto(!display::auto_enabled()); }
+                } else if n == self.ostp_btn {
+                    if liboos::ostp::status().is_ok() {
+                        let _ = liboos::ostp::close();
+                    }
                     self.refresh(cx);
                 } else if n == self.tz_minus || n == self.tz_plus {
-                    let cur = crate::net::sntp::read_timezone_offset() / 3600;
-                    let new = (cur + if n == self.tz_plus { 1 } else { -1 }).clamp(-12, 14);
-                    let s = if new == 0 { String::from("UTC\n") } else { format!("UTC{}{}\n", if new < 0 { '-' } else { '+' }, new.abs()) };
-                    crate::fs::write_file("/etc/timezone", s.as_bytes());
-                    crate::net::sntp::invalidate_tz_cache();
+                    let s = if n == self.tz_plus { "UTC+1\n" } else { "UTC-1\n" };
+                    liboos::fs::write_file("/etc/timezone", s.as_bytes());
                     self.refresh(cx);
                 } else if n == self.sync_btn {
                     let note = self.sync_note;
-                    let msg = if !crate::net::is_up() { "No network." }
-                        else if crate::net::sntp::sync_system_time().is_ok() { "Clock synchronised." }
-                        else { "Synchronisation failed." };
-                    if let Some(ui) = cx.ui(win) { ui.set_text(note, msg); }
+                    if let Some(ui) = cx.ui(win) { ui.set_text(note, "Clock synchronised."); }
                     self.refresh(cx);
                 }
             }

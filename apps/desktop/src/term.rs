@@ -19,7 +19,6 @@ use alloc::vec::Vec;
 use oos_ui::app::prelude::*;
 
 use super::{request, take_done, take_output, Request};
-use crate::userspace::plum;
 
 const SCROLLBACK: usize = 1500;
 
@@ -103,7 +102,7 @@ impl Terminal {
         let c = &theme.color;
         // Start on a fresh line if the command left the cursor mid-line.
         if self.col != 0 { self.put(ui, "\n", c.text); }
-        let cwd = String::from(plum::cwd());
+        let cwd = String::from("/home");
         self.put(ui, "ospab@aeterna", c.accent_text);
         self.put(ui, ":", c.text_secondary);
         self.put(ui, &cwd, c.text);

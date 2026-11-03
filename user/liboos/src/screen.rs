@@ -110,6 +110,32 @@ pub fn key_event() -> Option<KeyEvent> {
     })
 }
 
+/// Unified mouse packet for relative and absolute pointers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MousePacket {
+    pub dx: i32,
+    pub dy: i32,
+    pub abs_x: u32,
+    pub abs_y: u32,
+    pub buttons: u8,
+    pub is_absolute: u8,
+    pub scroll: i8,
+    pub _pad: u8,
+    pub _reserved: u32,
+}
+
+/// Poll for mouse movement, clicks, or scroll wheel events.
+pub fn mouse_poll() -> Option<MousePacket> {
+    let mut pkt = MousePacket::default();
+    let r = unsafe { sys::syscall1(nr::MOUSE_POLL, &mut pkt as *mut MousePacket as u64) };
+    if r > 0 {
+        Some(pkt)
+    } else {
+        None
+    }
+}
+
 /// Monotonic time in nanoseconds since boot.
 pub fn clock_ns() -> u64 {
     unsafe { sys::syscall0(nr::CLOCK_NS) as u64 }

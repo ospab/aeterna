@@ -38,6 +38,14 @@ pub enum SyscallNumber {
     /// Close a file descriptor
     Close = 4,
     Seek = 5,
+    /// Create a directory (path_ptr, path_len)
+    Mkdir = 6,
+    /// Remove a file or empty directory (path_ptr, path_len)
+    Remove = 7,
+    /// Rename/move a path (from_ptr, from_len, to_ptr, to_len)
+    Rename = 8,
+    /// Stat a path (path_ptr, path_len, stat_buf)
+    Stat = 9,
     /// Send IPC message (target_pid, msg_ptr, msg_len)
     IpcSend = 10,
     /// Receive IPC message (buf_ptr, buf_len) -> (sender_pid, msg_len)
@@ -161,6 +169,10 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (3,  |a| syscall_open(a.arg1, a.arg2, a.arg3)),
     (4,  |a| syscall_close(a.arg1)),
     (5,  |a| syscall_seek(a.arg1, a.arg2, a.arg3)),
+    (6,  |a| syscall_mkdir(a.arg1, a.arg2)),
+    (7,  |a| syscall_remove(a.arg1, a.arg2)),
+    (8,  |a| syscall_rename(a.arg1, a.arg2, a.arg3, a.arg4)),
+    (9,  |a| syscall_stat(a.arg1, a.arg2, a.arg3)),
     (20, |_| syscall_yield()),
     (21, |a| screen::sleep_ms(a.arg1)),
     (22, |_| syscall_getpid()),
@@ -186,6 +198,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (262, |_| screen::screen_flush()),
     (263, |a| screen::kbd_mode(a.arg1)),
     (264, |_| screen::kbd_event()),
+    (265, |a| screen::mouse_poll(a.arg1)),
     (270, |_| screen::clock_ns()),
     // Sound streams (docs/en/syscall-abi.md, "Audio")
     (271, |a| audio::audio_open(a.arg1, a.arg2)),
@@ -606,6 +619,56 @@ fn syscall_seek(fd: u64, offset: u64, whence: u64) -> i64 {
 /// sys_close(fd) — close a file descriptor.
 fn syscall_close(fd: u64) -> i64 {
     crate::fs::sys_close(fd as usize)
+}
+
+fn syscall_mkdir(path_ptr: u64, path_len: u64) -> i64 {
+    if !can_fs_write() { return SyscallError::PermissionDenied as i64; }
+    let path = match crate::mm::usercopy::read_user_str(path_ptr, path_len as usize, 256) {
+        Ok(p) => p,
+        Err(e) => return SyscallError::from(e) as i64,
+    };
+    if crate::fs::mkdir(&path) { 0 } else { SyscallError::InvalidArgument as i64 }
+}
+
+fn syscall_remove(path_ptr: u64, path_len: u64) -> i64 {
+    if !can_fs_write() { return SyscallError::PermissionDenied as i64; }
+    let path = match crate::mm::usercopy::read_user_str(path_ptr, path_len as usize, 256) {
+        Ok(p) => p,
+        Err(e) => return SyscallError::from(e) as i64,
+    };
+    if crate::fs::remove(&path) { 0 } else { SyscallError::NotFound as i64 }
+}
+
+fn syscall_rename(from_ptr: u64, from_len: u64, to_ptr: u64, to_len: u64) -> i64 {
+    if !can_fs_write() { return SyscallError::PermissionDenied as i64; }
+    let from = match crate::mm::usercopy::read_user_str(from_ptr, from_len as usize, 256) {
+        Ok(p) => p,
+        Err(e) => return SyscallError::from(e) as i64,
+    };
+    let to = match crate::mm::usercopy::read_user_str(to_ptr, to_len as usize, 256) {
+        Ok(p) => p,
+        Err(e) => return SyscallError::from(e) as i64,
+    };
+    if crate::fs::rename(&from, &to) { 0 } else { SyscallError::InvalidArgument as i64 }
+}
+
+fn syscall_stat(path_ptr: u64, path_len: u64, buf_ptr: u64) -> i64 {
+    if !can_fs_read() { return SyscallError::PermissionDenied as i64; }
+    let path = match crate::mm::usercopy::read_user_str(path_ptr, path_len as usize, 256) {
+        Ok(p) => p,
+        Err(e) => return SyscallError::from(e) as i64,
+    };
+    let st = match crate::fs::stat(&path) {
+        Some(s) => s,
+        None => return SyscallError::NotFound as i64,
+    };
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&(st.size as u64).to_le_bytes());
+    out[8] = if st.node_type == crate::fs::NodeType::Directory { 1 } else { 0 };
+    if let Err(e) = crate::mm::usercopy::copy_to_user(buf_ptr, &out) {
+        return SyscallError::from(e) as i64;
+    }
+    0
 }
 
 fn syscall_yield() -> i64 {

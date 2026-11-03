@@ -1042,6 +1042,31 @@ pub fn install_package_bytes(data: &[u8], source: &str) -> bool {
     install_blob(data, source, false)
 }
 
+fn render_progress_bar(_pkg: &str, current: usize, total: usize, item: &str) {
+    let width = 24;
+    let pct = if total > 0 { (current * 100) / total } else { 100 };
+    let filled = if total > 0 { (current * width) / total } else { width };
+    let mut bar = alloc::string::String::with_capacity(32);
+    bar.push('[');
+    for i in 0..width {
+        if i < filled {
+            bar.push('=');
+        } else if i == filled && current < total {
+            bar.push('>');
+        } else {
+            bar.push('.');
+        }
+    }
+    bar.push(']');
+    let display_item = if item.len() > 32 {
+        &item[item.len() - 32..]
+    } else {
+        item
+    };
+    let line = alloc::format!("\r{:>3}% {} ({}/{}) {:<32}", pct, bar, current, total, display_item);
+    io::out(&line);
+}
+
 /// Verify the package's own checksum and extract it. `source` is recorded as `installed_from`.
 /// `trusted` is true only for packages that came through the signed index (size and SHA-256
 /// checked); a `kind=system` package is refused otherwise.
@@ -1146,8 +1171,12 @@ fn install_blob(data: &[u8], source: &str, trusted: bool) -> bool {
             }
         }
     }
+    let total = entries.len();
+    io::out(&alloc::format!(":: Installing {} {} ({} file(s))...\n", hdr.name, hdr.pkg_version, total));
+    render_progress_bar(&hdr.name, 0, total, "preparing");
     let mut n = 0;
     for (p, d) in &entries {
+        render_progress_bar(&hdr.name, n, total, p);
         if let Some(slash) = p.rfind('/') {
             // Every missing parent, outermost first (driver packages go to /usr/lib/drivers/<name>/).
             let mut at = 0;
@@ -1159,7 +1188,7 @@ fn install_blob(data: &[u8], source: &str, trusted: bool) -> bool {
             }
         }
         if !crate::fs::write_file(p, d) {
-            io::err("tomato: failed to write ");
+            io::err("\ntomato: failed to write ");
             io::err(p);
             io::err("\n");
             continue;
@@ -1168,9 +1197,12 @@ fn install_blob(data: &[u8], source: &str, trusted: bool) -> bool {
         rec.push_str(p);
         rec.push('\n');
         n += 1;
+        render_progress_bar(&hdr.name, n, total, p);
     }
+    render_progress_bar(&hdr.name, total, total, "completed");
+    io::out("\n");
     crate::fs::write_file(&record_path(&hdr.name), rec.as_bytes());
-    io::out(&alloc::format!("installed {} {} ({} file(s))\n", hdr.name, hdr.pkg_version, n));
+    io::out_c(&alloc::format!("installed {} {} ({} file(s))\n", hdr.name, hdr.pkg_version, n), io::FG_OK);
     true
 }
 

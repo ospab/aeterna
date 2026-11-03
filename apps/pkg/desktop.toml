@@ -1,0 +1,9 @@
+name = "desktop"
+version = "0.1.0"
+description = "ospab.os desktop environment and GUI applications (oos-ui)"
+arch = "x86_64"
+depends = []
+
+[[files]]
+src = "../target/x86_64-unknown-oos/release/desktop"
+dest = "/usr/bin/desktop"

@@ -132,6 +132,84 @@ pub fn kbd_event() -> i64 {
     crate::arch::x86_64::keyboard::raw_event()
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MousePacket {
+    pub dx: i32,
+    pub dy: i32,
+    pub abs_x: u32,
+    pub abs_y: u32,
+    pub buttons: u8,
+    pub is_absolute: u8,
+    pub scroll: i8,
+    pub _pad: u8,
+    pub _reserved: u32,
+}
+
+static LAST_BUTTONS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// 265: poll for mouse movement, buttons and scroll wheel.
+/// Returns 1 if a packet was written to `ptr`, 0 if no event, negative on error.
+pub fn mouse_poll(ptr: u64) -> i64 {
+    check_interrupt();
+    if crate::arch::x86_64::framebuffer::screen_owner() != scheduler::current_pid() {
+        return E::PermissionDenied as i64;
+    }
+    if !usercopy::range_ok(ptr, core::mem::size_of::<MousePacket>()) {
+        return E::BadAddress as i64;
+    }
+
+    if crate::drivers::gpu::is_absolute() {
+        if let Some(ev) = crate::drivers::gpu::mouse_poll() {
+            let pkt = MousePacket {
+                dx: 0,
+                dy: 0,
+                abs_x: ev.x,
+                abs_y: ev.y,
+                buttons: ev.buttons,
+                is_absolute: 1,
+                scroll: ev.scroll,
+                _pad: 0,
+                _reserved: 0,
+            };
+            LAST_BUTTONS.store(ev.buttons, core::sync::atomic::Ordering::Relaxed);
+            let slice = unsafe {
+                core::slice::from_raw_parts(&pkt as *const MousePacket as *const u8, core::mem::size_of::<MousePacket>())
+            };
+            if let Err(e) = usercopy::copy_to_user(ptr, slice) {
+                return E::from(e) as i64;
+            }
+            return 1;
+        }
+        let _ = crate::arch::x86_64::mouse::poll();
+        return 0;
+    }
+
+    let (dx, dy, b) = crate::arch::x86_64::mouse::poll();
+    let old_b = LAST_BUTTONS.swap(b, core::sync::atomic::Ordering::Relaxed);
+    if dx != 0 || dy != 0 || b != old_b {
+        let pkt = MousePacket {
+            dx,
+            dy,
+            abs_x: 0,
+            abs_y: 0,
+            buttons: b,
+            is_absolute: 0,
+            scroll: 0,
+            _pad: 0,
+            _reserved: 0,
+        };
+        let slice = unsafe {
+            core::slice::from_raw_parts(&pkt as *const MousePacket as *const u8, core::mem::size_of::<MousePacket>())
+        };
+        if let Err(e) = usercopy::copy_to_user(ptr, slice) {
+            return E::from(e) as i64;
+        }
+        return 1;
+    }
+    0
+}
+
 /// 270
 pub fn clock_ns() -> i64 {
     crate::time::monotonic_ns() as i64

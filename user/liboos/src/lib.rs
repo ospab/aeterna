@@ -25,6 +25,7 @@ pub mod hw;
 pub mod screen;
 pub mod audio;
 pub mod ostp;
+pub mod fs;
 mod heap;
 mod rt;
 
