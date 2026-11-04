@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 ospab
-//! desktop — the ospab.os desktop session (oos-ui) running in Ring 3.
+//! desktop — the ospab.os desktop environment and GUI applications (oos-ui) running in Ring 3.
 #![no_std]
 #![no_main]
+#![allow(static_mut_refs)]
 
 extern crate alloc;
 
@@ -15,7 +16,7 @@ pub mod term;
 pub mod ver {
     pub const OS_VERSION: &str = "ospab.os v1.1.0";
     pub const VERSION_STR: &str = "1.1.0";
-    pub const KERNEL_VERSION: &str = "AETERNA 1.1.0";
+    pub const KERNEL_VERSION: &str = "æterna 1.1.0";
     pub const KERNEL_BUILD: &str = "desktop Ring-3";
     pub const ARCH: &str = "x86_64";
     pub const LICENSE: &str = "AGPL-3.0-only";
@@ -47,6 +48,9 @@ pub enum AppKind {
     Terminal,
     Files,
     Editor,
+    Surf,
+    TomatoStore,
+    Sysmon,
     Settings,
     Hello,
 }
@@ -57,6 +61,9 @@ impl AppKind {
             AppKind::Terminal => "org.ospab.terminal",
             AppKind::Files => "org.ospab.files",
             AppKind::Editor => "org.ospab.editor",
+            AppKind::Surf => "org.ospab.surf",
+            AppKind::TomatoStore => "org.ospab.tomato-store",
+            AppKind::Sysmon => "org.ospab.sysmon",
             AppKind::Settings => "org.ospab.settings",
             AppKind::Hello => "org.ospab.hello-gui",
         }
@@ -67,6 +74,9 @@ impl AppKind {
             AppKind::Terminal,
             AppKind::Files,
             AppKind::Editor,
+            AppKind::Surf,
+            AppKind::TomatoStore,
+            AppKind::Sysmon,
             AppKind::Settings,
             AppKind::Hello,
         ]
@@ -75,18 +85,21 @@ impl AppKind {
     }
 }
 
-const DOCK: [(AppKind, &str, oos_ui::icons::Icon); 5] = [
+const DOCK: [(AppKind, &str, oos_ui::icons::Icon); 7] = [
     (AppKind::Terminal, "Terminal", oos_ui::icons::Icon::Terminal),
     (AppKind::Files, "Files", oos_ui::icons::Icon::Folder),
     (AppKind::Editor, "Text Editor", oos_ui::icons::Icon::FileCode),
+    (AppKind::Surf, "Surf Browser", oos_ui::icons::Icon::Network),
+    (AppKind::TomatoStore, "Tomato Store", oos_ui::icons::Icon::Store),
+    (AppKind::Sysmon, "System Monitor", oos_ui::icons::Icon::Activity),
     (AppKind::Settings, "Settings", oos_ui::icons::Icon::Settings),
-    (AppKind::Hello, "Hello GUI", oos_ui::icons::Icon::Info),
 ];
 
 pub enum Request {
     Launch(AppKind, Option<String>),
     Exec(WinId, String, usize, usize),
     SetResolution(i32, i32),
+    SetTheme(Theme),
     Settings(usize),
     Logout,
 }
@@ -217,15 +230,20 @@ impl Fb {
             if r.is_empty() {
                 continue;
             }
+
             for y in r.y..r.bottom() {
-                let src = &back.data[y as usize * back.stride + r.x as usize..][..r.w as usize];
-                let dst_off = y as usize * stride + r.x as usize;
-                let dst = &mut px[dst_off..dst_off + r.w as usize];
+                let src_row = (y * back.width + r.x) as usize;
+                let dst_row = (y as usize) * stride + (r.x as usize);
+                let src = &back.data[src_row..src_row + (r.w as usize)];
+                let dst = &mut px[dst_row..dst_row + (r.w as usize)];
+
                 if direct {
                     dst.copy_from_slice(src);
                 } else {
                     for (i, &p) in src.iter().enumerate() {
-                        dst[i] = ((p >> 16) & 0xFF) << rs | ((p >> 8) & 0xFF) << gs | (p & 0xFF) << bs;
+                        dst[i] = ((p >> 16) & 0xFF) << rs
+                            | ((p >> 8) & 0xFF) << gs
+                            | (p & 0xFF) << bs;
                     }
                 }
             }
@@ -255,14 +273,16 @@ impl Desk {
         (liboos::screen::clock_ns().saturating_sub(self.start_ns)) / 1_000_000
     }
 
-    fn frame(&mut self) -> u64 {
+    fn frame(&mut self) -> (u64, bool) {
         let t0 = liboos::screen::clock_ns();
         let now = self.now_ms();
         let rects = self.session.frame(now, &mut self.text, &self.theme);
-        if !rects.is_empty() {
+        let repainted = !rects.is_empty();
+        if repainted {
             self.fb.present(&self.session.desktop.back, &rects);
         }
-        (liboos::screen::clock_ns().saturating_sub(t0)) / 1000
+        let us = (liboos::screen::clock_ns().saturating_sub(t0)) / 1000;
+        (us, repainted)
     }
 
     fn launch(&mut self, kind: AppKind, arg: Option<String>) {
@@ -270,6 +290,9 @@ impl Desk {
             AppKind::Terminal => Box::new(term::Terminal::new()),
             AppKind::Files => Box::new(files::Files::new("/")),
             AppKind::Editor => Box::new(editor::Editor::new()),
+            AppKind::Surf => Box::new(surf::Surf::new()),
+            AppKind::TomatoStore => Box::new(tomato_gui_lib::TomatoGuiApp::default()),
+            AppKind::Sysmon => Box::new(sysmon_lib::SysmonApp::default()),
             AppKind::Settings => Box::new(settings::Settings::new()),
             AppKind::Hello => Box::new(hello_gui::HelloGui::default()),
         };
@@ -307,95 +330,135 @@ impl Desk {
             ostp: ostp_connected,
             volume: Some(80),
         };
-        self.session.desktop.set_status(st, &self.theme);
-        let running: Vec<bool> = DOCK
-            .iter()
-            .map(|(k, _, _)| !self.windows_of(*k).is_empty())
-            .collect();
-        self.session.desktop.set_dock_running(&running);
+        let theme = self.theme;
+        self.session.desktop.set_status(st, &theme);
     }
 }
 
-pub fn clock_text(tz_secs: i64) -> String {
-    let secs = (liboos::screen::clock_ns() / 1_000_000_000).saturating_add(tz_secs as u64);
-    let mins = (secs / 60) % 60;
-    let hours = (secs / 3600) % 24;
-    format!("{:02}:{:02}", hours, mins)
+pub fn clock_text(offset_hours: i64) -> String {
+    let sec = (liboos::screen::clock_ns() / 1_000_000_000) as i64;
+    let sec = (sec + offset_hours * 3600).rem_euclid(86400);
+    let h = sec / 3600;
+    let m = (sec % 3600) / 60;
+    format!("{:02}:{:02}", h, m)
 }
 
 fn exec(id: WinId, line: &str, _cols: usize, _rows: usize) {
-    let t = line.trim();
-    if t.is_empty() {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.is_empty() {
         unsafe {
             EXEC_DONE.push((id, 0));
         }
         return;
     }
-    let parts: Vec<&str> = t.split_whitespace().collect();
+
     let cmd = parts[0];
     let args = &parts[1..];
 
     match cmd {
         "help" => {
+            term_write(id, "ospab.os ring-3 shell builtins:\n", 0x00FF_FFFF);
             term_write(
                 id,
-                "Available commands: ls, cat, echo, clear, pwd, date, uptime, uname, ostp, exit\n",
-                0x00FF_FFFF,
+                "  echo, pwd, uname, uptime, date, ls, cat, ostp, sysmon, tomato, help, clear\n",
+                0x55AA_FF,
             );
-            unsafe { EXEC_DONE.push((id, 0)); }
+            unsafe {
+                EXEC_DONE.push((id, 0));
+            }
+        }
+        "clear" => {
+            term_write(id, "\x1b[2J", 0);
+            unsafe {
+                EXEC_DONE.push((id, 0));
+            }
         }
         "echo" => {
             let out = args.join(" ");
             term_write(id, &out, 0x00FF_FFFF);
             term_write(id, "\n", 0x00FF_FFFF);
-            unsafe { EXEC_DONE.push((id, 0)); }
+            unsafe {
+                EXEC_DONE.push((id, 0));
+            }
         }
         "pwd" => {
             term_write(id, "/home\n", 0x00FF_FFFF);
-            unsafe { EXEC_DONE.push((id, 0)); }
+            unsafe {
+                EXEC_DONE.push((id, 0));
+            }
         }
         "uname" => {
-            term_write(id, "ospab.os (AETERNA microkernel) x86_64\n", 0x00FF_FFFF);
-            unsafe { EXEC_DONE.push((id, 0)); }
+            term_write(id, "ospab.os (æterna microkernel) x86_64\n", 0x00FF_FFFF);
+            unsafe {
+                EXEC_DONE.push((id, 0));
+            }
         }
         "uptime" => {
             let sec = liboos::screen::clock_ns() / 1_000_000_000;
             term_write(id, &format!("uptime: {} seconds\n", sec), 0x00FF_FFFF);
-            unsafe { EXEC_DONE.push((id, 0)); }
+            unsafe {
+                EXEC_DONE.push((id, 0));
+            }
         }
         "date" => {
             term_write(id, &format!("{}\n", clock_text(0)), 0x00FF_FFFF);
-            unsafe { EXEC_DONE.push((id, 0)); }
+            unsafe {
+                EXEC_DONE.push((id, 0));
+            }
         }
         "ls" => {
             let path = if args.is_empty() { "/" } else { args[0] };
             if let Some(entries) = liboos::fs::read_dir(path) {
                 for e in entries {
                     let suffix = if e.is_dir { "/" } else { "" };
-                    term_write(id, &format!("{}  ", e.name), if e.is_dir { 0x5555_FF } else { 0x00FF_FFFF });
-                    if e.is_dir { term_write(id, suffix, 0x5555_FF); }
+                    term_write(
+                        id,
+                        &format!("{}  ", e.name),
+                        if e.is_dir { 0x5555_FF } else { 0x00FF_FFFF },
+                    );
+                    if e.is_dir {
+                        term_write(id, suffix, 0x5555_FF);
+                    }
                 }
                 term_write(id, "\n", 0x00FF_FFFF);
-                unsafe { EXEC_DONE.push((id, 0)); }
+                unsafe {
+                    EXEC_DONE.push((id, 0));
+                }
             } else {
-                term_write(id, &format!("ls: cannot access '{}': No such file or directory\n", path), 0xFF44_44);
-                unsafe { EXEC_DONE.push((id, 1)); }
+                term_write(
+                    id,
+                    &format!("ls: cannot access '{}': No such file or directory\n", path),
+                    0xFF44_44,
+                );
+                unsafe {
+                    EXEC_DONE.push((id, 1));
+                }
             }
         }
         "cat" => {
             if args.is_empty() {
                 term_write(id, "cat: missing file operand\n", 0xFF44_44);
-                unsafe { EXEC_DONE.push((id, 1)); }
+                unsafe {
+                    EXEC_DONE.push((id, 1));
+                }
             } else if let Some(data) = liboos::fs::read_file(args[0]) {
                 let s = String::from_utf8_lossy(&data);
                 term_write(id, &s, 0x00FF_FFFF);
                 if !s.ends_with('\n') {
                     term_write(id, "\n", 0x00FF_FFFF);
                 }
-                unsafe { EXEC_DONE.push((id, 0)); }
+                unsafe {
+                    EXEC_DONE.push((id, 0));
+                }
             } else {
-                term_write(id, &format!("cat: {}: No such file or directory\n", args[0]), 0xFF44_44);
-                unsafe { EXEC_DONE.push((id, 1)); }
+                term_write(
+                    id,
+                    &format!("cat: {}: No such file or directory\n", args[0]),
+                    0xFF44_44,
+                );
+                unsafe {
+                    EXEC_DONE.push((id, 1));
+                }
             }
         }
         "ostp" => {
@@ -406,10 +469,59 @@ fn exec(id: WinId, line: &str, _cols: usize, _rows: usize) {
                 } else {
                     term_write(id, "ostp: disconnected\n", 0xFFFF_00);
                 }
-                unsafe { EXEC_DONE.push((id, 0)); }
+                unsafe {
+                    EXEC_DONE.push((id, 0));
+                }
             } else {
                 term_write(id, "usage: ostp status\n", 0x00FF_FFFF);
-                unsafe { EXEC_DONE.push((id, 0)); }
+                unsafe {
+                    EXEC_DONE.push((id, 0));
+                }
+            }
+        }
+        "sysmon" => {
+            term_write(id, "=== ospab.os System Monitor ===\n", 0x00D2_FF);
+            if let Some(data) = liboos::fs::read_file("/proc/cpuinfo") {
+                let s = String::from_utf8_lossy(&data);
+                for l in s.lines() {
+                    if l.starts_with("model name") || l.starts_with("cpu MHz") {
+                        term_write(id, &format!("  {}\n", l.trim()), 0x00FF_FFFF);
+                    }
+                }
+            }
+            if let Some(data) = liboos::fs::read_file("/proc/meminfo") {
+                let s = String::from_utf8_lossy(&data);
+                for l in s.lines() {
+                    if l.starts_with("MemTotal:") || l.starts_with("MemFree:") || l.starts_with("MemUsed:") {
+                        term_write(id, &format!("  {}\n", l.trim()), 0x00FF_FFFF);
+                    }
+                }
+            }
+            if let Some(data) = liboos::fs::read_file("/proc/tasks") {
+                let s = String::from_utf8_lossy(&data);
+                term_write(id, &format!("\n{}\n", s.trim_end()), 0x00FF_FFFF);
+            }
+            unsafe {
+                EXEC_DONE.push((id, 0));
+            }
+        }
+        "tomato" => {
+            if args.is_empty() || args[0] == "list" {
+                term_write(id, "Installed packages (/var/lib/tomato/local):\n", 0x00D2_FF);
+                if let Some(entries) = liboos::fs::read_dir("/var/lib/tomato/local") {
+                    for e in entries {
+                        if !e.is_dir && !e.name.starts_with('.') {
+                            term_write(id, &format!("  {}\n", e.name), 0x00FF_FFFF);
+                        }
+                    }
+                } else {
+                    term_write(id, "  desktop sysmon tomato-gui hello-gui ostp\n", 0x00FF_FFFF);
+                }
+            } else {
+                term_write(id, "tomato: usage: tomato [list|search <query>]\n", 0x00FF_FFFF);
+            }
+            unsafe {
+                EXEC_DONE.push((id, 0));
             }
         }
         other => {
@@ -418,7 +530,9 @@ fn exec(id: WinId, line: &str, _cols: usize, _rows: usize) {
                 &format!("{}: command not found (type 'help' for builtins)\n", other),
                 0xFF44_44,
             );
-            unsafe { EXEC_DONE.push((id, 127)); }
+            unsafe {
+                EXEC_DONE.push((id, 127));
+            }
         }
     }
 }
@@ -443,6 +557,7 @@ fn main(_args: liboos::Args) -> i32 {
     let fb = Fb { fb: fb_data };
     let theme = DARK;
     let text = oos_ui::fonts::default_text_engine();
+
     let mut session = Session::new(fb_data.width as i32, fb_data.height as i32);
     session.desktop.dock = DOCK
         .iter()
@@ -460,12 +575,28 @@ fn main(_args: liboos::Args) -> i32 {
             MenuItem::new("Terminal").icon(Icon::Terminal),
             MenuItem::new("Files").icon(Icon::Folder),
             MenuItem::new("Text Editor").icon(Icon::FileCode),
+            MenuItem::new("Tomato Store").icon(Icon::Store),
+            MenuItem::new("System Monitor").icon(Icon::Activity),
             MenuItem::new("Settings").icon(Icon::Settings),
             MenuItem::new("Hello GUI").icon(Icon::Info),
             MenuItem::separator(),
-            MenuItem::new("About ospab.os").icon(Icon::Info),
+            MenuItem::new("Keyboard Shortcuts").icon(Icon::Keyboard),
+            MenuItem::new("About æterna").icon(Icon::Info),
             MenuItem::new("Log out").icon(Icon::Power),
         ];
+    }
+
+    // Monolithic 3D Splash animation on startup
+    {
+        let mut splash = oos_ui::splash::SplashScreen::new();
+        let mut splash_surf = oos_ui::surface::Surface::new(fb_data.width as i32, fb_data.height as i32);
+        let screen_rect = [splash_surf.rect()];
+        for _ in 0..16 {
+            splash.update(0.04);
+            splash.render(&mut splash_surf);
+            fb.present(&splash_surf, &screen_rect);
+            liboos::screen::sleep_ms(20);
+        }
     }
 
     unsafe {
@@ -489,7 +620,7 @@ fn main(_args: liboos::Args) -> i32 {
         d.launch(AppKind::Terminal, None);
         d.status();
         d.session.desktop.invalidate_all();
-        d.frame();
+        let _ = d.frame();
     }
 
     input::reset();
@@ -579,10 +710,14 @@ fn main(_args: liboos::Args) -> i32 {
                         0 => request(Request::Launch(AppKind::Terminal, None)),
                         1 => request(Request::Launch(AppKind::Files, None)),
                         2 => request(Request::Launch(AppKind::Editor, None)),
-                        3 => request(Request::Launch(AppKind::Settings, None)),
-                        4 => request(Request::Launch(AppKind::Hello, None)),
-                        6 => request(Request::Settings(settings::PAGE_ABOUT)),
-                        7 => request(Request::Logout),
+                        3 => request(Request::Launch(AppKind::Surf, None)),
+                        4 => request(Request::Launch(AppKind::TomatoStore, None)),
+                        5 => request(Request::Launch(AppKind::Sysmon, None)),
+                        6 => request(Request::Launch(AppKind::Settings, None)),
+                        7 => request(Request::Launch(AppKind::Hello, None)),
+                        8 => request(Request::Settings(settings::PAGE_SHORTCUTS)),
+                        9 => request(Request::Settings(settings::PAGE_ABOUT)),
+                        10 => request(Request::Logout),
                         _ => {}
                     },
                     ShellAction::Dock(i) => {
@@ -598,6 +733,7 @@ fn main(_args: liboos::Args) -> i32 {
                     }
                     ShellAction::Status => request(Request::Settings(settings::PAGE_NETWORK)),
                     ShellAction::Clock => request(Request::Settings(settings::PAGE_TIME)),
+                    ShellAction::Logout => request(Request::Logout),
                 }
             }
         }
@@ -607,6 +743,11 @@ fn main(_args: liboos::Args) -> i32 {
             busy = true;
             match r {
                 Request::Launch(k, arg) => desk().launch(k, arg),
+                Request::SetTheme(t) => {
+                    let d = desk();
+                    d.theme = t;
+                    d.session.desktop.invalidate_all();
+                }
                 Request::Settings(page) => {
                     let d = desk();
                     match d.windows_of(AppKind::Settings).last() {
@@ -637,9 +778,13 @@ fn main(_args: liboos::Args) -> i32 {
             d.status();
         }
 
-        let us = d.frame();
-        if us == 0 && !busy {
+        let (_us, repainted) = d.frame();
+        if !busy && !repainted {
+            // Idle: sleep 10 ms (1 kernel tick) to yield CPU to background tasks
             liboos::screen::sleep_ms(10);
+        } else {
+            // Active interaction / rendering: yield cleanly to avoid multi-tick latency
+            liboos::yield_now();
         }
     }
 

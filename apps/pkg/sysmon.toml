@@ -1,0 +1,14 @@
+name = "sysmon"
+version = "0.1.0"
+description = "System Monitor for ospab.os (CPU, RAM, Tasks, SMP)"
+arch = "x86_64"
+gui = true
+depends = []
+
+[[files]]
+src = "../target/x86_64-unknown-oos/release/sysmon"
+dest = "/usr/bin/sysmon"
+
+[[files]]
+src = "sysmon.desktop"
+dest = "/usr/share/applications/sysmon.desktop"

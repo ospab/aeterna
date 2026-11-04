@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 ospab
+//! testbox — ospab.os test suite and benchmark utilities running in Ring 3.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+liboos::entry!(main);
+
+const DIM: usize = 128;
+const DEFAULT_BENCH_ITERS: usize = 2048;
+const SCALE_STRIDE: f64 = 7.461e-4_f64;
+const OFFSET_STRIDE: f64 = 3.0518e-5_f64;
+
+#[inline(always)]
+fn tsc_start() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!(
+            "lfence",
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nostack, nomem),
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[inline(always)]
+fn tsc_stop() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!(
+            "rdtsc",
+            "lfence",
+            out("eax") lo,
+            out("edx") hi,
+            options(nostack, nomem),
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[inline(never)]
+fn bench_workload() -> f64 {
+    let mut acc: f64 = 1.0_f64;
+    let mut i: usize = 0;
+    while i < DIM {
+        let scale_i: f64 = 1.0_f64 + (i as f64) * SCALE_STRIDE;
+        let mut j: usize = 0;
+        while j < DIM {
+            let offset_j: f64 = (j as f64) * OFFSET_STRIDE;
+            acc = core::hint::black_box(acc * scale_i + offset_j);
+            j += 1;
+        }
+        i += 1;
+    }
+    core::hint::black_box(acc)
+}
+
+fn run_bench(iters: usize) -> bool {
+    liboos::println!("=== testbox bench ({} iterations) ===", iters);
+    liboos::println!("Measuring CPU cycle latency (TSC) and scheduler jitter...");
+
+    // Warm-up
+    for _ in 0..16 {
+        bench_workload();
+    }
+
+    let mut min_cycles: u64 = u64::MAX;
+    let mut max_cycles: u64 = 0;
+    let mut sum_cycles: u64 = 0;
+
+    let t_total_start = tsc_start();
+    for _ in 0..iters {
+        let t0 = tsc_start();
+        bench_workload();
+        let t1 = tsc_stop();
+        let diff = t1.saturating_sub(t0);
+
+        if diff < min_cycles { min_cycles = diff; }
+        if diff > max_cycles { max_cycles = diff; }
+        sum_cycles += diff;
+    }
+    let t_total_end = tsc_stop();
+    let total_elapsed = t_total_end.saturating_sub(t_total_start);
+
+    let avg = if iters > 0 { sum_cycles / (iters as u64) } else { 0 };
+    let jitter = max_cycles.saturating_sub(min_cycles);
+
+    liboos::println!("Results:");
+    liboos::println!("  Total cycles : {}", total_elapsed);
+    liboos::println!("  Min cycles   : {}", min_cycles);
+    liboos::println!("  Avg cycles   : {}", avg);
+    liboos::println!("  Max cycles   : {}", max_cycles);
+    liboos::println!("  Jitter spread: {} cycles", jitter);
+    liboos::println!("  Status       : PASSED\n");
+    true
+}
+
+fn run_ring3() -> bool {
+    liboos::println!("=== testbox ring-3 environment test ===");
+    let pid = liboos::getpid();
+    liboos::println!("[+] getpid() returned: {}", pid);
+    if pid == 0 {
+        liboos::println!("[-] FAIL: invalid PID 0 in ring-3");
+        return false;
+    }
+
+    let ticks = liboos::uptime_ticks();
+    liboos::println!("[+] uptime_ticks() returned: {}", ticks);
+
+    liboos::println!("[+] Testing cooperative yield (sys_yield)...");
+    liboos::yield_now();
+    liboos::println!("[+] Resumed successfully after yield");
+
+    liboos::println!("  Status: PASSED\n");
+    true
+}
+
+fn run_mem() -> bool {
+    liboos::println!("=== testbox virtual memory test ===");
+    const SIZE: usize = 64 * 1024; // 64 KiB
+    liboos::println!("[+] Allocating {} bytes via mmap...", SIZE);
+
+    let ptr = match liboos::mmap(SIZE) {
+        Ok(p) => p,
+        Err(e) => {
+            liboos::println!("[-] FAIL: mmap failed with error {}", e);
+            return false;
+        }
+    };
+    liboos::println!("[+] Mapped address: 0x{:016x}", ptr as u64);
+
+    liboos::println!("[+] Writing test patterns to mapped pages...");
+    unsafe {
+        for i in 0..SIZE {
+            *ptr.add(i) = (i & 0xFF) as u8;
+        }
+        for i in 0..SIZE {
+            if *ptr.add(i) != (i & 0xFF) as u8 {
+                liboos::println!("[-] FAIL: Memory verify mismatch at byte {}", i);
+                return false;
+            }
+        }
+    }
+    liboos::println!("[+] Verification passed (64 KiB written and verified)");
+    liboos::println!("  Status: PASSED\n");
+    true
+}
+
+fn run_fs() -> bool {
+    liboos::println!("=== testbox VFS test ===");
+    let test_path = "/tmp/testbox_io.tmp";
+    let test_data = b"Hello from testbox Ring-3 VFS test!\n";
+
+    liboos::println!("[+] Writing test file: {}", test_path);
+    let fd = liboos::open(test_path, liboos::O_WRITE);
+    if fd < 0 {
+        liboos::println!("[-] FAIL: open(O_WRITE) returned error {}", fd);
+        return false;
+    }
+    let written = liboos::write(fd as u64, test_data);
+    liboos::close(fd as u64);
+
+    if written != test_data.len() as i64 {
+        liboos::println!("[-] FAIL: write returned {} expected {}", written, test_data.len());
+        return false;
+    }
+    liboos::println!("[+] Wrote {} bytes", written);
+
+    liboos::println!("[+] Reading back test file: {}", test_path);
+    let fd2 = liboos::open(test_path, liboos::O_READ);
+    if fd2 < 0 {
+        liboos::println!("[-] FAIL: open(O_READ) returned error {}", fd2);
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let nread = liboos::read(fd2 as u64, &mut buf);
+    liboos::close(fd2 as u64);
+
+    if nread < 0 || nread as usize != test_data.len() || &buf[..nread as usize] != test_data {
+        liboos::println!("[-] FAIL: readback verification failed");
+        return false;
+    }
+    liboos::println!("[+] Readback verified successfully");
+
+    liboos::println!("[+] Cleaning up test file...");
+    liboos::fs::remove(test_path);
+    liboos::println!("  Status: PASSED\n");
+    true
+}
+
+fn print_help() {
+    liboos::println!("testbox - ospab.os test suite and benchmark runner");
+    liboos::println!("Usage: testbox <command> [args]");
+    liboos::println!("");
+    liboos::println!("Commands:");
+    liboos::println!("  bench [iters]   Run CPU FMA latency and jitter benchmark (default: 2048)");
+    liboos::println!("  ring3           Verify Ring-3 user mode execution and syscalls");
+    liboos::println!("  mem             Test virtual memory mapping and page r/w");
+    liboos::println!("  fs              Test VFS file creation, write, readback, removal");
+    liboos::println!("  all             Run all automated test suites sequentially");
+    liboos::println!("  help            Show this help text");
+}
+
+fn main(args: liboos::Args) -> i32 {
+    let mut argv: Vec<String> = Vec::new();
+    for a in args.iter() {
+        argv.push(String::from(a));
+    }
+
+    let cmd = if argv.len() > 1 { argv[1].as_str() } else { "help" };
+
+    match cmd {
+        "bench" => {
+            let iters = if argv.len() > 2 {
+                argv[2].parse::<usize>().unwrap_or(DEFAULT_BENCH_ITERS)
+            } else {
+                DEFAULT_BENCH_ITERS
+            };
+            if run_bench(iters) { 0 } else { 1 }
+        }
+        "ring3" | "ring3test" => {
+            if run_ring3() { 0 } else { 1 }
+        }
+        "mem" => {
+            if run_mem() { 0 } else { 1 }
+        }
+        "fs" => {
+            if run_fs() { 0 } else { 1 }
+        }
+        "all" => {
+            liboos::println!("========================================");
+            liboos::println!("        testbox: Running All Tests      ");
+            liboos::println!("========================================\n");
+            let mut ok = true;
+            ok &= run_ring3();
+            ok &= run_mem();
+            ok &= run_fs();
+            ok &= run_bench(512);
+
+            if ok {
+                liboos::println!(">>> ALL TEST SUITES PASSED SUCCESSFULLY <<<");
+                0
+            } else {
+                liboos::println!(">>> SOME TESTS FAILED <<<");
+                1
+            }
+        }
+        "help" | "--help" | "-h" => {
+            print_help();
+            0
+        }
+        other => {
+            liboos::println!("testbox: unknown command '{}'. Type 'testbox help' for usage.", other);
+            1
+        }
+    }
+}

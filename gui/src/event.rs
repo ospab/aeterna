@@ -30,8 +30,14 @@ pub enum Key {
     Shift,
     Ctrl,
     Alt,
+    /// The `Aet` system key (symbol: `Æ`, physical Windows / Super / Command key).
     Meta,
     Other,
+}
+
+impl Key {
+    /// Alias for the `Aet` (`Æ`) system modifier key.
+    pub const AET: Key = Key::Meta;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,6 +45,7 @@ pub struct Modifiers {
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
+    /// The `Aet` system key (symbol: `Æ`).
     pub meta: bool,
 }
 
@@ -46,6 +53,10 @@ impl Modifiers {
     pub const NONE: Modifiers = Modifiers { shift: false, ctrl: false, alt: false, meta: false };
     pub const SHIFT: Modifiers = Modifiers { shift: true, ctrl: false, alt: false, meta: false };
     pub const CTRL: Modifiers = Modifiers { shift: false, ctrl: true, alt: false, meta: false };
+    pub const AET: Modifiers = Modifiers { shift: false, ctrl: false, alt: false, meta: true };
+
+    #[inline]
+    pub fn aet(&self) -> bool { self.meta }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

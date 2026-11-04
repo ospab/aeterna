@@ -167,7 +167,7 @@ impl Application for Terminal {
         if let Some(ui) = cx.ui(win) {
             let c = &theme.color;
             self.put(ui, super::ver::OS_VERSION, c.accent_text);
-            self.put(ui, "  AETERNA kernel ", c.text_secondary);
+            self.put(ui, "  æterna kernel ", c.text_secondary);
             self.put(ui, super::ver::VERSION_STR, c.text_secondary);
             self.put(ui, "\nplum shell. Type help for commands.\n\n", c.text_secondary);
             self.prompt(ui, &theme);

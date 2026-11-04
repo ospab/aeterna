@@ -44,7 +44,7 @@ kernel together with the short git commit (a `+` means uncommitted changes) and 
 
 ```
 # uname -a
-AETERNA ospab 1.1.0 #181 e8f4f4f+ 2026-10-09 x86_64 ospab.os
+ÆTERNA ospab 1.1.0 #181 e8f4f4f+ 2026-10-09 x86_64 ospab.os
 ```
 
 Environment overrides:

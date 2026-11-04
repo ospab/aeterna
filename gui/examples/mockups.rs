@@ -6,16 +6,20 @@
 //! Writes desktop.png, desktop-launcher.png and gallery.png (default outdir:
 //! gui/mockups) and prints host render timings.
 
+use std::collections::VecDeque;
 use std::time::Instant;
 
+use oos_ui::app::{AppEvent, AppHost, AppInfo, Application, Ctx, WindowSpec};
 use oos_ui::canvas::Canvas;
 use oos_ui::color::Color;
-use oos_ui::demo::build_session;
+use oos_ui::desktop::{DockItem, ShellStatus};
 use oos_ui::event::{Event, Key, Modifiers, MouseButton};
 use oos_ui::fonts::default_text_engine;
 use oos_ui::geom::{Insets, Rect};
 use oos_ui::icons::Icon;
 use oos_ui::menu::MenuItem;
+use oos_ui::proto::WinId;
+use oos_ui::session::Session;
 use oos_ui::surface::Surface;
 use oos_ui::text::TextEngine;
 use oos_ui::theme::{Theme, DARK};
@@ -40,9 +44,232 @@ fn save_png(path: &str, s: &Surface) {
     println!("wrote {path}");
 }
 
+struct MockupTerm;
+impl Application for MockupTerm {
+    fn info(&self) -> AppInfo { AppInfo::new("org.ospab.terminal", "Terminal", Icon::Terminal) }
+    fn start(&mut self, cx: &mut Ctx, _arg: Option<&str>) {
+        let mut ui = Ui::new(Axis::Column, cx.theme().color.bg1);
+        let root = ui.root();
+        let term = ui.add(
+            root,
+            Widget::Terminal {
+                lines: vec![
+                    vec![
+                        Span { text: "user@ospab".into(), color: Color::hex(0x55DD55) },
+                        Span { text: ":".into(), color: Color::hex(0x888888) },
+                        Span { text: "~".into(), color: Color::hex(0x5599FF) },
+                        Span { text: "$ sysmon --summary".into(), color: Color::hex(0xFFFFFF) },
+                    ],
+                    vec![Span { text: "=== ospab.os System Monitor ===".into(), color: Color::hex(0x00D2FF) }],
+                    vec![Span { text: "  model name : AMD Ryzen 9 7950X (16 cores online)".into(), color: Color::hex(0xECEDEF) }],
+                    vec![Span { text: "  cpu MHz    : 4500 (TSC calibrated)".into(), color: Color::hex(0xECEDEF) }],
+                    vec![Span { text: "  Memory     : 1420 MB / 8192 MB used (6772 MB free)".into(), color: Color::hex(0xECEDEF) }],
+                    vec![Span { text: "  Uptime     : 42m 18s".into(), color: Color::hex(0xECEDEF) }],
+                    vec![
+                        Span { text: "user@ospab".into(), color: Color::hex(0x55DD55) },
+                        Span { text: ":".into(), color: Color::hex(0x888888) },
+                        Span { text: "~".into(), color: Color::hex(0x5599FF) },
+                        Span { text: "$ tomato search gui".into(), color: Color::hex(0xFFFFFF) },
+                    ],
+                    vec![
+                        Span { text: "  sysmon 0.1.0".into(), color: Color::hex(0x55FF55) },
+                        Span { text: " - System Monitor for ospab.os [GUI]".into(), color: Color::hex(0xAAAAAA) },
+                    ],
+                    vec![
+                        Span { text: "  tomato-gui 0.1.0".into(), color: Color::hex(0x55FF55) },
+                        Span { text: " - Tomato Software Store [GUI]".into(), color: Color::hex(0xAAAAAA) },
+                    ],
+                    vec![
+                        Span { text: "user@ospab".into(), color: Color::hex(0x55DD55) },
+                        Span { text: ":".into(), color: Color::hex(0x888888) },
+                        Span { text: "~".into(), color: Color::hex(0x5599FF) },
+                        Span { text: "$ ".into(), color: Color::hex(0xFFFFFF) },
+                    ],
+                ],
+                cursor: Some((2, 10)),
+                scroll: 0,
+            },
+        );
+        ui.size(term, Length::Fill(1), Length::Fill(1));
+        cx.open_window(WindowSpec::new("Terminal — user@ospab:~", 560, 360), ui);
+    }
+    fn event(&mut self, _cx: &mut Ctx, _win: WinId, _ev: &AppEvent) {}
+}
+
+struct MockupSettings;
+impl Application for MockupSettings {
+    fn info(&self) -> AppInfo { AppInfo::new("org.ospab.settings", "Settings", Icon::Settings) }
+    fn start(&mut self, cx: &mut Ctx, _arg: Option<&str>) {
+        let theme = *cx.theme();
+        let mut ui = Ui::new(Axis::Row, theme.color.bg1);
+        let root = ui.root();
+
+        let side = ui.container(
+            root,
+            Axis::Column,
+            BoxStyle { bg: Some(theme.color.surface), border: None, radius: 0 },
+        );
+        ui.size(side, Length::Px(180), Length::Fill(1));
+        ui.padding(side, Insets::new(10, 10, 10, 10));
+
+        let items = vec![
+            ListItem::new(&["Appearance"]).icon(Icon::Palette, None),
+            ListItem::new(&["Shortcuts"]).icon(Icon::Keyboard, None),
+            ListItem::new(&["Network"]).icon(Icon::Network, None),
+            ListItem::new(&["Sound"]).icon(Icon::Sound, None),
+            ListItem::new(&["About"]).icon(Icon::Info, None),
+        ];
+        let sb = ui.list(side, vec![Column::new("", Length::Fill(1))], false, items, 30);
+        ui.set_selected(sb, Some(1));
+
+        let sep = ui.separator(root);
+        ui.size(sep, Length::Px(1), Length::Fill(1));
+
+        let content = ui.column(root);
+        ui.size(content, Length::Fill(1), Length::Fill(1));
+        ui.padding(content, Insets::new(20, 20, 20, 20));
+        ui.gap(content, 12);
+        ui.label(content, "Keyboard Shortcuts & Spatial Desktop", TextRole::Headline);
+
+        let card = ui.container(
+            content,
+            Axis::Column,
+            BoxStyle {
+                bg: Some(theme.color.surface),
+                border: Some(theme.color.hairline),
+                radius: theme.radius.lg,
+            },
+        );
+        ui.padding(card, Insets::xy(16, 10));
+        ui.gap(card, 8);
+
+        let row = |ui: &mut Ui, parent: NodeId, k: &str, d: &str| {
+            let r = ui.row(parent);
+            ui.size(r, Length::Fill(1), Length::Px(28));
+            ui.align(r, Align::Start, Align::Center);
+            let key = ui.label(r, k, TextRole::Strong);
+            ui.width(key, Length::Px(160));
+            ui.label(r, d, TextRole::Body);
+        };
+
+        row(&mut ui, card, "Aet (Short Tap)", "Toggle Launcher / Start Menu");
+        row(&mut ui, card, "Aet + Space", "Toggle Spatial Desktop Overview");
+        row(&mut ui, card, "Aet + Arrow Keys", "Spatial jump between windows");
+        row(&mut ui, card, "Aet + Up / Down", "Maximize / Restore window");
+        row(&mut ui, card, "Aet + Left / Right", "Snap window to Left / Right 50%");
+        row(&mut ui, card, "Aet + Home", "Recenter infinite canvas");
+        row(&mut ui, card, "Aet + 1 .. 9", "Switch to dock application");
+        row(&mut ui, card, "Mouse Wheel", "Smooth canvas zoom in / out");
+
+        cx.open_window(WindowSpec::new("Settings — Shortcuts", 680, 440), ui);
+    }
+    fn event(&mut self, _cx: &mut Ctx, _win: WinId, _ev: &AppEvent) {}
+}
+
+struct MockupSysmon;
+impl Application for MockupSysmon {
+    fn info(&self) -> AppInfo { AppInfo::new("org.ospab.sysmon", "System Monitor", Icon::Activity) }
+    fn start(&mut self, cx: &mut Ctx, _arg: Option<&str>) {
+        let theme = *cx.theme();
+        let mut ui = Ui::new(Axis::Column, theme.color.bg1);
+        let root = ui.root();
+        ui.padding(root, Insets::new(16, 16, 16, 16));
+        ui.gap(root, 10);
+
+        let header = ui.row(root);
+        ui.align(header, Align::SpaceBetween, Align::Center);
+        ui.size(header, Length::Fill(1), Length::Px(32));
+
+        let tabs = ui.row(header);
+        ui.gap(tabs, 6);
+        ui.button(tabs, "Overview", ButtonKind::Primary);
+        ui.button(tabs, "Processes", ButtonKind::Secondary);
+        ui.button(tabs, "Hardware", ButtonKind::Secondary);
+
+        let card = ui.container(
+            root,
+            Axis::Column,
+            BoxStyle {
+                bg: Some(theme.color.surface),
+                border: Some(theme.color.hairline),
+                radius: theme.radius.md,
+            },
+        );
+        ui.padding(card, Insets::new(12, 12, 12, 12));
+        ui.gap(card, 6);
+        ui.label(card, "AMD Ryzen 9 7950X @ 4500 MHz (16 SMP cores active)", TextRole::Title);
+        ui.label(card, "Physical Memory: 1420 MB used of 8192 MB (17% used, 6772 MB free)", TextRole::Body);
+
+        let bar_bg = ui.container(
+            card,
+            Axis::Row,
+            BoxStyle {
+                bg: Some(theme.color.field),
+                border: Some(theme.color.hairline),
+                radius: theme.radius.sm,
+            },
+        );
+        ui.size(bar_bg, Length::Fill(1), Length::Px(14));
+        let bar_fill = ui.container(
+            bar_bg,
+            Axis::Row,
+            BoxStyle {
+                bg: Some(theme.color.accent),
+                border: None,
+                radius: theme.radius.sm,
+            },
+        );
+        ui.size(bar_fill, Length::Px(98), Length::Fill(1));
+
+        cx.open_window(WindowSpec::new("System Monitor", 520, 240), ui);
+    }
+    fn event(&mut self, _cx: &mut Ctx, _win: WinId, _ev: &AppEvent) {}
+}
+
+fn build_mockup_session(w: i32, h: i32, theme: &Theme) -> Session {
+    let mut session = Session::new(w, h);
+    session.desktop.dock = vec![
+        DockItem { name: "Terminal".into(), icon: Icon::Terminal, running: true },
+        DockItem { name: "Files".into(), icon: Icon::Folder, running: true },
+        DockItem { name: "Text Editor".into(), icon: Icon::FileCode, running: false },
+        DockItem { name: "Tomato Store".into(), icon: Icon::Store, running: false },
+        DockItem { name: "System Monitor".into(), icon: Icon::Activity, running: true },
+        DockItem { name: "Settings".into(), icon: Icon::Settings, running: true },
+    ];
+    session.desktop.launcher_items = vec![
+        MenuItem::new("Terminal").icon(Icon::Terminal),
+        MenuItem::new("Files").icon(Icon::Folder),
+        MenuItem::new("Text Editor").icon(Icon::FileCode),
+        MenuItem::new("Tomato Store").icon(Icon::Store),
+        MenuItem::new("System Monitor").icon(Icon::Activity),
+        MenuItem::new("Settings").icon(Icon::Settings),
+        MenuItem::new("Hello GUI").icon(Icon::Info),
+        MenuItem::separator(),
+        MenuItem::new("Keyboard Shortcuts").icon(Icon::Keyboard),
+        MenuItem::new("About ospab.os").icon(Icon::Info),
+        MenuItem::new("Log out").icon(Icon::Power),
+    ];
+    session.desktop.set_status(
+        ShellStatus {
+            clock: "14:28".into(),
+            net: "OSTP Tunnel".into(),
+            net_up: true,
+            ostp: true,
+            volume: Some(80),
+        },
+        theme,
+    );
+
+    session.add_app(Box::new(AppHost::new(Box::new(MockupTerm), None)), VecDeque::new());
+    session.add_app(Box::new(AppHost::new(Box::new(MockupSettings), None)), VecDeque::new());
+    session.add_app(Box::new(AppHost::new(Box::new(MockupSysmon), None)), VecDeque::new());
+
+    session
+}
+
 fn desktop(out: &str, text: &mut TextEngine, theme: &Theme) {
     let t0 = Instant::now();
-    let (mut s, ids) = build_session(1280, 800, text, theme);
+    let mut s = build_mockup_session(1280, 800, theme);
     let build = t0.elapsed();
     let t1 = Instant::now();
     s.frame(0, text, theme);
@@ -60,23 +287,17 @@ fn desktop(out: &str, text: &mut TextEngine, theme: &Theme) {
     let mv = t3.elapsed() / n as u32;
     println!("host: build {:?}, first frame {:?}, recomposite {:?}, cursor-move frame {:?}", build, first, full, mv);
 
-    let fr = s.desktop.window(ids[2]).unwrap().rect;
-    s.input(&Event::PointerMove { x: fr.x + 220, y: fr.y + 46 + 28 + 4 + 28 + 14 }, text, theme);
+    // Save main desktop mockup
     s.frame(0, text, theme);
     save_png(&format!("{out}/desktop.png"), &s.desktop.back);
 
-    // Launcher open, Settings raised.
-    let sr = s.desktop.window(ids[1]).unwrap().rect;
-    s.input(&Event::PointerDown { x: sr.x + 300, y: sr.y + 15, button: MouseButton::Left }, text, theme);
-    s.frame(5_000, text, theme);
-    s.input(&Event::PointerUp { x: sr.x + 300, y: sr.y + 15, button: MouseButton::Left }, text, theme);
-    s.frame(5_100, text, theme);
+    // Launcher open
     s.desktop.open_launcher(text, theme);
     s.input(&Event::PointerMove { x: 60, y: 30 + 6 + 28 + 14 }, text, theme);
     s.frame(10_000, text, theme);
     save_png(&format!("{out}/desktop-launcher.png"), &s.desktop.back);
 
-    // Alt+Tab switcher over the dock hover.
+    // Alt+Tab switcher over the dock hover
     s.input(&Event::KeyDown { key: Key::Escape, mods: Modifiers::NONE, text: None }, text, theme);
     let alt = Modifiers { alt: true, ..Modifiers::NONE };
     s.input(&Event::KeyDown { key: Key::Tab, mods: alt, text: None }, text, theme);
@@ -135,10 +356,10 @@ fn gallery(out: &str, text: &mut TextEngine, theme: &Theme) {
     let f2 = ui.text_field(r, "ospab-aeterna", "");
     ui.width(f2, Length::Px(200));
     ui.force_state(f2, FORCE_FOCUS);
-    let f3 = ui.text_field(r, "Привет, мир — hello", "");
+    let f3 = ui.text_field(r, "Aeterna OS - ospab.os", "");
     ui.width(f3, Length::Px(220));
     ui.force_state(f3, FORCE_FOCUS);
-    ui.set_selection(f3, 0, 6);
+    ui.set_selection(f3, 0, 7);
     let f4 = ui.text_field(r, "read-only value", "");
     ui.width(f4, Length::Px(180));
     ui.set_enabled(f4, false);
@@ -173,7 +394,7 @@ fn gallery(out: &str, text: &mut TextEngine, theme: &Theme) {
     ui.size(card, Length::Fill(1), Length::Fill(1));
     ui.padding(card, Insets::xy(0, 4));
     let cols = vec![Column::new("Name", Length::Fill(1)), Column::new("Size", Length::Px(80)).right()];
-    let names = ["Documents", "Изображения", "kernel.elf", "notes.md", "screenshot.png", "archive.tar", "build.log", "music", "readme.txt", "Cargo.lock", "init.cfg", "zzz.bin"];
+    let names = ["Documents", "Pictures", "kernel.elf", "notes.md", "screenshot.png", "archive.tar", "build.log", "music", "readme.txt", "Cargo.lock", "init.cfg", "sysmon.tmt"];
     let items: Vec<ListItem> = names.iter().enumerate().map(|(i, n)| {
         let folder = i == 0 || i == 1 || i == 7;
         let it = ListItem::new(&[n, if folder { "—" } else { "12 KB" }]);
@@ -194,12 +415,12 @@ fn gallery(out: &str, text: &mut TextEngine, theme: &Theme) {
     ui.width(tc, Length::Fill(1));
     ui.gap(tc, 6);
     ui.label(tc, "TYPE SCALE", TextRole::Caption);
-    ui.label(tc, "Headline 20 — Системные настройки", TextRole::Headline);
-    ui.label(tc, "Title 15 semibold — Network", TextRole::Title);
+    ui.label(tc, "Headline 20 — System Settings", TextRole::Headline);
+    ui.label(tc, "Title 15 semibold — Network & Mesh VPN", TextRole::Title);
     ui.label(tc, "Body 13 — The quick brown fox jumps over the lazy dog", TextRole::Body);
-    ui.label(tc, "Strong 13 — Съешь же ещё этих мягких булок", TextRole::Strong);
-    ui.label(tc, "Secondary 13 — tomato checks tmt.ospab.org daily", TextRole::Secondary);
-    ui.label(tc, "Caption 11 — 16 items · 2.1 GB free", TextRole::Caption);
+    ui.label(tc, "Strong 13 — Spatial Desktop Navigation (Aet + Space)", TextRole::Strong);
+    ui.label(tc, "Secondary 13 — tomato package manager queries /var/lib/tomato", TextRole::Secondary);
+    ui.label(tc, "Caption 11 — 16 items · 6.7 GB free", TextRole::Caption);
     ui.label(tc, "Mono 13 — fn main() -> ! { loop {} } 0O1lI", TextRole::Mono);
     let p = ui.paragraph(tc, "Wrapping: long text is broken at spaces to fit its box, and a single label can also be cut with an ellipsis when it would overflow its column width.", TextRole::Secondary);
     ui.width(p, Length::Fill(1));
@@ -241,6 +462,50 @@ fn gallery(out: &str, text: &mut TextEngine, theme: &Theme) {
     save_png(&format!("{out}/gallery.png"), &s);
 }
 
+fn splash(out: &str) {
+    let w = 1280;
+    let h = 800;
+    let mut s = Surface::new(w, h);
+    let mut splash = oos_ui::splash::SplashScreen::new();
+    splash.logo.yaw = 0.50; // aesthetic perspective angle
+    splash.render(&mut s);
+    save_png(&format!("{out}/splash.png"), &s);
+}
+
+fn splash_reel(out: &str) {
+    // 4 columns x 2 rows of 3D rotation angles (0..315 deg)
+    let cell_w = 280;
+    let cell_h = 280;
+    let cols = 4;
+    let rows = 2;
+    let total_w = cell_w * cols;
+    let total_h = cell_h * rows;
+    let mut s = Surface::new(total_w, total_h);
+    s.clear(Color::hex(0x06080E).premul());
+
+    let mut logo = oos_ui::splash::Aeterna3DLogo::new();
+    let mut text_engine = default_text_engine();
+
+    for i in 0..8 {
+        let col = i % cols;
+        let row = i / cols;
+        let cx = (col * cell_w + cell_w / 2) as f32;
+        let cy = (row * cell_h + cell_h / 2 - 10) as f32;
+        let deg = i * 45;
+        logo.yaw = deg as f32 * (core::f32::consts::PI / 180.0);
+        logo.render(&mut s, cx, cy, 65.0);
+
+        let label = format!("{}°", deg);
+        let mut cv = Canvas::new(s.view_mut());
+        let lw = text_engine.measure(0, 11, &label);
+        let lx = (cx - lw as f32 * 0.5) as i32;
+        let ly = (row * cell_h + cell_h - 24) as i32;
+        text_engine.draw(&mut cv, lx, ly, 0, 11, Color::hex(0x6A7B9B), &label);
+    }
+
+    save_png(&format!("{out}/splash-3d-reel.png"), &s);
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/mockups").to_string());
     std::fs::create_dir_all(&out).unwrap();
@@ -248,4 +513,6 @@ fn main() {
     let mut text = default_text_engine();
     desktop(&out, &mut text, &theme);
     gallery(&out, &mut text, &theme);
+    splash(&out);
+    splash_reel(&out);
 }

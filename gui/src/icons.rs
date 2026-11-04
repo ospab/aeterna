@@ -28,12 +28,16 @@ pub enum Icon {
     Power,
     Grid,
     Logo,
+    Aet,
     Display,
     Network,
     Keyboard,
     Lock,
     Info,
     Sound,
+    Activity,
+    Palette,
+    Store,
 }
 
 /// Draw `icon` centred in `r` (designed for 16x16; scales with min(w, h)).
@@ -166,6 +170,21 @@ pub fn draw(c: &mut Canvas, icon: Icon, r: Rect, color: Color) {
             let (dx, dy) = p(12.6, 3.4);
             c.fill_circle(dx, dy, 2.0 * s, color);
         }
+        Icon::Aet => {
+            // Elegant ligature Æ (Aeterna / Aet key)
+            // Left diagonal leg of A
+            line(c, (1.5, 14.0), (6.5, 2.0));
+            // Shared vertical stem between A and E
+            line(c, (6.5, 2.0), (6.5, 14.0));
+            // Crossbar of A
+            line(c, (4.0, 8.5), (6.5, 8.5));
+            // Top bar of E
+            line(c, (6.5, 2.0), (14.5, 2.0));
+            // Middle bar of E
+            line(c, (6.5, 8.0), (12.5, 8.0));
+            // Bottom bar of E
+            line(c, (6.5, 14.0), (14.5, 14.0));
+        }
         Icon::Display => {
             rr(c, 1.0, 2.0, 14.0, 9.5, 2.0, false);
             line(c, (5.5, 14.0), (10.5, 14.0));
@@ -204,6 +223,30 @@ pub fn draw(c: &mut Canvas, icon: Icon, r: Rect, color: Color) {
             line(c, (8.0, 7.5), (8.0, 11.5));
             let (dx, dy) = p(8.0, 5.0);
             c.fill_circle(dx, dy, 1.0 * s, color);
+        }
+        Icon::Activity => {
+            line(c, (1.5, 8.5), (4.5, 8.5));
+            line(c, (4.5, 8.5), (6.0, 11.5));
+            line(c, (6.0, 11.5), (8.5, 3.5));
+            line(c, (8.5, 3.5), (10.5, 13.5));
+            line(c, (10.5, 13.5), (12.0, 8.5));
+            line(c, (12.0, 8.5), (14.5, 8.5));
+        }
+        Icon::Palette => {
+            let (cx, cy) = p(8.0, 8.0);
+            c.stroke_circle(cx, cy, 6.5 * s, lw, color);
+            for (x, y) in [(5.5, 6.0), (8.0, 5.0), (10.5, 6.0)] {
+                let (a, b) = p(x, y);
+                c.fill_circle(a, b, 1.0 * s, color);
+            }
+        }
+        Icon::Store => {
+            rr(c, 2.5, 5.0, 11.0, 9.5, 1.5, false);
+            let (cx, cy) = p(8.0, 5.0);
+            let saved = c.save();
+            c.clip_to(Rect::new(r.x, r.y, r.w, (cy - r.y as f32) as i32 + 1));
+            c.stroke_circle(cx, cy, 3.0 * s, lw, color);
+            c.restore(saved);
         }
     }
 }

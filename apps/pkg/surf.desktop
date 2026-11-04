@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Surf Browser
+Exec=/usr/bin/surf
+Icon=Network
+Categories=Network;WebBrowser;

@@ -45,7 +45,7 @@ ISO грузится на машинах с BIOS и с UEFI, с CD и с USB-ф�
 
 ```
 # uname -a
-AETERNA ospab 1.1.0 #181 e8f4f4f+ 2026-10-09 x86_64 ospab.os
+ÆTERNA ospab 1.1.0 #181 e8f4f4f+ 2026-10-09 x86_64 ospab.os
 ```
 
 Переменные окружения:

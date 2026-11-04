@@ -44,6 +44,15 @@ pub fn screen_acquire(info: u64) -> i64 {
     if !crate::arch::x86_64::framebuffer::acquire_screen(pid) {
         return E::Busy as i64;
     }
+    // Activate VMware SVGA II hardware FIFO so flush_screen sends hardware display updates
+    crate::drivers::gpu::svga_activate();
+    let fb = match crate::arch::x86_64::framebuffer::info() {
+        Some(f) => f,
+        None => {
+            crate::arch::x86_64::framebuffer::release_screen(pid);
+            return E::NotSupported as i64;
+        }
+    };
     let va = match map_framebuffer(&fb) {
         Ok(v) => v,
         Err(e) => {

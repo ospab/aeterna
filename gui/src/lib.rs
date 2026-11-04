@@ -18,6 +18,7 @@
 
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![allow(clippy::too_many_arguments)]
+#![allow(static_mut_refs)]
 
 extern crate alloc;
 
@@ -37,6 +38,7 @@ pub mod menu;
 pub mod proto;
 pub mod session;
 pub mod shadow;
+pub mod splash;
 pub mod surface;
 pub mod text;
 pub mod theme;
@@ -47,6 +49,7 @@ pub use canvas::{Canvas, Filter};
 pub use color::Color;
 pub use event::{CursorShape, Event, Key, Modifiers, MouseButton};
 pub use geom::{Insets, Point, Rect, Size};
+pub use splash::{Aeterna3DLogo, AeternaMonolithMesh, MonolithTheme, SplashScreen};
 pub use surface::{Pixels, PixelsMut, Surface};
 pub use text::TextEngine;
 pub use theme::{Theme, DARK};

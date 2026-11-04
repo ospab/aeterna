@@ -2,7 +2,7 @@
 SPDX-License-Identifier: AGPL-3.0-only
 Copyright (c) 2026 ospab
 
-axon — coreutils for ospab.os (AETERNA)
+axon — coreutils for ospab.os (æterna)
 
 All utilities work through the VFS layer (crate::fs::*) and the plum
 stream layer (plum::io): stdout/stderr can be piped or redirected, and

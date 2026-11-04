@@ -189,6 +189,7 @@ pub fn out_is_captured() -> bool {
 }
 
 fn screen_write(s: &str, color: u32) {
+    crate::arch::x86_64::serial::write_str(s);
     // Large outputs: draw line by line and stop as soon as Ctrl+C is pressed.
     if s.len() > 256 {
         for line in s.split_inclusive('\n') {

@@ -2,7 +2,7 @@
 SPDX-License-Identifier: AGPL-3.0-only
 Copyright (c) 2026 ospab
 
-plum — command shell for ospab.os (AETERNA)
+plum — command shell for ospab.os (æterna)
 
 A POSIX-sh-like shell interpreter (see parse.rs for the grammar):
   - variables ($VAR, ${VAR:-x}, ${#VAR}, $1..$9, $#, $@, $?), export/unset
@@ -216,7 +216,7 @@ pub const CONSOLE_COMMANDS: &[&str] = &[
     "help", "clear", "ver", "version", "uname", "whoami", "hostname", "date", "about",
     "meminfo", "free", "uptime", "dmesg", "lsmem", "ifconfig", "netdiag", "soundtest",
     "vol", "mute", "ntpdate", "sync", "dump_disk", "changelog", "reboot", "shutdown",
-    "poweroff", "halt", "install", "history", "tutor", "doom", "bench", "ring3test", "testmode",
+    "poweroff", "halt", "install", "history", "tutor", "doom",
 ];
 
 /// Get the value of an environment variable

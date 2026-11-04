@@ -1,0 +1,23 @@
+[package]
+name = "sysmon"
+description = "System Monitor for ospab.os (CPU, RAM, Tasks, SMP)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "sysmon_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sysmon"
+path = "src/main.rs"
+required-features = ["ring3"]
+
+[features]
+default = ["ring3"]
+ring3 = ["dep:liboos"]
+
+[dependencies]
+oos-ui = { path = "../../gui", default-features = true }
+liboos = { path = "../../user/liboos", optional = true }

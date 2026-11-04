@@ -646,6 +646,9 @@ fn info(name: &str, files_only: bool) {
     io::out(&alloc::format!("Name           : {}\n", name));
     io::out(&alloc::format!("Version        : {}\n", record_field(&rec, "version").unwrap_or("?")));
     io::out(&alloc::format!("Description    : {}\n", record_field(&rec, "description").unwrap_or("")));
+    if let Some(gui) = record_field(&rec, "gui") {
+        io::out(&alloc::format!("GUI            : {}\n", gui));
+    }
     io::out(&alloc::format!("Depends on     : {}\n", record_field(&rec, "depends").filter(|d| !d.is_empty()).unwrap_or("None")));
     io::out(&alloc::format!("Installed from : {}\n", record_field(&rec, "installed_from").unwrap_or("?")));
     io::out(&alloc::format!("Files          : {}\n", files));
@@ -1157,6 +1160,11 @@ fn install_blob(data: &[u8], source: &str, trusted: bool) -> bool {
     if let Some(d) = record_field(&meta, "description") {
         rec.push_str("description=");
         rec.push_str(d);
+        rec.push('\n');
+    }
+    if let Some(g) = record_field(&meta, "gui") {
+        rec.push_str("gui=");
+        rec.push_str(g);
         rec.push('\n');
     }
     if let Some(d) = record_field(&meta, "depends") {

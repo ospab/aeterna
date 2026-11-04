@@ -243,7 +243,7 @@ fn new_tcb(name: &str, priority: Priority) -> TaskControlBlock {
 }
 
 pub fn init() {
-    let mut idle = new_tcb("idle", Priority::Idle);
+    let mut idle = new_tcb("idle", Priority::Normal);
     idle.state = TaskState::Running;
     idle.cr3 = current_cr3();
     idle.capabilities = alloc::vec![Capability::Serial, Capability::System];

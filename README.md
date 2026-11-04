@@ -13,7 +13,7 @@
 </div>
 
 ospab.os is a closed, vertically integrated operating system written from scratch in Rust.
-Its kernel is called AETERNA. It makes no attempt to run Linux or Windows programs: the
+Its kernel is called æterna (ÆTERNA). It makes no attempt to run Linux or Windows programs: the
 bootloader, kernel, drivers, network stack, shell, package manager and tools are written
 together and fit each other. It belongs to the ospab ecosystem and speaks the
 [OSTP](https://github.com/ospab/ostp) transport natively.

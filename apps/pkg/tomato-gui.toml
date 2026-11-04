@@ -1,0 +1,14 @@
+name = "tomato-gui"
+version = "0.1.0"
+description = "Tomato Software Store and Package Manager (GUI)"
+arch = "x86_64"
+gui = true
+depends = []
+
+[[files]]
+src = "../target/x86_64-unknown-oos/release/tomato-gui"
+dest = "/usr/bin/tomato-gui"
+
+[[files]]
+src = "tomato.desktop"
+dest = "/usr/share/applications/tomato.desktop"

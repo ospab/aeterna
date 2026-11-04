@@ -56,6 +56,7 @@ pub enum ShellAction {
     Dock(usize),
     Status,
     Clock,
+    Logout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +217,21 @@ impl Desktop {
         Rect::new(0, self.height - TASKBAR_H, self.width, TASKBAR_H)
     }
 
+    pub fn taskbar_layout(&self, avail: i32, count: usize) -> (i32, bool, usize) {
+        if count == 0 || avail <= 0 { return (0, false, 0); }
+        let per_tab = avail / count as i32;
+        if per_tab >= 80 {
+            (per_tab.min(160), false, count)
+        } else {
+            let icon_w = per_tab.clamp(32, 42);
+            let mut visible = (avail / icon_w) as usize;
+            if visible < count {
+                visible = ((avail - 38) / icon_w).max(1) as usize;
+            }
+            (icon_w, true, visible.min(count))
+        }
+    }
+
     pub fn start_menu_rect(&self) -> Rect {
         Rect::new(8, (self.height - TASKBAR_H - 450).max(10), 360, 442)
     }
@@ -260,12 +276,24 @@ impl Desktop {
 
     #[inline]
     pub fn window_screen_rect(&self, w: &WmWindow) -> Rect {
-        Rect::new(
-            w.rect.x - math::round(self.cam_x),
-            w.rect.y - math::round(self.cam_y),
-            w.rect.w,
-            w.rect.h,
-        )
+        if (self.zoom - 1.0).abs() < 0.005 {
+            Rect::new(
+                w.rect.x - math::round(self.cam_x),
+                w.rect.y - math::round(self.cam_y),
+                w.rect.w,
+                w.rect.h,
+            )
+        } else {
+            let scx = self.width as f32 * 0.5;
+            let scy = (self.height - TASKBAR_H) as f32 * 0.5;
+            let cx = self.cam_x + scx;
+            let cy = self.cam_y + scy;
+            let sx = math::round(scx + (w.rect.x as f32 - cx) * self.zoom);
+            let sy = math::round(scy + (w.rect.y as f32 - cy) * self.zoom);
+            let sw = math::round(w.rect.w as f32 * self.zoom).max(48);
+            let sh = math::round(w.rect.h as f32 * self.zoom).max(36);
+            Rect::new(sx, sy, sw, sh)
+        }
     }
 
     fn extent(r: Rect) -> Rect { r.outset(40).offset(0, 12) }
@@ -295,10 +323,12 @@ impl Desktop {
         if w.saved.is_none() {
             w.saved = Some(w.rect);
         }
+        let cam_ix = math::round(self.cam_x);
+        let cam_iy = math::round(self.cam_y);
         match side {
-            SnapSide::Left => w.rect = Rect::new(0, 0, self.width / 2, wa.h),
-            SnapSide::Right => w.rect = Rect::new(self.width / 2, 0, self.width / 2, wa.h),
-            SnapSide::Maximize => w.rect = wa,
+            SnapSide::Left => w.rect = Rect::new(cam_ix, cam_iy, self.width / 2, wa.h),
+            SnapSide::Right => w.rect = Rect::new(cam_ix + self.width / 2, cam_iy, self.width / 2, wa.h),
+            SnapSide::Maximize => w.rect = Rect::new(cam_ix, cam_iy, wa.w, wa.h),
             SnapSide::Restore => {
                 if let Some(saved) = w.saved.take() {
                     w.rect = saved;
@@ -326,12 +356,36 @@ impl Desktop {
             self.invalidate_all();
         }
 
+        // Zoom smooth lerp
+        let dz = self.target_zoom - self.zoom;
+        if dz.abs() > 0.004 {
+            self.zoom += dz * 0.25;
+            self.invalidate_all();
+        } else if self.zoom != self.target_zoom {
+            self.zoom = self.target_zoom;
+            self.invalidate_all();
+        }
+
         // Expire toast notifications
         let old_count = self.toasts.len();
         self.toasts.retain(|t| t.expire_at > now);
         if self.toasts.len() != old_count {
             self.invalidate_all();
         }
+    }
+
+    pub fn toggle_overview(&mut self) {
+        if self.overview_mode || self.target_zoom < 0.85 {
+            self.target_zoom = 1.0;
+            self.overview_mode = false;
+            if let Some(f) = self.focused() {
+                self.center_on_window(f);
+            }
+        } else {
+            self.target_zoom = 0.55;
+            self.overview_mode = true;
+        }
+        self.invalidate_all();
     }
 
     pub fn push_toast(&mut self, title: &str, body: &str, icon: Icon, duration_ms: u64, now: u64) {
@@ -545,8 +599,109 @@ impl Desktop {
 
         // ── Keyboard shell shortcuts ──────────────────────────────────────────
         if let Event::KeyDown { key, mods, .. } = ev {
-            // Aet + Shift + Arrow: Aero Snapping
-            if mods.meta && mods.shift {
+            // Track Aet/Meta tap vs combo
+            if key == Key::Meta {
+                self.aet_down = true;
+                self.aet_combo = false;
+                return;
+            }
+            if self.aet_down {
+                self.aet_combo = true;
+            }
+
+            // Aet + Digit (1..9): Launch or switch dock item
+            if mods.meta {
+                if let Key::Char(c) = key {
+                    if ('1'..='9').contains(&c) {
+                        let idx = (c as u8 - b'1') as usize;
+                        self.actions.push(ShellAction::Dock(idx));
+                        return;
+                    }
+                }
+            }
+
+            // Aet + Space / Aet + O: Toggle Endless Canvas Overview
+            if mods.meta && (key == Key::Char(' ') || key == Key::Char('o') || key == Key::Char('O')) {
+                self.toggle_overview();
+                return;
+            }
+
+            // Aet + D: Show Desktop / Minimize All
+            if mods.meta && (key == Key::Char('d') || key == Key::Char('D')) {
+                let any_unminimized = self.windows.iter().any(|w| w.mapped && !w.minimized);
+                for w in self.windows.iter_mut() {
+                    if w.mapped {
+                        w.minimized = any_unminimized;
+                    }
+                }
+                if any_unminimized {
+                    for w in self.windows.iter_mut() {
+                        if w.focused {
+                            w.focused = false;
+                            bus.to_client.push_back(ToClient::Focus { id: w.id, focused: false });
+                        }
+                    }
+                } else {
+                    self.focus_next(bus, theme);
+                }
+                self.invalidate_all();
+                return;
+            }
+
+            // Aet + Q / Alt + F4: Close active window
+            if (mods.meta && (key == Key::Char('q') || key == Key::Char('Q'))) || (mods.alt && key == Key::F(4)) {
+                if let Some(f) = self.focused() {
+                    bus.to_client.push_back(ToClient::CloseRequested { id: f });
+                }
+                return;
+            }
+
+            // Aet + S: Open Settings
+            if mods.meta && (key == Key::Char('s') || key == Key::Char('S')) {
+                self.actions.push(ShellAction::Launcher(6));
+                return;
+            }
+
+            // Aet + T: Open Terminal
+            if mods.meta && (key == Key::Char('t') || key == Key::Char('T')) {
+                self.actions.push(ShellAction::Launcher(0));
+                return;
+            }
+
+            // Aet + E: Open Files
+            if mods.meta && (key == Key::Char('e') || key == Key::Char('E')) {
+                self.actions.push(ShellAction::Launcher(1));
+                return;
+            }
+
+            // Aet + B / Aet + W: Open Browser (Surf)
+            if mods.meta && (key == Key::Char('b') || key == Key::Char('B') || key == Key::Char('w') || key == Key::Char('W')) {
+                self.actions.push(ShellAction::Launcher(3));
+                return;
+            }
+
+            // Aet + A: Toggle Quick Settings / Action Center
+            if mods.meta && (key == Key::Char('a') || key == Key::Char('A')) {
+                self.toggle_flyout(ShellFlyout::QuickSettings);
+                return;
+            }
+
+            // Aet + C: Toggle Calendar
+            if mods.meta && (key == Key::Char('c') || key == Key::Char('C')) {
+                self.toggle_flyout(ShellFlyout::Calendar);
+                return;
+            }
+
+            // Aet + Home: Reset canvas camera origin
+            if mods.meta && key == Key::Home {
+                self.target_cam_x = 0.0;
+                self.target_cam_y = 0.0;
+                self.invalidate_all();
+                return;
+            }
+
+            // Aet + Arrow: Aero Snapping & Maximizing
+            if mods.meta && !mods.ctrl {
                 match key {
                     Key::Left => { self.snap_focused(SnapSide::Left, bus, theme); return; }
                     Key::Right => { self.snap_focused(SnapSide::Right, bus, theme); return; }
@@ -556,28 +711,34 @@ impl Desktop {
                 }
             }
 
-            // Aet + Arrow: Spatial Endless Navigation
-            if mods.meta && !mods.shift && !mods.ctrl {
+            // Ctrl+Alt+Arrow or Aet+Shift+Arrow: Spatial Endless Navigation across canvas
+            if (mods.ctrl && mods.alt) || (mods.meta && mods.shift) {
                 match key {
                     Key::Left => { self.navigate_direction(Direction::Left, bus, theme); return; }
                     Key::Right => { self.navigate_direction(Direction::Right, bus, theme); return; }
                     Key::Up => { self.navigate_direction(Direction::Up, bus, theme); return; }
                     Key::Down => { self.navigate_direction(Direction::Down, bus, theme); return; }
-                    Key::Char(' ') => {
-                        if let Some(f) = self.focused() {
-                            self.center_on_window(f);
-                        } else {
-                            self.target_cam_x = 0.0;
-                            self.target_cam_y = 0.0;
-                        }
+                    _ => {}
+                }
+            }
+
+            // Overview Mode Spatial Keyboard Navigation
+            if (self.overview_mode || self.zoom < 0.85) && self.flyout == ShellFlyout::None {
+                match key {
+                    Key::Left => { self.navigate_direction(Direction::Left, bus, theme); return; }
+                    Key::Right => { self.navigate_direction(Direction::Right, bus, theme); return; }
+                    Key::Up => { self.navigate_direction(Direction::Up, bus, theme); return; }
+                    Key::Down => { self.navigate_direction(Direction::Down, bus, theme); return; }
+                    Key::Enter | Key::Escape => {
+                        self.toggle_overview();
                         return;
                     }
                     _ => {}
                 }
             }
 
-            // Alt+Tab Switcher
-            if key == Key::Tab && mods.alt {
+            // Alt+Tab / Aet+Tab Window Switcher
+            if key == Key::Tab && (mods.alt || mods.meta) {
                 let list = self.switch_list();
                 if list.is_empty() { return; }
                 let n = list.len();
@@ -593,21 +754,19 @@ impl Desktop {
                 return;
             }
 
-            // Alt+F4 Close
-            if key == Key::F(4) && mods.alt {
-                if let Some(f) = self.focused() { bus.to_client.push_back(ToClient::CloseRequested { id: f }); }
-                return;
-            }
-
-            // Aet / Meta: Toggle Start Menu
-            if key == Key::Meta {
-                self.toggle_flyout(ShellFlyout::Start);
-                return;
-            }
-
-            // Start Menu search input typing
+            // Start Menu search input & keyboard navigation
             if self.flyout == ShellFlyout::Start {
                 match key {
+                    Key::Up => {
+                        self.start_hover_app = Some(self.start_hover_app.map_or(0, |i| i.saturating_sub(1)));
+                        self.damage.add(self.start_menu_rect());
+                        return;
+                    }
+                    Key::Down => {
+                        self.start_hover_app = Some(self.start_hover_app.map_or(0, |i| (i + 1).min(5)));
+                        self.damage.add(self.start_menu_rect());
+                        return;
+                    }
                     Key::Char(c) => {
                         self.search_input.push(c);
                         self.damage.add(self.start_menu_rect());
@@ -624,8 +783,8 @@ impl Desktop {
                         return;
                     }
                     Key::Enter => {
-                        // Launch first matching app
-                        self.actions.push(ShellAction::Launcher(0));
+                        let idx = self.start_hover_app.unwrap_or(0);
+                        self.actions.push(ShellAction::Launcher(idx));
                         self.flyout = ShellFlyout::None;
                         self.invalidate_all();
                         return;
@@ -635,12 +794,26 @@ impl Desktop {
             }
         }
 
-        if let Event::KeyUp { key: Key::Alt, .. } = ev {
-            if let Some(sel) = self.switcher.take() {
-                let list = self.switch_list();
-                self.damage.add(self.switcher_rect(list.len()).outset(40));
-                if let Some(&id) = list.get(sel) { self.activate(id, bus, theme); }
+        if let Event::KeyUp { key, .. } = ev {
+            // Short tap of Aet/Meta without combos opens/closes Start Menu
+            if key == Key::Meta {
+                let was_down = self.aet_down;
+                let had_combo = self.aet_combo;
+                self.aet_down = false;
+                self.aet_combo = false;
+                if was_down && !had_combo {
+                    self.toggle_flyout(ShellFlyout::Start);
+                }
                 return;
+            }
+
+            if key == Key::Alt || (key == Key::Meta && self.switcher.is_some()) {
+                if let Some(sel) = self.switcher.take() {
+                    let list = self.switch_list();
+                    self.damage.add(self.switcher_rect(list.len()).outset(40));
+                    if let Some(&id) = list.get(sel) { self.activate(id, bus, theme); }
+                    return;
+                }
             }
         }
 
@@ -659,7 +832,7 @@ impl Desktop {
                             self.flyout = ShellFlyout::None;
                             self.invalidate_all();
                         } else if self.start_hover_power {
-                            self.actions.push(ShellAction::Launcher(8)); // Logout
+                            self.actions.push(ShellAction::Logout);
                             self.flyout = ShellFlyout::None;
                             self.invalidate_all();
                         }
@@ -779,11 +952,11 @@ impl Desktop {
                     let items = self.windows.iter().filter(|w| w.mapped).collect::<Vec<_>>();
                     let n = items.len();
                     if n > 0 {
-                        let avail = tray_r.x - 8 - dock_end_x;
-                        let item_w = (avail / n as i32).clamp(90, 160);
+                        let avail = (tray_r.x - 8 - dock_end_x).max(40);
+                        let (item_w, _, visible_count) = self.taskbar_layout(avail, n);
                         let rel_x = px - dock_end_x;
                         let idx = (rel_x / item_w) as usize;
-                        if idx < n {
+                        if idx < visible_count && idx < n {
                             self.hover_taskbar_item = Some(items[idx].id);
                         }
                     }
@@ -831,6 +1004,9 @@ impl Desktop {
             }
 
             Event::PointerDown { button, .. } => {
+                if self.aet_down {
+                    self.aet_combo = true;
+                }
                 let tb = self.taskbar_rect();
 
                 // 1. Taskbar interaction
@@ -845,8 +1021,7 @@ impl Desktop {
                         return;
                     }
                     if self.hover_overview {
-                        self.overview_mode = !self.overview_mode;
-                        self.invalidate_all();
+                        self.toggle_overview();
                         return;
                     }
                     if self.hover_tray {
@@ -905,6 +1080,11 @@ impl Desktop {
                 // 4. Click on window
                 if let Some(i) = self.window_at(px, py, true) {
                     let id = self.windows[i].id;
+                    if self.overview_mode || self.zoom < 0.85 {
+                        self.activate(id, bus, theme);
+                        self.toggle_overview();
+                        return;
+                    }
                     if !self.windows[i].focused || self.order.last() != Some(&id) { self.activate(id, bus, theme); }
 
                     let is_double_click = (px - self.last_click_pos.x).abs() < 8
@@ -933,7 +1113,9 @@ impl Desktop {
                         && self.last_click_win.is_none();
 
                     if is_double_click {
-                        if let Some(f) = self.focused() {
+                        if self.overview_mode || self.zoom < 0.85 {
+                            self.toggle_overview();
+                        } else if let Some(f) = self.focused() {
                             self.center_on_window(f);
                         } else {
                             self.target_cam_x = 0.0;
@@ -986,7 +1168,15 @@ impl Desktop {
             }
 
             Event::Wheel { dy, .. } => {
-                if let Some(i) = self.window_at(px, py, false) { self.send_input(i, Event::Wheel { x: px, y: py, dy }, bus); }
+                let on_win = self.window_at(px, py, false);
+                if self.mods.ctrl || on_win.is_none() {
+                    let step = if dy > 0 { 0.1 } else { -0.1 };
+                    self.target_zoom = (self.target_zoom + step).clamp(0.4, 1.4);
+                    self.overview_mode = self.target_zoom < 0.85;
+                    self.invalidate_all();
+                } else if let Some(i) = on_win {
+                    self.send_input(i, Event::Wheel { x: px, y: py, dy }, bus);
+                }
             }
 
             Event::KeyDown { .. } | Event::KeyUp { .. } => {
@@ -1434,10 +1624,10 @@ impl Desktop {
         let n = items.len();
         if n > 0 {
             let start_x = cur_x;
-            let avail = (tray_r.x - 12 - start_x).max(100);
-            let item_w = (avail / n as i32).clamp(90, 160);
+            let avail = (tray_r.x - 12 - start_x).max(40);
+            let (item_w, is_compact, visible_count) = self.taskbar_layout(avail, n);
 
-            for (i, w) in items.iter().enumerate() {
+            for (i, w) in items.iter().take(visible_count).enumerate() {
                 let tab_r = Rect::new(start_x + i as i32 * item_w, tb.y + 4, item_w - 4, 38);
                 let is_hovered = self.hover_taskbar_item == Some(w.id);
                 let fill = if w.focused {
@@ -1450,20 +1640,38 @@ impl Desktop {
                 c.fill_round_rect(tab_r, 6, fill);
                 c.stroke_round_rect(tab_r, 6, 1, if w.focused { col.accent.with_alpha(100) } else { col.hairline });
 
-                // Icon + Title
-                icons::draw(c, w.icon, Rect::new(tab_r.x + 8, tab_r.y + (tab_r.h - 16) / 2, 16, 16), if w.minimized { col.text_disabled } else { col.text });
-                let tw_max = tab_r.w - 36;
-                if tw_max > 20 {
-                    text.draw_ellipsis(c, tab_r.x + 28, tab_r.y + (tab_r.h - lm.height) / 2, tw_max, st.font, st.size,
-                                       if w.focused { col.text } else { col.text_secondary }, &w.title);
+                if is_compact {
+                    icons::draw(c, w.icon, Rect::new(tab_r.x + (tab_r.w - 18) / 2, tab_r.y + (tab_r.h - 18) / 2, 18, 18),
+                                if w.minimized { col.text_disabled } else if w.focused { col.accent_text } else { col.text });
+                } else {
+                    icons::draw(c, w.icon, Rect::new(tab_r.x + 8, tab_r.y + (tab_r.h - 16) / 2, 16, 16),
+                                if w.minimized { col.text_disabled } else { col.text });
+                    let tw_max = tab_r.w - 36;
+                    if tw_max > 20 {
+                        text.draw_ellipsis(c, tab_r.x + 28, tab_r.y + (tab_r.h - lm.height) / 2, tw_max, st.font, st.size,
+                                           if w.focused { col.text } else { col.text_secondary }, &w.title);
+                    }
                 }
 
-                // Windows active bottom indicator line
+                // Active bottom indicator line
                 if w.focused {
                     c.fill_round_rect(Rect::new(tab_r.x + 6, tb.bottom() - 3, tab_r.w - 12, 2), 1, col.accent);
                 } else if !w.minimized {
                     c.fill_round_rect(Rect::new(tab_r.x + tab_r.w / 2 - 8, tb.bottom() - 3, 16, 2), 1, col.text_disabled);
                 }
+            }
+
+            // If windows overflow, show compact "+N" pill
+            if visible_count < n {
+                let overflow = n - visible_count;
+                let badge_r = Rect::new(start_x + visible_count as i32 * item_w, tb.y + 6, 34, 34);
+                c.fill_round_rect(badge_r, 6, Color::white_a(24));
+                let cap = theme.text.caption;
+                let cm = text.metrics(cap.font, cap.size);
+                let badge_txt = format!("+{}", overflow);
+                let bw = text.measure(cap.font, cap.size, &badge_txt);
+                text.draw(c, badge_r.x + (badge_r.w - bw) / 2, badge_r.y + (badge_r.h - cm.height) / 2,
+                          cap.font, cap.size, col.accent_text, &badge_txt);
             }
         }
     }
@@ -1595,12 +1803,12 @@ impl Desktop {
         let hm = text.metrics(hl.font, hl.size);
         text.draw(c, cal.x + 18, cal.y + 16, hl.font, hl.size, col.text, &self.status.clock);
         let cap = theme.text.caption;
-        text.draw(c, cal.x + 18, cal.y + 18 + hm.height, cap.font, cap.size, col.text_secondary, "Вторник, 3 ноября 2026");
+        text.draw(c, cal.x + 18, cal.y + 18 + hm.height, cap.font, cap.size, col.text_secondary, "Tuesday, Nov 3, 2026");
 
         c.hline(cal.x + 14, cal.right() - 14, cal.y + 68, col.hairline);
 
         // Calendar Grid Header
-        let days = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+        let days = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
         let col_w = (cal.w - 28) / 7;
         for (i, d) in days.iter().enumerate() {
             text.draw(c, cal.x + 14 + i as i32 * col_w + 6, cal.y + 78, cap.font, cap.size, col.accent_text, d);
@@ -1636,11 +1844,11 @@ impl Desktop {
         c.stroke_round_rect(cm, 8, 1, col.hairline_strong);
 
         let items = [
-            ("Терминал", Icon::Terminal),
-            ("Новый файл", Icon::FileCode),
-            ("Task View (Обзор)", Icon::Grid),
-            ("Центрировать холст", Icon::Aet),
-            ("Настройки экрана", Icon::Settings),
+            ("Terminal", Icon::Terminal),
+            ("New File", Icon::FileCode),
+            ("Overview (Aet + Space)", Icon::Grid),
+            ("Center Canvas (Aet + Home)", Icon::Aet),
+            ("Display Settings", Icon::Settings),
         ];
 
         let st = theme.text.body;

@@ -85,22 +85,60 @@ Rules that hold for every transport:
 The in-kernel transport is `proto::Bus` (two queues) and `SharedSurface` is
 `Rc<RefCell<Surface>>`.
 
-## Window manager
+## Window manager (Endless Spatial Desktop)
 
-Implemented in `gui/src/desktop.rs`.
+Implemented in `gui/src/desktop.rs`. The environment is designed around an **infinite 2D canvas** (Endless Desktop), where the screen acts as a moving camera over the world space of windows:
 
 | Feature | Behaviour |
 |---|---|
-| Move | Drag the title bar. Double click zooms |
+| **Aet** key (`Æ`, Meta / Win) | The system modifier key. Short tap opens/closes the application launcher menu |
+| **Aet + Space** | Toggles spatial desktop overview mode (camera smoothly zooms out to reveal full world canvas) |
+| **Aet + Arrow keys** (`←`, `→`, `↑`, `↓`) | **Spatial navigation**: jump between closest windows in overview; or snap/maximize |
+| **Aet + Up Arrow** | Maximize focused window to full screen |
+| **Aet + Down Arrow** | Restore window from maximized / minimize |
+| **Aet + Left / Right** | Snap focused window to left or right 50% screen half |
+| **Aet + Home** | Smoothly recenters camera on canvas origin |
+| **Aet + D** | Show / Hide desktop (minimize all windows) |
+| **Aet + Q** / **Alt + F4** | Close focused window |
+| **Aet + Tab** | Switcher overlay: cycle through running windows |
+| **Aet + 1..9** | Focus or launch Dock applications |
+| **Aet + S** / **Aet + C** | Quick-open Settings / Calendar |
+| **Mouse Wheel on Canvas** | Smoothly zoom canvas in and out |
+| Hold `Aet` + Left drag | Move window anywhere on the infinite canvas |
+| Spatial Radar (Minimap) | Bottom-right card: bird's-eye map of all open windows and the active camera viewport |
+
+## Application Standard: GUI and CLI Versions
+
+In ospab.os, any package can provide a CLI binary, a GUI version (`oos-ui` application), or both:
+
+1. **Standard App Structure (`apps/<name>/`)**:
+   - `Cargo.toml`: provides a `[lib]` (implementing `oos_ui::app::Application`) and `[[bin]]` (`main.rs`, host/CLI).
+   - `src/lib.rs`: GUI version using `oos_ui::app` API.
+   - `src/main.rs`: CLI entry point or Ring-3 host.
+   - `apps/pkg/<name>.toml`: package manifest with `gui = true` or `dest = "/usr/share/applications/<name>.desktop"`.
+2. **Tomato Software Store (`tomato-gui`)**:
+   - Queries real installed package records (`/var/lib/tomato/local/`) and synced repository indices (`/var/lib/tomato/sync/index`).
+   - By default filters to display **only packages that have a GUI version**.
+   - Includes filter tabs for "GUI Apps" (default), "All Packages", and "Installed", with live search and package details.
+3. **System Monitor (`sysmon`)**:
+   - Available in both versions:
+     - CLI: `sysmon` (with flags `-s` summary, `-p` processes, `-h` help).
+     - GUI: `sysmon --gui` or launched from Dock / Launcher, with live CPU/SMP gauge, physical RAM frames, and task scheduler table.
+4. **Themes & Customization**:
+   - Base themes: Dark Nordic Obsidian (default), Paper Light, Cyberpunk Neon.
+   - Accent palette: Cyan (`#00D2FF`), Electric Purple (`#A855F7`), Emerald (`#10B981`), Amber Gold (`#F59E0B`), Coral Crimson (`#EF4444`).
+   - Dynamic real-time switching without rebooting via Settings > Appearance.
+| Procedural Dot Grid | Background dot matrix with camera motion parallax for tactile spatial orientation |
+| Single-layer placement | New windows are automatically allocated dedicated slots without overlapping |
+| Move | Drag the title bar (moves window in world coordinates) |
 | Resize | Drag any edge or corner (cursor changes); minimum size from `WindowSpec` |
 | Minimize / zoom / close | The three round controls on the left of the title bar |
 | Focus and raise | Click, dock icon, or `Activate` |
 | Alt+Tab | Switcher overlay; hold Alt, press Tab to cycle (Shift reverses), release to switch, Esc cancels |
 | Alt+F4 | Sends `CloseRequested` to the focused window |
-| Meta (Windows key) | Opens the launcher menu |
-| Top bar | Launcher button, focused app name, network and OSTP state, volume, clock |
+| Top bar (HUD) | `aet` button with `Æ` ligature icon, focused app name, network and OSTP, volume, clock |
 | Dock | One icon per pinned app; a dot marks a running app; click raises or launches |
-| Redraw | Damage rectangles only: window moves and repaints add the old and new areas |
+| Redraw | Damage rectangles only: windows outside the camera viewport are culled at zero CPU cost |
 
 ### Display changes
 

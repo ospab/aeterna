@@ -22,9 +22,6 @@ use ospab_os::{fs, acpi, axon};
 
 extern crate alloc;
 
-#[path = "testmode.rs"]
-mod testmode;
-
 /// Commands implemented in this file.
 const TERMINAL_COMMANDS: &[&str] = &[
     "help", "clear", "version", "ver", "uname", "whoami", "hostname",
@@ -32,7 +29,7 @@ const TERMINAL_COMMANDS: &[&str] = &[
     "ifconfig", "ntpdate", "netdiag",
     "soundtest", "vol", "mute", "sync", "dump_disk", "changelog",
     "reboot", "shutdown", "poweroff", "halt", "install", "history", "tutor",
-    "grape", "tomato", "seed", "doom", "bench", "ring3test", "testmode",
+    "grape", "tomato", "seed", "doom",
 ];
 
 /// Shell builtins and file commands, for Tab completion only.
@@ -46,9 +43,8 @@ const SHELL_COMMANDS: &[&str] = &[
 /// the pager is not used for them.
 const NO_PAGER: &[&str] = &[
     "grape", "doom", "drift", "top", "ping", "install", "tomato", "yes", "clear",
-    "bench", "reboot", "shutdown", "poweroff", "halt", "traceroute", "seed",
+    "reboot", "shutdown", "poweroff", "halt", "traceroute", "seed",
     "curl", "soundtest", "ntpdate", "netdiag", "verify_audio", "verify_net", "read",
-    "testmode",
 ];
 
 /// PIT rate behind `idt::timer_ticks()`.
@@ -127,8 +123,10 @@ pub fn run() -> ! {
     klog::record(klog::EventSource::Terminal, "Terminal started");
     ospab_os::core::syscall::set_console_stdout(true);
     init_clock();
+    ospab_os::arch::x86_64::serial::write_str("[TERM] clock initialized\r\n");
     // Saved resolution, autofit and font scale (/etc/display.conf).
     ospab_os::drivers::gpu::display::apply_saved();
+    ospab_os::arch::x86_64::serial::write_str("[TERM] display settings applied\r\n");
 
     // Kernel parameter session=desktop: start the graphical session; logging out returns to the console.
     if ospab_os::arch::x86_64::boot::cmdline_get("session") == "desktop" {
@@ -140,8 +138,10 @@ pub fn run() -> ! {
         print_banner();
     }
 
+    ospab_os::arch::x86_64::serial::write_str("[TERM] entering main loop\r\n");
     loop {
         draw_prompt();
+        ospab_os::arch::x86_64::serial::write_str("[TERM] prompt drawn, reading line\r\n");
         let cmd = read_line();
         if !cmd.is_empty() {
             history_push(cmd);
@@ -790,9 +790,6 @@ fn dispatch_console(command: &str, args: &str) -> bool {
         "tomato"  => cmd_tomato(args),
         "seed"    => ospab_os::userspace::seed::run(args),
         "doom"    => cmd_doom(),
-        "bench"   => ospab_os::bench::run(args),
-        "ring3test" => cmd_ring3test(),
-        "testmode" => testmode::run(args),
         _ => return false,
     }
     true
@@ -889,8 +886,7 @@ const HELP: &[HelpSection] = &[
         ("verify_sched",     "timer/scheduler test"),
         ("verify_net",       "network self-test"),
         ("verify_audio",     "audio self-test"),
-        ("ring3test",        "start one ring-3 test task"),
-        ("testmode [item]",  "preview panic/fault screens, self-tests"),
+        ("testbox [cmd]",    "test suite and benchmarks"),
         ("reboot / shutdown","power"),
     ]},
 ];
@@ -1044,12 +1040,8 @@ fn help_detail(topic: &str) {
             "The last 32 kernel events (boot, faults, commands). Full boot",
             "log is on serial COM1.",
         ]),
-        "ring3test" => help_line("ring3test", &[
-            "Spawns a CPL3 task that calls getpid and exit; the result is",
-            "printed on serial COM1.",
-        ]),
-        "bench" => help_line("bench [iterations]", &[
-            "Times a fixed FMA workload with the TSC and reports jitter.",
+        "testbox" => help_line("testbox [bench|ring3|mem|fs|all|help]", &[
+            "Runs the userspace test suite or CPU benchmark.",
         ]),
         _ => {
             for sec in HELP {
@@ -1874,20 +1866,7 @@ fn cmd_doom() {
     cmd_clear();
 }
 
-fn cmd_ring3test() {
-    puts("Starting a ring-3 test task (getpid, then exit)...\n");
-    match ospab_os::arch::x86_64::ring::launch_ring3_smoke_test() {
-        Some(pid) => {
-            puts("Spawned pid ");
-            print_dec(pid as u64);
-            puts(". It runs on the next scheduler tick; the result appears on\n");
-            puts("serial COM1 as [SYSCALL] exit(");
-            print_dec(pid as u64);
-            puts(").\n");
-        }
-        None => err_print("ring3test: could not prepare the ring-3 task\n"),
-    }
-}
+
 
 // ══════════════════════════════════════════════════════════════
 // tutor

@@ -1,5 +1,5 @@
 /*
- * IVS — Internal Verification Suite for AETERNA microkernel
+ * IVS — Internal Verification Suite for æterna (ÆTERNA) microkernel
  *
  * Honest benchmarks, not pretty logs. Each verify_* command:
  *   - Runs a real test

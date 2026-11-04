@@ -138,7 +138,7 @@ pub struct Span {
 }
 
 pub enum Widget {
-    Container { axis: Axis, style: BoxStyle },
+    Container { axis: Axis, style: BoxStyle, scroll: i32 },
     Label { text: String, role: TextRole, color: Option<Color>, wrap: bool, center: bool },
     Button { label: String, kind: ButtonKind, icon: Option<Icon> },
     IconButton { icon: Icon },
@@ -226,7 +226,7 @@ const FOCUS_OUTSET: i32 = 4;
 impl Ui {
     pub fn new(axis: Axis, bg: Color) -> Ui {
         let root = Node {
-            widget: Widget::Container { axis, style: BoxStyle::default() },
+            widget: Widget::Container { axis, style: BoxStyle::default(), scroll: 0 },
             layout: Layout { width: Length::Fill(1), height: Length::Fill(1), ..Layout::default() },
             parent: None, children: Vec::new(), bounds: Rect::default(), enabled: true, visible: true, force: 0,
         };
@@ -259,7 +259,10 @@ impl Ui {
     }
 
     pub fn container(&mut self, parent: NodeId, axis: Axis, style: BoxStyle) -> NodeId {
-        self.add(parent, Widget::Container { axis, style })
+        self.add(parent, Widget::Container { axis, style, scroll: 0 })
+    }
+    pub fn scroll_container(&mut self, parent: NodeId, axis: Axis, style: BoxStyle) -> NodeId {
+        self.add(parent, Widget::Container { axis, style, scroll: 0 })
     }
     pub fn row(&mut self, parent: NodeId) -> NodeId { self.container(parent, Axis::Row, BoxStyle::default()) }
     pub fn column(&mut self, parent: NodeId) -> NodeId { self.container(parent, Axis::Column, BoxStyle::default()) }
@@ -465,9 +468,42 @@ impl Ui {
         }
     }
 
+    pub fn clear_children(&mut self, id: NodeId) {
+        if id < self.nodes.len() {
+            self.nodes[id].children.clear();
+            self.needs_layout = true;
+            self.invalidate(id);
+        }
+    }
+
     pub fn set_style(&mut self, id: NodeId, s: BoxStyle) {
         if let Widget::Container { style, .. } = &mut self.nodes[id].widget { *style = s; }
         self.invalidate(id);
+    }
+
+    pub fn set_scroll(&mut self, id: NodeId, scroll: i32) {
+        if let Widget::Container { scroll: s, .. } = &mut self.nodes[id].widget {
+            *s = scroll;
+            self.needs_layout = true;
+            self.invalidate(id);
+        }
+    }
+
+    pub fn get_scroll(&self, id: NodeId) -> i32 {
+        if let Widget::Container { scroll, .. } = &self.nodes[id].widget { *scroll } else { 0 }
+    }
+
+    pub fn container_scroll_max(&self, id: NodeId) -> i32 {
+        let n = &self.nodes[id];
+        let Widget::Container { axis, .. } = &n.widget else { return 0; };
+        if *axis != Axis::Column { return 0; }
+        let kids: Vec<NodeId> = n.children.iter().copied().filter(|&c| self.nodes[c].visible).collect();
+        if kids.is_empty() { return 0; }
+        let mut total_h = 0;
+        for &c in &kids {
+            total_h += self.nodes[c].bounds.h + n.layout.gap;
+        }
+        (total_h - n.bounds.h + n.layout.padding.vertical()).max(0)
     }
 
     pub fn force_state(&mut self, id: NodeId, flags: u8) {
@@ -755,12 +791,16 @@ impl Ui {
             Align::SpaceBetween if kids.len() > 1 => (0, rest / (kids.len() as i32 - 1)),
             _ => (0, 0),
         };
+        let scroll_off = match self.nodes[id].widget {
+            Widget::Container { scroll, .. } if !row => scroll,
+            _ => 0,
+        };
         for (i, &c) in kids.iter().enumerate() {
             let co = align_off(lay.cross, cross_len - cross[i]);
             let r = if row {
                 Rect::new(content.x + pos, content.y + co, mains[i], cross[i])
             } else {
-                Rect::new(content.x + co, content.y + pos, cross[i], mains[i])
+                Rect::new(content.x + co, content.y + pos - scroll_off, cross[i], mains[i])
             };
             self.arrange(c, r, text, theme);
             pos += mains[i] + lay.gap + extra_gap;
@@ -976,6 +1016,15 @@ impl Ui {
                 if let Some(id) = t {
                     let st = theme.text.mono;
                     match &mut self.nodes[id].widget {
+                        Widget::Container { .. } => {
+                            let max = self.container_scroll_max(id);
+                            if let Widget::Container { scroll, .. } = &mut self.nodes[id].widget {
+                                *scroll = (*scroll - dy * 40).clamp(0, max);
+                            }
+                            self.needs_layout = true;
+                            self.invalidate(id);
+                            return true;
+                        }
                         Widget::Terminal { lines, scroll, .. } => {
                             let n = lines.len();
                             *scroll = (*scroll as i32 + dy * 3).clamp(0, n.saturating_sub(1) as i32) as usize;
@@ -1039,6 +1088,7 @@ impl Ui {
             if let Some(t) = self.scroll_target(c, x, y) { return Some(t); }
         }
         match n.widget {
+            Widget::Container { .. } => if self.container_scroll_max(id) > 0 { Some(id) } else { None },
             Widget::List { .. } | Widget::Terminal { .. } | Widget::Editor { .. } => Some(id),
             _ => None,
         }
@@ -1412,7 +1462,31 @@ impl Ui {
         let n = &self.nodes[id];
         if !n.visible || !n.bounds.outset(FOCUS_OUTSET).intersects(&clip) { return; }
         self.paint_widget(id, c, text, theme);
+
+        let is_container = matches!(n.widget, Widget::Container { .. });
+        let saved = if is_container {
+            let s = c.save();
+            c.clip_to(n.bounds);
+            Some(s)
+        } else {
+            None
+        };
+
         for &ch in &n.children { self.paint_node(ch, c, text, theme, clip); }
+
+        if let Some(s) = saved {
+            c.restore(s);
+            if let Widget::Container { scroll, .. } = n.widget {
+                let max = self.container_scroll_max(id);
+                if max > 0 {
+                    let track_h = (n.bounds.h - 8).max(1);
+                    let thumb_h = ((track_h as i64 * n.bounds.h as i64) / (n.bounds.h + max) as i64).clamp(16, track_h as i64) as i32;
+                    let thumb_y = n.bounds.y + 4 + ((track_h - thumb_h) as i64 * scroll as i64 / max as i64) as i32;
+                    let thumb_r = Rect::new(n.bounds.right() - 5, thumb_y, 4, thumb_h);
+                    c.fill_round_rect(thumb_r, 2, theme.color.text_disabled.with_alpha(140));
+                }
+            }
+        }
     }
 
     fn state(&self, id: NodeId) -> (bool, bool, bool) {

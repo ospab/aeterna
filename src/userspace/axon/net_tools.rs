@@ -872,7 +872,7 @@ pub fn cmd_curl(args: &str) {
         req.push_str(http_method); req.push(' ');
         req.push_str(&path); req.push_str(" HTTP/1.1\r\n");
         req.push_str("Host: "); req.push_str(&host); req.push_str("\r\n");
-        req.push_str("User-Agent: curl/8.0.0 (AETERNA)\r\n");
+        req.push_str("User-Agent: curl/8.0.0 (æterna)\r\n");
         req.push_str("Accept: */*\r\n");
         req.push_str("Connection: close\r\n");
         for h in &extra {
@@ -1099,7 +1099,7 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, allo
         let ip = crate::userspace::net::resolver::resolve_host(&host)
             .map_err(|e| format!("cannot resolve '{}': {}", host, e.as_str()))?;
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tomato/1.0 (AETERNA)\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tomato/1.0 (æterna)\r\nAccept: */*\r\nConnection: close\r\n\r\n",
             path, host);
 
         let mut acc: Vec<u8> = Vec::with_capacity(16 * 1024);

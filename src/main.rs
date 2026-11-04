@@ -99,7 +99,7 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     // ══════════════════════════════════════════════
     ospab_os::arch::x86_64::init();
     boot_banner();
-    klog::boot("AETERNA started");
+    klog::boot("æterna (ÆTERNA) started");
     if ospab_os::arch::x86_64::boot::cmdline_get("debug") == "1" {
         DEBUG.store(true, core::sync::atomic::Ordering::Relaxed);
         serial_line!("[DEBUG] verbose boot log on screen and serial, cmdline: {}",
@@ -265,12 +265,29 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     // Phase 3.4: Optional devices
     // ══════════════════════════════════════════════
     boot_step("GPU");
-    if ospab_os::drivers::registry::try_init_driver("GPU (VMware SVGA II)", || {
-        ospab_os::drivers::gpu::init()
-    }) {
-        boot_log!(Status::Ok, "GPU", "VMware SVGA II, VMMouse");
-    } else {
-        boot_log!(Status::Absent, "GPU", "no VMware SVGA II, using the boot framebuffer");
+    let mut gpu_found = false;
+    if ospab_os::drivers::gpu::amdgpu::probe() {
+        if ospab_os::drivers::registry::try_init_driver("GPU (AMD Radeon APU/dGPU)", || {
+            ospab_os::drivers::gpu::amdgpu::init()
+        }) {
+            boot_log!(Status::Ok, "GPU", "AMD Radeon APU ({})", ospab_os::drivers::gpu::amdgpu::chip_name());
+            gpu_found = true;
+        }
+    }
+    if !gpu_found {
+        if ospab_os::drivers::registry::try_init_driver("GPU (VMware SVGA II)", || {
+            let svga = ospab_os::drivers::gpu::vmware_svga::init();
+            if svga {
+                ospab_os::drivers::gpu::vmmouse::init();
+            }
+            svga
+        }) {
+            boot_log!(Status::Ok, "GPU", "VMware SVGA II, VMMouse");
+            gpu_found = true;
+        }
+    }
+    if !gpu_found {
+        boot_log!(Status::Absent, "GPU", "no accelerated GPU, using boot framebuffer");
     }
 
     boot_step("Audio");
@@ -777,13 +794,13 @@ const COLOR_BG: u32    = 0x00000000;
 fn boot_banner() {
     serial::write_str("\r\n[BOOT] ospab.os ");
     serial::write_str(version::VERSION_STR);
-    serial::write_str(", AETERNA kernel ");
+    serial::write_str(", æterna (ÆTERNA) kernel ");
     serial::write_str(version::KERNEL_BUILD);
     serial::write_str("\r\n");
     if framebuffer::is_initialized() {
         framebuffer::draw_string("ospab.os ", COLOR_WHITE, COLOR_BG);
         framebuffer::draw_string(version::VERSION_STR, COLOR_WHITE, COLOR_BG);
-        framebuffer::draw_string("  AETERNA kernel ", COLOR_DIM, COLOR_BG);
+        framebuffer::draw_string("  æterna kernel ", COLOR_DIM, COLOR_BG);
         framebuffer::draw_string(version::KERNEL_BUILD, COLOR_DIM, COLOR_BG);
         framebuffer::draw_string("\n\n", COLOR_DIM, COLOR_BG);
     }

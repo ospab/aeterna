@@ -40,22 +40,41 @@ cp "$BIOS"   "$STAGE/root/boot/bios.img"
 # 16 modules per entry, 3 are taken, so at most 13 packages are used.
 PKG_DIR="${PKG_DIR:-$ROOT/apps/dist}"
 PKGS=""
-if ls "$PKG_DIR"/*.tmt >/dev/null 2>&1; then
+
+# Select packages: use explicit $ISO_PACKAGES if defined; otherwise fallback to *.tmt in $PKG_DIR
+if [ -n "${ISO_PACKAGES+x}" ]; then
+    PKG_LIST="$ISO_PACKAGES"
+else
+    PKG_LIST="$(ls "$PKG_DIR"/*.tmt 2>/dev/null | xargs -n1 basename 2>/dev/null | head -n 13 || true)"
+fi
+
+if [ -n "$PKG_LIST" ]; then
     mkdir -p "$STAGE/root/packages"
     # The BIOS loader reads ISO9660 primary names (8.3), so the files are stored as p1.tmt, p2.tmt, ...;
     # the installer takes name and version from the package header.
     N=0
-    for p in $(ls "$PKG_DIR"/*.tmt | head -n 13); do
+    for pkg in $PKG_LIST; do
+        p="$PKG_DIR/$pkg"
+        if [ ! -f "$p" ]; then
+            echo "WARN: package $pkg not found in $PKG_DIR (skipping)"
+            continue
+        fi
         N=$((N + 1))
         cp "$p" "$STAGE/root/packages/p$N.tmt"
         PKGS="$PKGS $(basename "$p")"
+        if [ "$N" -ge 13 ]; then
+            echo "WARN: maximum of 13 boot modules reached; skipping remaining packages"
+            break
+        fi
     done
-    awk -v n="$N" '
-        { print }
-        /^module = \/boot\/bios.img bios/ {
-            for (i = 1; i <= n; i++) print "module = /packages/p" i ".tmt pkg" i
-        }' "$CFG" > "$STAGE/root/boot/ospab.cfg"
-    echo "packages on the ISO:$PKGS"
+    if [ "$N" -gt 0 ]; then
+        awk -v n="$N" '
+            { print }
+            /^module = \/boot\/bios.img bios/ {
+                for (i = 1; i <= n; i++) print "module = /packages/p" i ".tmt pkg" i
+            }' "$CFG" > "$STAGE/root/boot/ospab.cfg"
+        echo "packages on the ISO:$PKGS"
+    fi
 fi
 
 # EFI system image: FAT16 (firmware reads FAT12/16/32 on removable media), payload + 4 MiB, at least
