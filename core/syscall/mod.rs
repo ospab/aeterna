@@ -199,6 +199,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (263, |a| screen::kbd_mode(a.arg1)),
     (264, |_| screen::kbd_event()),
     (265, |a| screen::mouse_poll(a.arg1)),
+    (266, |a| screen::screen_flush_rect(a.arg1, a.arg2)),
     (270, |_| screen::clock_ns()),
     // Sound streams (docs/en/syscall-abi.md, "Audio")
     (271, |a| audio::audio_open(a.arg1, a.arg2)),

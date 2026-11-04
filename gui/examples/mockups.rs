@@ -462,50 +462,6 @@ fn gallery(out: &str, text: &mut TextEngine, theme: &Theme) {
     save_png(&format!("{out}/gallery.png"), &s);
 }
 
-fn splash(out: &str) {
-    let w = 1280;
-    let h = 800;
-    let mut s = Surface::new(w, h);
-    let mut splash = oos_ui::splash::SplashScreen::new();
-    splash.logo.yaw = 0.50; // aesthetic perspective angle
-    splash.render(&mut s);
-    save_png(&format!("{out}/splash.png"), &s);
-}
-
-fn splash_reel(out: &str) {
-    // 4 columns x 2 rows of 3D rotation angles (0..315 deg)
-    let cell_w = 280;
-    let cell_h = 280;
-    let cols = 4;
-    let rows = 2;
-    let total_w = cell_w * cols;
-    let total_h = cell_h * rows;
-    let mut s = Surface::new(total_w, total_h);
-    s.clear(Color::hex(0x06080E).premul());
-
-    let mut logo = oos_ui::splash::Aeterna3DLogo::new();
-    let mut text_engine = default_text_engine();
-
-    for i in 0..8 {
-        let col = i % cols;
-        let row = i / cols;
-        let cx = (col * cell_w + cell_w / 2) as f32;
-        let cy = (row * cell_h + cell_h / 2 - 10) as f32;
-        let deg = i * 45;
-        logo.yaw = deg as f32 * (core::f32::consts::PI / 180.0);
-        logo.render(&mut s, cx, cy, 65.0);
-
-        let label = format!("{}°", deg);
-        let mut cv = Canvas::new(s.view_mut());
-        let lw = text_engine.measure(0, 11, &label);
-        let lx = (cx - lw as f32 * 0.5) as i32;
-        let ly = (row * cell_h + cell_h - 24) as i32;
-        text_engine.draw(&mut cv, lx, ly, 0, 11, Color::hex(0x6A7B9B), &label);
-    }
-
-    save_png(&format!("{out}/splash-3d-reel.png"), &s);
-}
-
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/mockups").to_string());
     std::fs::create_dir_all(&out).unwrap();
@@ -513,6 +469,4 @@ fn main() {
     let mut text = default_text_engine();
     desktop(&out, &mut text, &theme);
     gallery(&out, &mut text, &theme);
-    splash(&out);
-    splash_reel(&out);
 }

@@ -248,7 +248,21 @@ impl Fb {
                 }
             }
         }
-        screen::flush();
+        // Tell the display which parts changed. A handful of rectangles go one by one; many
+        // small ones are sent as their bounding box, which costs one update instead of dozens.
+        let clip = Rect::new(0, 0, fw, fh);
+        let shown: Vec<Rect> = rects.iter().map(|r| r.intersect(&clip)).filter(|r| !r.is_empty()).collect();
+        if shown.len() > 8 {
+            let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, 0, 0);
+            for r in &shown {
+                x0 = x0.min(r.x); y0 = y0.min(r.y); x1 = x1.max(r.right()); y1 = y1.max(r.bottom());
+            }
+            screen::flush_rect(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
+        } else {
+            for r in &shown {
+                screen::flush_rect(r.x as u32, r.y as u32, r.w as u32, r.h as u32);
+            }
+        }
     }
 }
 
@@ -586,19 +600,6 @@ fn main(_args: liboos::Args) -> i32 {
         ];
     }
 
-    // Monolithic 3D Splash animation on startup
-    {
-        let mut splash = oos_ui::splash::SplashScreen::new();
-        let mut splash_surf = oos_ui::surface::Surface::new(fb_data.width as i32, fb_data.height as i32);
-        let screen_rect = [splash_surf.rect()];
-        for _ in 0..16 {
-            splash.update(0.04);
-            splash.render(&mut splash_surf);
-            fb.present(&splash_surf, &screen_rect);
-            liboos::screen::sleep_ms(20);
-        }
-    }
-
     unsafe {
         DESK = Some(Box::new(Desk {
             session,
@@ -614,10 +615,9 @@ fn main(_args: liboos::Args) -> i32 {
 
     oos_ui::app::set_platform(Box::new(Ring3Platform));
 
+    // The desk starts empty: apps open from the launcher or the dock, not on their own.
     {
         let d = desk();
-        d.launch(AppKind::Files, None);
-        d.launch(AppKind::Terminal, None);
         d.status();
         d.session.desktop.invalidate_all();
         let _ = d.frame();
@@ -627,6 +627,9 @@ fn main(_args: liboos::Args) -> i32 {
     let mut buttons = 0u8;
     let mut last_status = 0u64;
     let mut logout = false;
+    const FRAME_NS: u64 = 1_000_000_000 / 60;
+    let mut next_frame = liboos::screen::clock_ns();
+    let mut animating = true;
 
     while !logout {
         let mut busy = false;
@@ -778,12 +781,21 @@ fn main(_args: liboos::Args) -> i32 {
             d.status();
         }
 
-        let (_us, repainted) = d.frame();
-        if !busy && !repainted {
-            // Idle: sleep 10 ms (1 kernel tick) to yield CPU to background tasks
+        // One frame per 1/60 s at most: input in between is only collected, so a burst of mouse
+        // events costs one repaint, and animations advance at an even pace.
+        let now_ns = liboos::screen::clock_ns();
+        if now_ns >= next_frame {
+            let (_us, repainted) = d.frame();
+            animating = repainted;
+            next_frame = if now_ns - next_frame > FRAME_NS { now_ns + FRAME_NS } else { next_frame + FRAME_NS };
+        }
+        if !busy && !animating {
+            // Nothing moves: sleep one scheduler tick (10 ms).
+            liboos::screen::sleep_ms(10);
+        } else if next_frame.saturating_sub(liboos::screen::clock_ns()) > 11_000_000 {
             liboos::screen::sleep_ms(10);
         } else {
-            // Active interaction / rendering: yield cleanly to avoid multi-tick latency
+            // Less than a tick to the next frame: give the CPU away without oversleeping.
             liboos::yield_now();
         }
     }

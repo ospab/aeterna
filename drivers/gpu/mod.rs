@@ -42,6 +42,6 @@ pub fn init() -> bool {
 }
 
 /// Re-export high-level accessors
-pub use vmware_svga::{is_ready as svga_ready, set_mode, activate as svga_activate, flush_screen, update_rect};
+pub use vmware_svga::{is_ready as svga_ready, set_mode, activate as svga_activate, flush_screen, flush_rect, update_rect};
 pub use amdgpu::{is_ready as amdgpu_ready, chip_name as amdgpu_chip_name, generation as amdgpu_generation};
 pub use vmmouse::{poll as mouse_poll, is_absolute};

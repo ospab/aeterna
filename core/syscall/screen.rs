@@ -118,6 +118,18 @@ pub fn screen_flush() -> i64 {
     0
 }
 
+/// 266 — like 262, but only the rectangle `xy` = x | y << 32, `wh` = w | h << 32 is shown.
+/// On VMware SVGA a full-screen update copies the whole framebuffer; a small dirty rectangle
+/// keeps cursor moves and animations cheap. Elsewhere the framebuffer is scanned out directly.
+pub fn screen_flush_rect(xy: u64, wh: u64) -> i64 {
+    check_interrupt();
+    if crate::arch::x86_64::framebuffer::screen_owner() != scheduler::current_pid() {
+        return E::PermissionDenied as i64;
+    }
+    crate::drivers::gpu::flush_rect(xy as u32, (xy >> 32) as u32, wh as u32, (wh >> 32) as u32);
+    0
+}
+
 /// 263
 pub fn kbd_mode(raw: u64) -> i64 {
     if !can_screen() {

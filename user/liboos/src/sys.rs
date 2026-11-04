@@ -49,6 +49,7 @@ pub mod nr {
     pub const SCREEN_ACQUIRE: u64 = 260;
     pub const SCREEN_RELEASE: u64 = 261;
     pub const SCREEN_FLUSH: u64 = 262;
+    pub const SCREEN_FLUSH_RECT: u64 = 266;
     pub const KBD_MODE: u64 = 263;
     pub const KBD_EVENT: u64 = 264;
     pub const MOUSE_POLL: u64 = 265;

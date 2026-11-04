@@ -81,6 +81,13 @@ pub fn flush() -> i64 {
     unsafe { sys::syscall0(nr::SCREEN_FLUSH) }
 }
 
+/// Like `flush`, for one changed rectangle only (much cheaper on VMware SVGA).
+pub fn flush_rect(x: u32, y: u32, w: u32, h: u32) -> i64 {
+    let xy = x as u64 | (y as u64) << 32;
+    let wh = w as u64 | (h as u64) << 32;
+    unsafe { sys::syscall2(nr::SCREEN_FLUSH_RECT, xy, wh) }
+}
+
 /// Switch the keyboard between raw events (`true`) and the console line discipline.
 /// The kernel restores the line mode when the program exits. Ctrl+C still kills the program.
 pub fn kbd_raw(on: bool) -> i64 {
