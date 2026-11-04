@@ -92,11 +92,11 @@ Implemented in `gui/src/desktop.rs`. The environment is designed around an **inf
 | Feature | Behaviour |
 |---|---|
 | **Aet** key (`Æ`, Meta / Win) | The system modifier key. Short tap opens/closes the application launcher menu |
-| **Aet + Space** | Toggles spatial desktop overview mode (camera smoothly zooms out to reveal full world canvas) |
-| **Aet + Arrow keys** (`←`, `→`, `↑`, `↓`) | **Spatial navigation**: jump between closest windows in overview; or snap/maximize |
-| **Aet + Up Arrow** | Maximize focused window to full screen |
-| **Aet + Down Arrow** | Restore window from maximized / minimize |
-| **Aet + Left / Right** | Snap focused window to left or right 50% screen half |
+| **Aet + Space** | Zoom out to see the whole desk; in that view the arrows pick a window, and Aet + Space or Enter goes back into it |
+| **Aet + Arrow keys** | Move to the nearest window in that direction; the camera follows |
+| Hold an arrow while opening an app | The new window opens on that side of the focused one (default: to the right). Windows never overlap: if the place is taken, it moves further in that direction |
+| **Aet + Ctrl + Up / Down** | Make the focused window fill the view / restore its size |
+| **Aet + Ctrl + Left / Right** | Fit the focused window to the left / right half of the view |
 | **Aet + Home** | Smoothly recenters camera on canvas origin |
 | **Aet + D** | Show / Hide desktop (minimize all windows) |
 | **Aet + Q** / **Alt + F4** | Close focused window |

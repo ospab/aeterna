@@ -428,11 +428,11 @@ impl Application for Settings {
         let sc_card = card(&mut ui, p, &theme);
         ui.label(sc_card, "Navigation & Window Management", TextRole::Title);
         shortcut_row(&mut ui, sc_card, "Æt (Short Tap)", "Toggle Launcher / Start Menu");
-        shortcut_row(&mut ui, sc_card, "Æt + Space", "Toggle Infinite Desktop Spatial Overview");
-        shortcut_row(&mut ui, sc_card, "Æt + Arrow Keys", "Spatial jump between windows / Snap to side");
-        shortcut_row(&mut ui, sc_card, "Æt + Up Arrow", "Maximize window to full screen");
-        shortcut_row(&mut ui, sc_card, "Æt + Down Arrow", "Restore window from maximized / Minimize");
-        shortcut_row(&mut ui, sc_card, "Æt + Left / Right", "Snap window to left / right screen half");
+        shortcut_row(&mut ui, sc_card, "Æt + Space", "Zoom out to the whole desk, and back into a window");
+        shortcut_row(&mut ui, sc_card, "Æt + Arrow Keys", "Go to the nearest window in that direction");
+        shortcut_row(&mut ui, sc_card, "Hold an arrow when opening", "The new window opens on that side");
+        shortcut_row(&mut ui, sc_card, "Æt + Ctrl + Up / Down", "Fill the view / restore the size");
+        shortcut_row(&mut ui, sc_card, "Æt + Ctrl + Left / Right", "Fit the window to the left / right half");
         shortcut_row(&mut ui, sc_card, "Æt + Home", "Recenter infinite canvas camera");
         shortcut_row(&mut ui, sc_card, "Æt + D", "Show / Hide Desktop (minimize all)");
         shortcut_row(&mut ui, sc_card, "Æt + Q / Alt + F4", "Close active window");

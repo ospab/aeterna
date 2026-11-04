@@ -84,6 +84,16 @@ pub enum Direction {
     Down,
 }
 
+fn arrow_dir(k: Key) -> Option<Direction> {
+    match k {
+        Key::Left => Some(Direction::Left),
+        Key::Right => Some(Direction::Right),
+        Key::Up => Some(Direction::Up),
+        Key::Down => Some(Direction::Down),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapSide {
     Left,
@@ -166,6 +176,8 @@ pub struct Desktop {
     // Aet / Meta Key tap vs hold combo detection
     aet_down: bool,
     aet_combo: bool,
+    /// Arrow key held right now: a window created meanwhile opens on that side of the focused one.
+    held_dir: Option<Direction>,
 
     // Hover detection on Taskbar & Flyouts
     hover_start: bool,
@@ -194,7 +206,7 @@ impl Desktop {
             cam_x: 0.0, cam_y: 0.0, target_cam_x: 0.0, target_cam_y: 0.0,
             zoom: 1.0, target_zoom: 1.0,
             last_click_pos: Point::new(0, 0), last_click_win: None,
-            aet_down: false, aet_combo: false,
+            aet_down: false, aet_combo: false, held_dir: None,
             hover_start: false, hover_search: false, hover_overview: false, hover_taskbar_item: None,
             hover_dock_item: None,
             hover_tray: false, hover_clock: false, hover_peek: false, start_hover_app: None,
@@ -439,6 +451,37 @@ impl Desktop {
         }
     }
 
+    /// Where a new `w`x`h` window goes on the endless desk: next to the focused window on side
+    /// `dir`, top or left edges aligned, never overlapping another window (it moves further in
+    /// that direction until there is room). The first window sits in the middle of the view.
+    fn place_new(&self, w: i32, h: i32, dir: Direction) -> Rect {
+        const GAP: i32 = 48;
+        let anchor = self.focused().or_else(|| self.order.last().copied()).and_then(|id| self.window(id)).map(|f| f.rect);
+        let Some(a) = anchor else {
+            let vx = math::round(self.cam_x) + (self.width - w) / 2;
+            let vy = math::round(self.cam_y) + (self.height - TASKBAR_H - h) / 2;
+            return Rect::new(vx, vy.max(math::round(self.cam_y) + 16), w, h);
+        };
+        let mut r = match dir {
+            Direction::Right => Rect::new(a.right() + GAP, a.y, w, h),
+            Direction::Left => Rect::new(a.x - GAP - w, a.y, w, h),
+            Direction::Down => Rect::new(a.x, a.bottom() + GAP, w, h),
+            Direction::Up => Rect::new(a.x, a.y - GAP - h, w, h),
+        };
+        // Step past every window in the way (bounded: the desk has a finite number of windows).
+        for _ in 0..self.windows.len() + 1 {
+            let hit = self.windows.iter().filter(|o| o.mapped).map(|o| o.rect).find(|o| o.outset(GAP / 2).intersects(&r));
+            let Some(o) = hit else { break };
+            r = match dir {
+                Direction::Right => Rect::new(o.right() + GAP, r.y, w, h),
+                Direction::Left => Rect::new(o.x - GAP - w, r.y, w, h),
+                Direction::Down => Rect::new(r.x, o.bottom() + GAP, w, h),
+                Direction::Up => Rect::new(r.x, o.y - GAP - h, w, h),
+            };
+        }
+        r
+    }
+
     fn visible(&self, id: WinId) -> bool {
         self.window(id).map_or(false, |w| w.mapped && !w.minimized)
     }
@@ -596,6 +639,12 @@ impl Desktop {
         if let Event::KeyDown { mods, .. } | Event::KeyUp { mods, .. } = ev {
             self.mods = mods;
         }
+        // Remember a held arrow for the placement of the next window.
+        match ev {
+            Event::KeyDown { key, .. } => if let Some(d) = arrow_dir(key) { self.held_dir = Some(d); },
+            Event::KeyUp { key, .. } => if arrow_dir(key).is_some() && arrow_dir(key) == self.held_dir { self.held_dir = None; },
+            _ => {}
+        }
 
         // ── Keyboard shell shortcuts ──────────────────────────────────────────
         if let Event::KeyDown { key, mods, .. } = ev {
@@ -700,24 +749,21 @@ impl Desktop {
                 return;
             }
 
-            // Aet + Arrow: Aero Snapping & Maximizing
+            // Aet + Arrow: move to the nearest window in that direction on the endless desk.
             if mods.meta && !mods.ctrl {
+                if let Some(d) = arrow_dir(key) {
+                    self.navigate_direction(d, bus, theme);
+                    return;
+                }
+            }
+
+            // Aet + Ctrl + Arrow: fit the focused window to the left/right half or the whole view.
+            if mods.meta && mods.ctrl {
                 match key {
                     Key::Left => { self.snap_focused(SnapSide::Left, bus, theme); return; }
                     Key::Right => { self.snap_focused(SnapSide::Right, bus, theme); return; }
                     Key::Up => { self.snap_focused(SnapSide::Maximize, bus, theme); return; }
                     Key::Down => { self.snap_focused(SnapSide::Restore, bus, theme); return; }
-                    _ => {}
-                }
-            }
-
-            // Ctrl+Alt+Arrow or Aet+Shift+Arrow: Spatial Endless Navigation across canvas
-            if (mods.ctrl && mods.alt) || (mods.meta && mods.shift) {
-                match key {
-                    Key::Left => { self.navigate_direction(Direction::Left, bus, theme); return; }
-                    Key::Right => { self.navigate_direction(Direction::Right, bus, theme); return; }
-                    Key::Up => { self.navigate_direction(Direction::Up, bus, theme); return; }
-                    Key::Down => { self.navigate_direction(Direction::Down, bus, theme); return; }
                     _ => {}
                 }
             }
@@ -1274,17 +1320,11 @@ impl Desktop {
                 ToServer::Create { id, title, icon, size, min, resizable, surface } => {
                     let wa = self.work_area(theme);
                     let (w, h) = (size.0.min(wa.w - 20).max(min.0.min(wa.w)), size.1.min(wa.h - 10).max(min.1.min(wa.h)));
-                    let margin = 48;
-                    let col = self.placed % 3;
-                    let row = self.placed / 3;
-                    let base_w = 680;
-                    let base_h = 480;
-                    let x = 60 + col * (base_w + margin);
-                    let y = 60 + row * (base_h + margin);
+                    let rect = self.place_new(w, h, self.held_dir.unwrap_or(Direction::Right));
                     let is_initial = self.placed == 0;
                     self.placed += 1;
                     self.windows.push(WmWindow {
-                        id, title, icon, rect: Rect::new(x, y, w, h), min, surface, minimized: false, saved: None,
+                        id, title, icon, rect, min, surface, minimized: false, saved: None,
                         focused: false, cursor: CursorShape::Arrow, resizable, mapped: true,
                     });
                     self.order.push(id);
