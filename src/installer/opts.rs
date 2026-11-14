@@ -67,7 +67,7 @@ pub fn data_range(d: &VDisk, cfg: &Config) -> (u64, u64) {
 /// Which pages are shown: Disk only when erasing, Packages only when the medium has some.
 pub fn page_enabled(p: usize, cfg: &Config, img: &Images) -> bool {
     match p {
-        2 => !cfg.alongside,
+        2 => !cfg.alongside && !cfg.custom,
         5 => !img.pkgs.is_empty(),
         _ => true,
     }
@@ -84,7 +84,7 @@ pub fn last_page(cfg: &Config, img: &Images) -> usize {
 
 pub fn default_config() -> Config {
     let mut c = Config {
-        alongside: false, upgrade: false, disk: None, esp_mb: ESP_DEFAULT,
+        alongside: false, upgrade: false, custom: false, disk: None, esp_mb: ESP_DEFAULT,
         host: [0u8; 32], host_len: 0, locale: 0,
         user: Field::new(""), pass: Field::new(""), pass2: Field::new(""), autologin: true,
         lang: 0, keymap: 0, zone: 0, rtc_local: false,
