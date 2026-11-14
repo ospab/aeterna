@@ -1,0 +1,10 @@
+[package]
+name = "surf-engine"
+description = "Surf browser engine: URLs, HTML, CSS, layout (no_std + alloc, host-testable)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "surf_engine"
+path = "src/lib.rs"

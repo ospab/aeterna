@@ -1085,10 +1085,30 @@ fn parse_url(s: &str) -> Result<(bool, alloc::string::String, u16, alloc::string
     Ok((tls, String::from(h), po, String::from(p)))
 }
 
+/// Result of [`http_fetch`]: the final response after redirects.
+pub struct HttpReply {
+    pub status: u16,
+    pub content_type: alloc::string::String,
+    pub final_url: alloc::string::String,
+    pub body: alloc::vec::Vec<u8>,
+    /// The body is shorter than announced or was cut at the size limit.
+    pub truncated: bool,
+}
+
 /// GET `url` (http:// or https://) and return the response body. Follows up to 5
 /// redirects, requires HTTP 200, decodes chunked bodies, and refuses bodies larger
 /// than `max_bytes`. Ctrl+C aborts. Errors are human-readable strings.
 pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+    let r = http_fetch(url, max_bytes)?;
+    if r.status != 200 { return Err(format!("{}: HTTP {}", url, r.status)); }
+    if r.truncated { return Err(format!("{}: truncated or larger than {} bytes", url, max_bytes)); }
+    Ok(r.body)
+}
+
+/// GET `url` and return status, content type, final URL and body whatever the
+/// status is (a 404 page is still a page). Follows up to 5 redirects, decodes
+/// chunked bodies and cuts the body at `max_bytes` (`truncated` is then set).
+pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, alloc::string::String> {
     use alloc::string::String;
     use alloc::vec::Vec;
 
@@ -1146,6 +1166,7 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, allo
         let mut chunked = false;
         let mut clen: Option<usize> = None;
         let mut location: Option<String> = None;
+        let mut ctype = String::new();
         for (i, line) in head.split("\r\n").enumerate() {
             if i == 0 {
                 status = line.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
@@ -1153,23 +1174,29 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, allo
                 let (k, v) = (line[..col].trim(), line[col + 1..].trim());
                 if k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked") { chunked = true; }
                 else if k.eq_ignore_ascii_case("content-length") { clen = v.parse().ok(); }
+                else if k.eq_ignore_ascii_case("content-type") { ctype = String::from(v); }
                 else if k.eq_ignore_ascii_case("location") { location = Some(String::from(v)); }
             }
         }
         if (301..=308).contains(&status) {
             let loc = location.ok_or_else(|| format!("HTTP {} without Location", status))?;
             cur = if loc.starts_with("http://") || loc.starts_with("https://") { loc }
-                else { format!("{}://{}{}", if use_tls { "https" } else { "http" }, host, loc) };
+                else if loc.starts_with("//") { format!("{}:{}", if use_tls { "https" } else { "http" }, loc) }
+                else if loc.starts_with('/') { format!("{}://{}{}", if use_tls { "https" } else { "http" }, host, loc) }
+                else {
+                    let dir = match path.rfind('/') { Some(i) => &path[..=i], None => "/" };
+                    format!("{}://{}{}{}", if use_tls { "https" } else { "http" }, host, dir, loc)
+                };
             continue;
         }
-        if status != 200 { return Err(format!("{}: HTTP {}", url, status)); }
         let body_raw = &acc[sep + 4..];
-        let body = if chunked { decode_chunked(body_raw) } else { body_raw.to_vec() };
+        let mut body = if chunked { decode_chunked(body_raw) } else { body_raw.to_vec() };
+        let mut truncated = false;
         if let Some(cl) = clen {
-            if !chunked && body.len() < cl { return Err(format!("{}: truncated download ({} of {} bytes)", url, body.len(), cl)); }
+            if !chunked && body.len() < cl { truncated = true; }
         }
-        if body.len() > max_bytes { return Err(format!("{}: response larger than {} bytes", url, max_bytes)); }
-        return Ok(body);
+        if body.len() > max_bytes { body.truncate(max_bytes); truncated = true; }
+        return Ok(HttpReply { status, content_type: ctype, final_url: cur, body, truncated });
     }
     Err(String::from("too many redirects"))
 }

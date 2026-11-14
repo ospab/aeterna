@@ -35,6 +35,7 @@ pub mod geom;
 pub mod icons;
 pub mod math;
 pub mod menu;
+pub mod page;
 pub mod proto;
 pub mod session;
 pub mod shadow;
