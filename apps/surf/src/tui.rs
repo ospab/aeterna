@@ -232,7 +232,7 @@ impl App {
         let Some(page) = &mut self.page else { return };
         let fr = page.lines[li].frags[fi].clone();
         match fr.kind {
-            FragKind::Text | FragKind::Image => {
+            FragKind::Text | FragKind::Image | FragKind::Pic(_) => {
                 if let Some(l) = fr.link {
                     let href = page.links[l as usize].href.clone();
                     self.nav.set_scroll(self.scroll);
@@ -417,7 +417,7 @@ impl App {
                         let fg = if is_focus { Color::WHITE } else { col(f.fg) };
                         let bold = f.spec.bold && f.spec.scale > 100;
                         match f.kind {
-                            FragKind::Text | FragKind::Image => {
+                            FragKind::Text | FragKind::Image | FragKind::Pic(_) => {
                                 if let Some(bg) = f.bg { if !is_focus { self.fill(&mut c, f.x, row, f.w, 1, col(bg)); } }
                                 self.cells(&mut c, f.x, row, fg, &f.text, bold);
                                 if f.underline && !is_focus {

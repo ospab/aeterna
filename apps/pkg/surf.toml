@@ -1,6 +1,6 @@
 name = "surf"
-version = "0.2.0"
-description = "Surf: sovereign web and document browser for ospab.os"
+version = "0.3.0"
+description = "Surf: web browser for ospab.os with tabs, bookmarks, history, tracker blocking, PNG images (ru/en)"
 arch = "x86_64"
 gui = "both"
 depends = []

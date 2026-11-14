@@ -26,9 +26,68 @@ pub enum Align {
     Right,
 }
 
+/// A CSS length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Len {
+    Px(i32),
+    /// Hundredths of the font size.
+    Em(i32),
+    /// Percent of the container.
+    Pct(i32),
+    Auto,
+}
+
+impl Len {
+    /// Pixels for a font of `em` px inside a container `base` wide. `Auto` gives 0.
+    pub fn px(self, em: i32, base: i32) -> i32 {
+        match self {
+            Len::Px(p) => p,
+            Len::Em(h) => h * em / 100,
+            Len::Pct(p) => p * base / 100,
+            Len::Auto => 0,
+        }
+    }
+}
+
+/// Parse `12px`, `1.5em`, `50%`, `0`, `auto`. Unknown units give `None`.
+pub fn parse_len(s: &str) -> Option<Len> {
+    let s = s.trim().to_ascii_lowercase();
+    let s = s.trim_end_matches("!important").trim();
+    if s == "auto" { return Some(Len::Auto); }
+    let end = s.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(s.len());
+    let n: f32 = s[..end].parse().ok()?;
+    match &s[end..] {
+        "px" | "" if end > 0 && (s.len() > end || n == 0.0) => Some(Len::Px(n as i32)),
+        "pt" => Some(Len::Px((n * 4.0 / 3.0) as i32)),
+        "em" | "rem" => Some(Len::Em((n * 100.0) as i32)),
+        "%" => Some(Len::Pct(n as i32)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disp {
+    Block,
+    Inline,
+    InlineBlock,
+    Flex,
+    InlineFlex,
+}
+
 /// Declarations that apply to one element (`None` = not set).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Props {
+    pub disp: Option<Disp>,
+    /// top, right, bottom, left
+    pub margin: [Option<Len>; 4],
+    pub padding: [Option<Len>; 4],
+    pub width: Option<Len>,
+    pub max_width: Option<Len>,
+    /// A unitless `line-height` is `Em(n * 100)`.
+    pub line_height: Option<Len>,
+    pub flex_col: bool,
+    pub justify_center: bool,
+    pub wrap_flex: bool,
     pub color: Option<Rgb>,
     pub background: Option<Rgb>,
     pub bold: Option<bool>,
@@ -179,7 +238,45 @@ pub fn apply_declaration(p: &mut Props, name: &str, value: &str) {
             "left" | "start" | "justify" => Some(Align::Left),
             _ => p.align,
         },
-        "display" => if lv.trim_end_matches("!important").trim() == "none" { p.hidden = true; },
+        "display" => {
+            let d = lv.trim_end_matches("!important").trim();
+            p.disp = match d {
+                "none" => { p.hidden = true; p.disp }
+                "block" | "list-item" | "table" | "grid" | "flow-root" => Some(Disp::Block),
+                "inline" => Some(Disp::Inline),
+                "inline-block" | "inline-table" | "table-cell" | "inline-grid" => Some(Disp::InlineBlock),
+                "flex" => Some(Disp::Flex),
+                "inline-flex" => Some(Disp::InlineFlex),
+                _ => p.disp,
+            };
+        }
+        "flex-direction" => p.flex_col = lv.starts_with("column"),
+        "flex-wrap" => p.wrap_flex = lv.starts_with("wrap"),
+        "justify-content" => p.justify_center = lv.starts_with("center") || lv.starts_with("space-around") || lv.starts_with("space-evenly"),
+        "width" => if let Some(l) = parse_len(v) { p.width = Some(l); },
+        "max-width" => if let Some(l) = parse_len(v) { p.max_width = Some(l); },
+        "line-height" => {
+            let t = lv.trim_end_matches("!important").trim();
+            p.line_height = match t.parse::<f32>() { Ok(n) => Some(Len::Em((n * 100.0) as i32)), Err(_) => parse_len(t) };
+        }
+        "margin" | "padding" => {
+            let vals: Vec<Option<Len>> = lv.split_whitespace().take(4).map(parse_len).collect();
+            let arr = match vals.len() {
+                1 => [vals[0], vals[0], vals[0], vals[0]],
+                2 => [vals[0], vals[1], vals[0], vals[1]],
+                3 => [vals[0], vals[1], vals[2], vals[1]],
+                4 => [vals[0], vals[1], vals[2], vals[3]],
+                _ => return,
+            };
+            let dst = if name == "margin" { &mut p.margin } else { &mut p.padding };
+            for i in 0..4 { if arr[i].is_some() { dst[i] = arr[i]; } }
+        }
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+            let idx = match name.rsplit('-').next() { Some("top") => 0, Some("right") => 1, Some("bottom") => 2, _ => 3 };
+            if let Some(l) = parse_len(v) {
+                if name.starts_with("margin") { p.margin[idx] = Some(l); } else { p.padding[idx] = Some(l); }
+            }
+        }
         _ => {}
     }
 }
@@ -295,6 +392,17 @@ fn merge(dst: &mut Props, src: &Props) {
     if src.underline.is_some() { dst.underline = src.underline; }
     if src.align.is_some() { dst.align = src.align; }
     if src.hidden { dst.hidden = true; }
+    if src.disp.is_some() { dst.disp = src.disp; }
+    for i in 0..4 {
+        if src.margin[i].is_some() { dst.margin[i] = src.margin[i]; }
+        if src.padding[i].is_some() { dst.padding[i] = src.padding[i]; }
+    }
+    if src.width.is_some() { dst.width = src.width; }
+    if src.max_width.is_some() { dst.max_width = src.max_width; }
+    if src.line_height.is_some() { dst.line_height = src.line_height; }
+    if src.flex_col { dst.flex_col = true; }
+    if src.justify_center { dst.justify_center = true; }
+    if src.wrap_flex { dst.wrap_flex = true; }
 }
 
 #[cfg(test)]
@@ -346,6 +454,28 @@ mod tests {
         sh.parse("@media (max-width: 600px) { p { color: red } } @import url(x.css); div p { color: blue } a:hover { color: red } ul > li { color: red } b { font-weight: 700 }");
         assert_eq!(sh.rules.len(), 1);
         assert_eq!(sh.rules[0].props.bold, Some(true));
+    }
+
+    #[test]
+    fn lengths_and_spacing() {
+        assert_eq!(parse_len("12px"), Some(Len::Px(12)));
+        assert_eq!(parse_len("1.5em"), Some(Len::Em(150)));
+        assert_eq!(parse_len("50%"), Some(Len::Pct(50)));
+        assert_eq!(parse_len("0"), Some(Len::Px(0)));
+        assert_eq!(parse_len("auto"), Some(Len::Auto));
+        assert_eq!(parse_len("calc(1px)"), None);
+        assert_eq!(Len::Em(150).px(10, 0), 15);
+        let mut p = Props::default();
+        apply_declaration(&mut p, "margin", "4px 10px 6px");
+        assert_eq!(p.margin, [Some(Len::Px(4)), Some(Len::Px(10)), Some(Len::Px(6)), Some(Len::Px(10))]);
+        apply_declaration(&mut p, "padding", "0 15px");
+        apply_declaration(&mut p, "margin-left", "auto");
+        assert_eq!(p.padding[1], Some(Len::Px(15)));
+        assert_eq!(p.margin[3], Some(Len::Auto));
+        apply_declaration(&mut p, "line-height", "1.4");
+        assert_eq!(p.line_height, Some(Len::Em(140)));
+        apply_declaration(&mut p, "display", "inline-block");
+        assert_eq!(p.disp, Some(Disp::InlineBlock));
     }
 
     #[test]

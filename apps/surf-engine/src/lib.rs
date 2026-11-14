@@ -20,6 +20,10 @@ pub mod browser;
 pub mod charset;
 pub mod css;
 pub mod html;
+pub mod i18n;
+pub mod inflate;
+pub mod png;
+pub mod profile;
 pub mod layout;
 pub mod url;
 

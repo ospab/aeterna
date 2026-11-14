@@ -9,7 +9,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::css::{Align, Props, Rgb, Stylesheet};
+use crate::css::{Align, Disp, Len, Props, Rgb, Stylesheet};
 use crate::html::{Dom, Element, NodeId, NodeKind};
 use crate::url::{form_encode, Url};
 
@@ -28,6 +28,24 @@ pub trait Measure {
     fn line_height(&mut self, f: FontSpec) -> i32;
     /// Width of a text input of `chars` characters.
     fn field_width(&mut self, chars: usize) -> i32;
+    /// Font size in the same units (for `em` lengths). The default assumes a 1.4 line height.
+    fn em(&mut self, f: FontSpec) -> i32 { self.line_height(f) * 100 / 140 }
+}
+
+/// An image the front end has decoded: URL and natural size.
+#[derive(Clone, Debug)]
+pub struct ImgInfo {
+    pub url: String,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// An image in the page: `url` is absolute; `w`/`h` the size it is shown at.
+#[derive(Clone, Debug)]
+pub struct Pic {
+    pub url: String,
+    pub w: i32,
+    pub h: i32,
 }
 
 /// Layout parameters (all in the units of the [`Measure`]).
@@ -52,6 +70,10 @@ pub struct Cfg {
     pub link: Rgb,
     pub visited: Rgb,
     pub code_bg: Rgb,
+    /// Honour CSS margin, padding, width and line-height (pixel layouts).
+    pub css_spacing: bool,
+    /// Show decoded images (pixel layouts).
+    pub images: bool,
 }
 
 impl Cfg {
@@ -61,7 +83,7 @@ impl Cfg {
             pad_x: 1, pad_y: 0, gap: 1, li_gap: 0, indent: 4, bullets: ["*", "-"], marker_gap: 1,
             heading_scale: [100; 6], cell_pad: 1, col_gap: 1, field_vpad: 0, field_hpad: 0, image_pad: 0,
             fg: Rgb(220, 223, 228), bg: Rgb(0, 0, 0), link: Rgb(108, 176, 255), visited: Rgb(183, 156, 255),
-            code_bg: Rgb(30, 32, 36),
+            code_bg: Rgb(30, 32, 36), css_spacing: false, images: false,
         }
     }
     /// Pixels at a 15 px body size.
@@ -70,7 +92,7 @@ impl Cfg {
             pad_x: 24, pad_y: 16, gap: 12, li_gap: 3, indent: 28, bullets: ["\u{2022}", "\u{2013}"], marker_gap: 8,
             heading_scale: [190, 150, 125, 108, 100, 92], cell_pad: 6, col_gap: 4, field_vpad: 4, field_hpad: 8, image_pad: 6,
             fg: Rgb(220, 223, 228), bg: Rgb(20, 22, 26), link: Rgb(108, 176, 255), visited: Rgb(183, 156, 255),
-            code_bg: Rgb(34, 37, 43),
+            code_bg: Rgb(34, 37, 43), css_spacing: true, images: true,
         }
     }
 }
@@ -84,6 +106,8 @@ pub enum FragKind {
     Button(u32),
     Check(u32),
     Select(u32),
+    /// A decoded image: `Page::pics[i]`.
+    Pic(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +182,9 @@ pub struct Field {
     pub selected: usize,
     pub form: Option<usize>,
     pub chars: usize,
+    pub placeholder: String,
+    /// Textarea height in lines (1 for other fields).
+    pub rows: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +201,7 @@ pub struct Page {
     pub links: Vec<Link>,
     pub fields: Vec<Field>,
     pub forms: Vec<Form>,
+    pub pics: Vec<Pic>,
     /// (id, y) of elements that can be a `#fragment` target.
     pub anchors: Vec<(String, i32)>,
     pub width: i32,
@@ -280,6 +308,7 @@ struct Inh {
     link: Option<u32>,
     pre: bool,
     list_depth: usize,
+    lh: Option<Len>,
 }
 
 struct Flow {
@@ -308,8 +337,19 @@ struct Ctx<'a> {
     links: Vec<Link>,
     fields: Vec<Field>,
     forms: Vec<Form>,
+    pics: Vec<Pic>,
+    imgs: &'a [ImgInfo],
     anchors: Vec<(String, i32)>,
     cur_form: Option<usize>,
+    /// Walking a flex item or `inline-block` that is laid out as part of a line.
+    inline_force: bool,
+}
+
+fn has_block_desc(dom: &Dom, id: NodeId) -> bool {
+    dom.nodes[id].children.iter().any(|&c| match dom.element(c) {
+        Some(e) => is_block(&e.tag) && e.tag != "li" || has_block_desc(dom, c),
+        None => false,
+    })
 }
 
 fn hidden_tag(t: &str) -> bool {
@@ -365,7 +405,7 @@ impl<'a> Ctx<'a> {
     /// Finish the current line (if it has content or a marker).
     fn flush(&mut self) {
         let fl = &mut self.flow;
-        if fl.items.is_empty() && fl.marker.is_none() { fl.pending_space = false; return; }
+        if fl.items.is_empty() && fl.marker.is_none() { fl.pending_space = false; fl.cur_w = 0; return; }
         let mut items = core::mem::take(&mut fl.items);
         let used = fl.cur_w;
         fl.cur_w = 0;
@@ -403,10 +443,20 @@ impl<'a> Ctx<'a> {
         self.y += h;
     }
 
+    /// Line height of text in style `inh`, honouring CSS `line-height`.
+    fn line_h(&mut self, inh: &Inh) -> i32 {
+        let spec = spec_of(inh);
+        let natural = self.m.line_height(spec);
+        match (self.cfg.css_spacing, inh.lh) {
+            (true, Some(l)) => { let em = self.m.em(spec); l.px(em, 0).max(em).max(1) }
+            _ => natural,
+        }
+    }
+
     fn place(&mut self, text: &str, inh: &Inh, bg: Option<Rgb>, kind: FragKind, wrap: bool) {
         let spec = spec_of(inh);
         let fg = self.text_color(inh);
-        let lh = self.m.line_height(spec);
+        let lh = self.line_h(inh);
         let underline = inh.underline;
         let link = inh.link;
         let mut text = String::from(text);
@@ -557,6 +607,7 @@ impl<'a> Ctx<'a> {
         if let Some(b) = props.bold { s.bold = b; }
         if let Some(i) = props.italic { s.italic = i; }
         if let Some(u) = props.underline { s.underline = u; }
+        if let Some(l) = props.line_height { s.lh = Some(l); }
         let attr_align = el.attr("align").map(|a| a.to_ascii_lowercase());
         if tag == "center" { s.align = Align::Center; }
         match attr_align.as_deref() { Some("center") => s.align = Align::Center, Some("right") => s.align = Align::Right, Some("left") => s.align = Align::Left, _ => {} }
@@ -575,7 +626,12 @@ impl<'a> Ctx<'a> {
             }
         }
 
-        if is_block(&tag) {
+        let flexible = matches!(tag.as_str(), "div" | "p" | "section" | "article" | "nav" | "header" | "footer" | "main" | "aside" | "center" | "figure" | "address" | "li");
+        let inline_disp = matches!(props.disp, Some(Disp::Inline | Disp::InlineBlock | Disp::InlineFlex));
+        let block_disp = matches!(props.disp, Some(Disp::Block | Disp::Flex));
+        let mut is_blk = is_block(&tag) || (block_disp && !matches!(tag.as_str(), "br" | "img" | "input" | "button" | "select" | "textarea"));
+        if self.cfg.css_spacing && is_blk && flexible && (inline_disp || self.inline_force) && !has_block_desc(self.dom, id) { is_blk = false; }
+        if is_blk {
             self.block(id, &tag, &el, &props, s, own_bg, x0, width);
             return;
         }
@@ -583,8 +639,32 @@ impl<'a> Ctx<'a> {
         // Inline.
         let frag_bg = own_bg.or(bg);
         if let Some(b) = own_bg { s.bg_eff = b; }
-        match tag.as_str() {
-            "br" => self.line_break(&s),
+        let (sp_l, sp_r) = self.h_spacing(&props, &s);
+        if sp_l > 0 { self.flow.cur_w += sp_l; }
+        let was_force = self.inline_force;
+        self.inline_force = false;
+        self.inline_tag(id, &tag, &el, &props, &s, frag_bg, x0, width);
+        self.inline_force = was_force;
+        if sp_r > 0 && !self.flow.items.is_empty() { self.flow.cur_w += sp_r; }
+    }
+
+    /// Horizontal margin + padding (left, right) of an inline element.
+    fn h_spacing(&mut self, p: &Props, s: &Inh) -> (i32, i32) {
+        if !self.cfg.css_spacing { return (0, 0); }
+        let em = self.m.em(spec_of(s));
+        let w = self.flow.width;
+        let g = |a: Option<Len>, b: Option<Len>| a.map_or(0, |l| l.px(em, w)).max(0) + b.map_or(0, |l| l.px(em, w)).max(0);
+        (g(p.margin[3], p.padding[3]), g(p.margin[1], p.padding[1]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inline_tag(&mut self, id: NodeId, tag: &str, el: &Element, props: &Props, s: &Inh, frag_bg: Option<Rgb>, x0: i32, width: i32) {
+        let s = s.clone();
+        let s = &s;
+        let _ = props;
+        match tag {
+            "br" => self.line_break(s),
+            "img" if self.pic_for(el, props, s) => {}
             "img" => {
                 let alt = el.attr("alt").map(str::trim).filter(|a| !a.is_empty());
                 let label = match alt {
@@ -604,21 +684,63 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Place a decoded image for `<img>` if the front end has one. Returns false otherwise.
+    fn pic_for(&mut self, el: &Element, props: &Props, s: &Inh) -> bool {
+        if !self.cfg.images { return false; }
+        let Some(abs) = self.base.resolve(el.attr("src").unwrap_or("")).map(|u| u.to_string()) else { return false };
+        let Some(info) = self.imgs.iter().find(|i| i.url == abs) else { return false };
+        let (nw, nh) = (info.w as i32, info.h as i32);
+        let spec = spec_of(s);
+        let em = self.m.em(spec);
+        let avail = self.flow.width.max(1);
+        let num = |a: Option<&str>| a.and_then(|v| v.trim().trim_end_matches("px").parse::<i32>().ok()).filter(|&n| n > 0);
+        let cw = props.width.map(|l| l.px(em, avail)).filter(|&n| n > 0).or(num(el.attr("width")));
+        let ch = num(el.attr("height"));
+        let (mut w, mut h) = match (cw, ch) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, (w as i64 * nh as i64 / nw.max(1) as i64) as i32),
+            (None, Some(h)) => ((h as i64 * nw as i64 / nh.max(1) as i64) as i32, h),
+            _ => (nw, nh),
+        };
+        if w > avail { h = (h as i64 * avail as i64 / w as i64) as i32; w = avail; }
+        let (w, h) = (w.max(1), h.max(1));
+        self.pics.push(Pic { url: abs, w, h });
+        let idx = self.pics.len() as u32 - 1;
+        if !self.flow.items.is_empty() && self.flow.cur_w + w > self.flow.width { self.flush(); }
+        let sp = if self.flow.pending_space && !self.flow.items.is_empty() { self.m.width(" ", spec) } else { 0 };
+        let x = self.flow.cur_w + sp;
+        let fg = self.text_color(s);
+        self.flow.items.push(Frag { x, w, lh: h, text: String::new(), spec, fg, bg: None, underline: false, link: s.link, kind: FragKind::Pic(idx) });
+        self.flow.cur_w = x + w;
+        self.flow.pending_space = false;
+        true
+    }
+
     fn control(&mut self, id: NodeId, tag: &str, el: &Element, s: &Inh, bg: Option<Rgb>) {
         let ty = el.attr("type").unwrap_or("text").to_ascii_lowercase();
         let name = String::from(el.attr("name").unwrap_or(""));
         let value = String::from(el.attr("value").unwrap_or(""));
-        let chars = el.attr("size").and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(24).min(80);
+        let attr_n = |n: &str| el.attr(n).and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0);
+        let chars = if tag == "textarea" { attr_n("cols").or(attr_n("size")).unwrap_or(30) } else { attr_n("size").unwrap_or(24) }.min(80);
+        let rows = if tag == "textarea" { attr_n("rows").unwrap_or(2).min(12) } else { 1 };
+        let placeholder = String::from(el.attr("placeholder").unwrap_or(""));
         let form = self.cur_form;
-        let mk = |kind: FieldKind, value: String, checked: bool| Field { kind, name: name.clone(), value, checked, options: Vec::new(), selected: 0, form, chars };
+        let mk = |kind: FieldKind, value: String, checked: bool| Field { kind, name: name.clone(), value, checked, options: Vec::new(), selected: 0, form, chars, placeholder: placeholder.clone(), rows };
         let spec = spec_of(s);
         let idx = self.fields.len() as u32;
+        // CSS width of the field (pixel layouts only).
+        let css_w = if self.cfg.css_spacing {
+            let em = self.m.em(spec);
+            let avail = self.flow.width;
+            self.sheet.props_for(self.dom, id).width.filter(|l| *l != Len::Auto).map(|l| l.px(em, avail)).filter(|&w| w >= 40).map(|w| w.min(avail))
+        } else { None };
+        let fw = css_w.unwrap_or_else(|| self.m.field_width(chars) + self.cfg.field_hpad * 2);
         match tag {
             "textarea" => {
                 let v = self.dom.text_of(id);
                 self.fields.push(mk(FieldKind::Textarea, String::from(v.trim_start_matches('\n')), false));
-                let w = self.m.field_width(chars) + self.cfg.field_hpad * 2;
-                self.place_box(w, s, bg, FragKind::Input(idx), "");
+                self.place_box(fw, s, bg, FragKind::Input(idx), "");
+                if let Some(l) = self.flow.items.last_mut() { l.lh *= rows as i32; }
             }
             "select" => {
                 let mut f = mk(FieldKind::Select, String::new(), false);
@@ -663,8 +785,7 @@ impl<'a> Ctx<'a> {
                 _ => {
                     let kind = if ty == "password" { FieldKind::Password } else { FieldKind::Text };
                     self.fields.push(mk(kind, value, false));
-                    let w = self.m.field_width(chars) + self.cfg.field_hpad * 2;
-                    self.place_box(w, s, bg, FragKind::Input(idx), "");
+                    self.place_box(fw, s, bg, FragKind::Input(idx), "");
                 }
             },
         }
@@ -688,7 +809,27 @@ impl<'a> Ctx<'a> {
         let gap = cfg.gap;
         self.flush();
         let (mut top, mut bottom) = (0, 0);
-        let (mut cx, mut cw) = (x0, width);
+        // CSS box: margins, width, max-width, padding (pixel layouts only).
+        let (mut bx, mut bw) = (x0, width);
+        let mut pad = [0i32; 4];
+        let (mut css_top, mut css_bot) = (None, None);
+        if cfg.css_spacing {
+            let em = self.m.em(spec_of(&s));
+            let fixed = |o: Option<Len>, base: i32| o.filter(|l| *l != Len::Auto).map(|l| l.px(em, base));
+            css_top = fixed(props.margin[0], width).map(|v| v.max(0));
+            css_bot = fixed(props.margin[2], width).map(|v| v.max(0));
+            let (auto_l, auto_r) = (props.margin[3] == Some(Len::Auto), props.margin[1] == Some(Len::Auto));
+            let ml = fixed(props.margin[3], width).unwrap_or(0).max(0);
+            let mr = fixed(props.margin[1], width).unwrap_or(0).max(0);
+            bx = x0 + ml;
+            bw = (width - ml - mr).max(1);
+            if let Some(w) = fixed(props.width, width) { bw = w.clamp(1, bw); }
+            if let Some(w) = fixed(props.max_width, width) { bw = bw.min(w.max(1)); }
+            let room = width - ml - mr - bw;
+            if auto_l && auto_r && room > 0 { bx += room / 2; } else if auto_l && !auto_r && room > 0 { bx += room; }
+            for i in 0..4 { pad[i] = fixed(props.padding[i], width).unwrap_or(0).max(0); }
+        }
+        let (mut cx, mut cw) = (bx, bw);
         match tag {
             "p" | "pre" | "table" | "form" | "fieldset" | "figure" | "address" | "details" => { top = gap; bottom = gap; }
             "ul" | "ol" | "dl" | "menu" | "dir" => { if s.list_depth == 0 { top = gap; bottom = gap; } }
@@ -711,26 +852,36 @@ impl<'a> Ctx<'a> {
             cx += cfg.indent;
             cw -= cfg.indent;
         }
+        if let Some(t) = css_top { top = t; }
+        if let Some(b) = css_bot { bottom = b; }
         // Pre-wrap: lists nest.
         let was_pre = s.pre;
         if tag == "pre" { s.pre = true; }
         self.want_margin(top);
         // Background box slot.
         let bg_slot = own_bg.map(|c| {
-            self.boxes.push(BgBox { x: x0, y: 0, w: width, h: 0, color: c, kind: BoxKind::Fill });
+            self.boxes.push(BgBox { x: bx, y: 0, w: bw, h: 0, color: c, kind: BoxKind::Fill });
             self.boxes.len() - 1
         });
         let pre_bg = if tag == "pre" && own_bg.is_none() { Some(cfg.code_bg) } else { None };
         let pre_slot = pre_bg.map(|c| {
-            self.boxes.push(BgBox { x: x0, y: 0, w: width, h: 0, color: c, kind: BoxKind::Fill });
+            self.boxes.push(BgBox { x: bx, y: 0, w: bw, h: 0, color: c, kind: BoxKind::Fill });
             self.boxes.len() - 1
         });
         if let Some(c) = own_bg.or(pre_bg) { s.bg_eff = c; }
         let start_y = self.y + self.margin;
         let bar_slot = if tag == "blockquote" {
-            self.boxes.push(BgBox { x: x0 + cfg.indent / 3, y: 0, w: 2, h: 0, color: Rgb(90, 94, 102), kind: BoxKind::Bar });
+            self.boxes.push(BgBox { x: bx + cfg.indent / 3, y: 0, w: 2, h: 0, color: Rgb(90, 94, 102), kind: BoxKind::Bar });
             Some(self.boxes.len() - 1)
         } else { None };
+        // Padding inside the box.
+        if pad[0] > 0 { self.y += self.margin + pad[0]; self.margin = 0; }
+        cx += pad[3];
+        cw = (cw - pad[1] - pad[3]).max(1);
+        let horizontal = matches!(props.disp, Some(Disp::Flex | Disp::InlineFlex)) && !props.flex_col && cfg.css_spacing;
+        let hlist = matches!(tag, "ul" | "ol" | "menu" | "dir") && cfg.css_spacing && (horizontal || self.dom.nodes[id].children.iter().any(|&c| {
+            self.dom.element(c).map_or(false, |e| e.tag == "li" && matches!(self.sheet.props_for(self.dom, c).disp, Some(Disp::Inline | Disp::InlineBlock)))
+        }));
         let saved_form = self.cur_form;
         if tag == "form" {
             let action = el.attr("action").unwrap_or("");
@@ -743,6 +894,10 @@ impl<'a> Ctx<'a> {
         let _ = props;
         match tag {
             "table" => self.table(id, &s, cx, cw, el),
+            _ if hlist || (horizontal && !matches!(tag, "ul" | "ol" | "menu" | "dir")) => {
+                let ind = if matches!(tag, "ul" | "ol" | "menu" | "dir") { cfg.indent } else { 0 };
+                self.flex_row(id, &s, cx - ind, cw + ind, props, own_bg);
+            }
             "ul" | "ol" | "menu" | "dir" => {
                 let mut s2 = s.clone();
                 s2.list_depth += 1;
@@ -769,12 +924,39 @@ impl<'a> Ctx<'a> {
         }
         self.flush();
         self.cur_form = saved_form;
+        if pad[2] > 0 { self.y += pad[2]; }
         let end_y = self.y;
         if let Some(i) = bg_slot { let b = &mut self.boxes[i]; b.y = start_y; b.h = (end_y - start_y).max(0); }
         if let Some(i) = pre_slot { let b = &mut self.boxes[i]; b.y = start_y; b.h = (end_y - start_y).max(0); }
         if let Some(i) = bar_slot { let b = &mut self.boxes[i]; b.y = start_y; b.h = (end_y - start_y).max(0); }
         let _ = was_pre;
         self.want_margin(bottom);
+    }
+
+    /// A horizontal row: flex container (row direction) or a list with inline items.
+    /// Items without block content flow along the line (and wrap); otherwise they become
+    /// the cells of one table row.
+    fn flex_row(&mut self, id: NodeId, s: &Inh, cx: i32, cw: i32, props: &Props, bg: Option<Rgb>) {
+        let kids: Vec<NodeId> = self.dom.nodes[id].children.clone();
+        let items: Vec<NodeId> = kids.iter().copied().filter(|&c| match self.dom.element(c) {
+            Some(e) => !hidden_tag(&e.tag) && !self.sheet.props_for(self.dom, c).hidden,
+            None => false,
+        }).collect();
+        let plain = items.iter().all(|&c| !has_block_desc(self.dom, c) && self.dom.element(c).map_or(true, |e| !matches!(e.tag.as_str(), "table" | "ul" | "ol" | "form" | "hr" | "pre")));
+        if plain || items.len() < 2 {
+            let align = if props.justify_center { Align::Center } else { s.align };
+            self.set_flow(cx, cw, align);
+            for c in kids {
+                self.flow.pending_space = !self.flow.items.is_empty();
+                self.inline_force = true;
+                self.walk(c, s, bg, cx, cw);
+                self.inline_force = false;
+            }
+            self.flush();
+        } else {
+            let grid: Vec<Vec<(NodeId, usize)>> = alloc::vec![items.iter().map(|&c| (c, 1)).collect()];
+            self.table_grid(&grid, &[None], s, cx, cw, false);
+        }
     }
 
     fn list_item(&mut self, li: NodeId, s: &Inh, bg: Option<Rgb>, cx: i32, cw: i32, marker: String) {
@@ -838,14 +1020,20 @@ impl<'a> Ctx<'a> {
             }
             grid.push(cells);
         }
+        let bordered = el.attr("border").map_or(false, |b| b != "0");
+        let row_nodes: Vec<Option<NodeId>> = rows.iter().map(|&r| Some(r)).collect();
+        self.table_grid(&grid, &row_nodes, s, x0, width, bordered);
+    }
+
+    /// Lay out rows of cells `(node, colspan)` as a table. `rows[i]` is the `<tr>` (if any).
+    fn table_grid(&mut self, grid: &[Vec<(NodeId, usize)>], rows: &[Option<NodeId>], s: &Inh, x0: i32, width: i32, bordered: bool) {
         let ncols = grid.iter().map(|r| r.iter().map(|c| c.1).sum::<usize>()).max().unwrap_or(0);
         if ncols == 0 { return; }
-        let bordered = el.attr("border").map_or(false, |b| b != "0");
         let pad = self.cfg.cell_pad;
         let colgap = self.cfg.col_gap;
         let mut maxw = alloc::vec![0i32; ncols];
         let mut minw = alloc::vec![0i32; ncols];
-        for row in &grid {
+        for row in grid {
             let mut col = 0;
             for &(c, span) in row {
                 if span == 1 {
@@ -882,8 +1070,9 @@ impl<'a> Ctx<'a> {
             self.y += self.margin;
             self.margin = 0;
             let row_y = self.y;
-            let row_props = self.sheet.props_for(self.dom, rows[ri]);
-            let row_bg = row_props.background.or(self.dom.element(rows[ri]).and_then(|e| e.attr("bgcolor")).and_then(crate::css::parse_color));
+            let row_bg = rows[ri].and_then(|r| {
+                self.sheet.props_for(self.dom, r).background.or(self.dom.element(r).and_then(|e| e.attr("bgcolor")).and_then(crate::css::parse_color))
+            });
             let mut end_y = row_y;
             let mut cell_boxes: Vec<(usize, i32, i32)> = Vec::new();
             let mut col = 0;
@@ -923,6 +1112,12 @@ impl<'a> Ctx<'a> {
 
 /// Lay out `dom` for `width` units. `base` resolves links; `visited` says whether a URL was seen.
 pub fn layout(dom: &Dom, sheet: &Stylesheet, cfg: &Cfg, m: &mut dyn Measure, base: &Url, width: i32, visited: &dyn Fn(&str) -> bool) -> Page {
+    layout_ex(dom, sheet, cfg, m, base, width, visited, &[])
+}
+
+/// Like [`layout`], with the images the front end has decoded.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_ex(dom: &Dom, sheet: &Stylesheet, cfg: &Cfg, m: &mut dyn Measure, base: &Url, width: i32, visited: &dyn Fn(&str) -> bool, imgs: &[ImgInfo]) -> Page {
     // <base href>
     let mut base = base.clone();
     if let Some(b) = dom.find_tag("base").and_then(|b| dom.element(b)).and_then(|e| e.attr("href")) {
@@ -944,9 +1139,9 @@ pub fn layout(dom: &Dom, sheet: &Stylesheet, cfg: &Cfg, m: &mut dyn Measure, bas
         dom, sheet, cfg, m, base, visited, page_bg,
         y: cfg.pad_y, margin: 0,
         flow: Flow { x0: cfg.pad_x, width: inner_w, align: Align::Left, items: Vec::new(), cur_w: 0, pending_space: false, marker: None },
-        lines: Vec::new(), boxes: Vec::new(), links: Vec::new(), fields: Vec::new(), forms: Vec::new(), anchors: Vec::new(), cur_form: None,
+        lines: Vec::new(), boxes: Vec::new(), links: Vec::new(), fields: Vec::new(), forms: Vec::new(), anchors: Vec::new(), cur_form: None, pics: Vec::new(), imgs, inline_force: false,
     };
-    let inh = Inh { fg: body_fg, bg_eff: page_bg, bold: false, italic: false, underline: false, mono: false, scale: 100, align: Align::Left, link: None, pre: false, list_depth: 0 };
+    let inh = Inh { fg: body_fg, bg_eff: page_bg, bold: false, italic: false, underline: false, mono: false, scale: 100, align: Align::Left, link: None, pre: false, list_depth: 0, lh: None };
     ctx.walk_children(Dom::ROOT, &inh, None, cfg.pad_x, inner_w);
     ctx.flush();
     let height = ctx.y + cfg.pad_y;
@@ -956,7 +1151,7 @@ pub fn layout(dom: &Dom, sheet: &Stylesheet, cfg: &Cfg, m: &mut dyn Measure, bas
     let mut lines = ctx.lines;
     lines.sort_by_key(|l| l.y);
     Page {
-        title, lines, boxes: ctx.boxes, links: ctx.links, fields: ctx.fields, forms: ctx.forms, anchors: ctx.anchors,
+        title, lines, boxes: ctx.boxes, links: ctx.links, fields: ctx.fields, forms: ctx.forms, pics: ctx.pics, anchors: ctx.anchors,
         width, height, bg: page_bg, fg,
     }
 }
@@ -1119,6 +1314,90 @@ mod tests {
         let p = page("<blockquote>q</blockquote>", 20);
         assert_eq!(p.lines[0].frags[0].x, 4);
         let _ = "x".to_string();
+    }
+
+    /// 10 units per character, 14 per line.
+    struct Px;
+    impl Measure for Px {
+        fn width(&mut self, t: &str, _: FontSpec) -> i32 { t.chars().count() as i32 * 10 }
+        fn line_height(&mut self, _: FontSpec) -> i32 { 14 }
+        fn field_width(&mut self, c: usize) -> i32 { c as i32 * 10 }
+    }
+
+    fn ppage(html: &str, w: i32) -> Page {
+        let dom = parse(html);
+        let mut sh = Stylesheet::new();
+        for s in &dom.styles { sh.parse(s); }
+        let mut cfg = Cfg::pixels();
+        cfg.pad_x = 0;
+        cfg.pad_y = 0;
+        cfg.gap = 10;
+        layout(&dom, &sh, &cfg, &mut Px, &Url::parse("http://t.org/").unwrap(), w, &|_| false)
+    }
+
+    #[test]
+    fn inline_padding_separates_links() {
+        let p = ppage("<a href=/a style='padding:0 15px'>aa</a><a href=/b style='padding:0 15px'>bb</a>", 600);
+        let f = &p.lines[0].frags;
+        assert_eq!(f.len(), 2);
+        assert!(f[1].x - (f[0].x + f[0].w) >= 30, "{:?}", (f[0].x, f[0].w, f[1].x));
+    }
+
+    #[test]
+    fn auto_margins_center_a_block() {
+        let p = ppage("<div style='width:100px;margin:0 auto'>x</div>", 300);
+        assert_eq!(p.lines[0].frags[0].x, 100);
+    }
+
+    #[test]
+    fn explicit_margin_and_padding() {
+        let p = ppage("<p>a</p><p style='margin:50px 0 0'>b</p>", 300);
+        assert_eq!(p.lines[1].y - p.lines[0].y, 14 + 50);
+        let p = ppage("<div style='padding:8px 20px'>x</div>", 300);
+        assert_eq!((p.lines[0].frags[0].x, p.lines[0].y), (20, 8));
+        assert_eq!(p.height, 8 + 14 + 8);
+    }
+
+    #[test]
+    fn flex_row_flows_horizontally() {
+        let p = ppage("<div style='display:flex'><a href=/x>one</a><a href=/y>two</a><a href=/z>three</a></div>", 600);
+        assert_eq!(p.lines.len(), 1);
+        assert_eq!(p.lines[0].frags.len(), 3);
+        let p = ppage("<div style='display:flex'><div>a<p>b</p></div><div>cc</div></div>", 600);
+        assert_eq!(p.lines.iter().filter(|l| l.y == p.lines[0].y).count(), 2, "table-like row");
+    }
+
+    #[test]
+    fn inline_block_and_line_height() {
+        let p = ppage("<span style='display:inline-block'>ab</span><span style='display:inline-block'>cd</span>", 600);
+        assert_eq!(p.lines.len(), 1);
+        let p = ppage("<div style='line-height:2'>a<br>b</div>", 300);
+        assert_eq!(p.lines[1].y - p.lines[0].y, 20);
+    }
+
+    #[test]
+    fn textarea_and_search_fields() {
+        let p = ppage("<form><textarea name=q rows=3 style='width:200px' placeholder='Search'></textarea><input type=search name=s></form>", 600);
+        assert_eq!(p.fields.len(), 2);
+        assert_eq!(p.fields[0].kind, FieldKind::Textarea);
+        assert_eq!(p.fields[0].rows, 3);
+        assert_eq!(p.fields[0].placeholder, "Search");
+        assert_eq!(p.fields[1].kind, FieldKind::Text);
+        assert_eq!(p.lines[0].frags[0].w, 200);
+        assert_eq!(p.lines[0].frags[0].lh, 42);
+    }
+
+    #[test]
+    fn images_use_decoded_size() {
+        let dom = parse("<img src=a.png><img src=b.png width=50>");
+        let sh = Stylesheet::new();
+        let mut cfg = Cfg::pixels();
+        cfg.pad_x = 0;
+        let imgs = [ImgInfo { url: String::from("http://t.org/a.png"), w: 40, h: 20 }, ImgInfo { url: String::from("http://t.org/b.png"), w: 100, h: 100 }];
+        let p = layout_ex(&dom, &sh, &cfg, &mut Px, &Url::parse("http://t.org/").unwrap(), 600, &|_| false, &imgs);
+        assert_eq!(p.pics.len(), 2);
+        assert_eq!((p.pics[0].w, p.pics[0].h), (40, 20));
+        assert_eq!((p.pics[1].w, p.pics[1].h), (50, 50));
     }
 
     trait Dummy { fn min_contrast_dummy(self) -> Rgb; }
