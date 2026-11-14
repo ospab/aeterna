@@ -1,10 +1,11 @@
 [package]
 name = "ostp"
-description = "OSTP tunnel client: CLI, subscriptions and proxy"
-version.workspace = true
+description = "OSTP client: sessions to an OSTP server over UDP or UoT, a local SOCKS5/HTTP CONNECT proxy, subscriptions"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 liboos = { path = "../../user/liboos" }
-ostp-core = { path = "../../../ostp-nostd/ostp-core", default-features = false }
+# The protocol and the client session, from the OSTP repository (branch oos-support).
+ostp-session = { git = "file:///D:/ospab-projects/ostp", branch = "oos-support", default-features = false }

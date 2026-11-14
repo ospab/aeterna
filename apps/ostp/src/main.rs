@@ -1,538 +1,447 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 ospab
-//! ostp: Ospab Stealth Transport Protocol client for ospab.os (AETERNA microkernel).
+//! ostp: the OSTP client for ospab.os.
 //!
-//! Native Ring 3 executable packaged for the `tomato` package manager (/usr/bin/ostp).
-//! Full protocol engine: Noise IKpsk2 handshakes, ChaCha20-Poly1305 AEAD,
-//! header obfuscation, adaptive padding, ARQ, subscriptions, SOCKS5 & HTTP proxies.
+//! The protocol and the session are the OSTP project's own crates (`ostp-session` on
+//! `ostp-core`, built without `std`); this program adds the ospab.os side: sockets,
+//! clock and entropy through liboos (`platform.rs`), the session loop with the local
+//! proxy (`daemon.rs`) and the command line.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-mod bench;
-mod config;
-mod engine;
-mod proxy;
-mod sys_hooks;
+mod control;
+mod daemon;
+mod platform;
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use config::ClientConfig;
-use engine::ClientSession;
+use liboos::net::{parse_ipv4, Addr};
 use liboos::println;
-use ostp_core::share_link::{LinkTransport, ShareLink};
-use ostp_core::subscription::SubscriptionDoc;
+use ostp_session::link::{parse_subscription, usable_servers};
+use ostp_session::subs::{self, Store};
+use ostp_session::Server;
 
 liboos::entry!(main);
 
-const TAG: &str = "[ostp]";
-const DEFAULT_PORT: u16 = 50000;
-
-fn info(s: &str) {
-    println!("{} {}", TAG, s);
-}
-
-fn fail(s: &str) {
-    println!("{} error: {}", TAG, s);
-}
-
-fn fmt_us(us: u64) -> String {
-    format!("{}.{:03} ms", us / 1000, us % 1000)
-}
-
-fn ip_str(ip: [u8; 4]) -> String {
-    format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
-}
-
-fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
-    let mut parts = s.split('.');
-    let a: u8 = parts.next()?.parse().ok()?;
-    let b: u8 = parts.next()?.parse().ok()?;
-    let c: u8 = parts.next()?.parse().ok()?;
-    let d: u8 = parts.next()?.parse().ok()?;
-    if parts.next().is_none() {
-        Some([a, b, c, d])
-    } else {
-        None
-    }
-}
-
-fn resolve_host(host: &str) -> Result<[u8; 4], String> {
-    if let Some(ip) = parse_ipv4(host) {
-        return Ok(ip);
-    }
-    match liboos::ostp::dns(host, "1.1.1.1:53") {
-        Ok(ips) if !ips.is_empty() => Ok(ips[0]),
-        _ => Err(format!("cannot resolve host: {}", host)),
-    }
-}
-
-fn format_bytes(b: u64) -> String {
-    const U: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
-    let mut v = b;
-    let mut i = 0;
-    while v >= 1024 * 10 && i < 3 {
-        v /= 1024;
-        i += 1;
-    }
-    format!("{} {}", v, U[i])
-}
-
-fn link_label(l: &ShareLink) -> String {
-    l.name.clone().unwrap_or_else(|| l.server())
-}
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DIR: &str = "/etc/ostp";
+const SUBS_PATH: &str = "/etc/ostp/subscriptions.json";
+/// Read by the kernel's HTTP clients (`curl`, `surf`, `tomato`): `http_proxy=ip:port`.
+const PROXY_CONF: &str = "/etc/proxy.conf";
+const DEFAULT_PROXY: Addr = Addr::new([127, 0, 0, 1], 1088);
+const MAX_SUBSCRIPTION: usize = 512 * 1024;
 
 fn usage() {
-    println!("usage: ostp <command>");
-    println!("  connect [--weak-rng] [URL | HOST[:PORT] KEY]  connect (no argument: the saved server)");
-    println!("  import <ostp://link | https://.../sub/token>  save a link or a subscription");
-    println!("  sub [update | <url>]                           show / refresh / set the subscription");
-    println!("  list                                           servers in the config");
-    println!("  use <n>                                        select server n");
-    println!("  check                                          validate the config");
-    println!("  links                                          print the saved ostp:// links");
-    println!("  init [client]                                  write an empty client config");
-    println!("  gk [-n COUNT]                                  generate access keys");
-    println!("  status | ping [-c N] | close");
-    println!("  dns <name> [resolver-ip[:port]]                resolve through the tunnel");
-    println!("  get <host[:port]> [path]                       HTTP GET through the tunnel");
-    println!("  proxy [--socks PORT] [--http PORT]             run inbound proxy daemon");
-    println!("  bench                                          run cryptographic benchmarks");
+    println!("ostp {VERSION}: OSTP client for ospab.os");
+    println!();
+    println!("  ostp connect <ostp://link | subscription name or number | https://subscription-url> [--proxy ip:port]");
+    println!("                         open a session; it runs until disconnect (add & to run it in the background)");
+    println!("  ostp status            the running session");
+    println!("  ostp ping              round trip to the server through the session");
+    println!("  ostp disconnect        end the running session");
+    println!("  ostp sub add <https://url> [name]   fetch a subscription and keep it");
+    println!("  ostp sub list          kept subscriptions");
+    println!("  ostp sub update [name | number]     fetch them again (all, or one)");
+    println!("  ostp sub remove <name | number>");
+    println!("  ostp proxy on [ip:port] | off | status");
+    println!("                         route the system's HTTP clients (curl, surf) through the local proxy");
+    println!();
+    println!("Links: UDP and plain UoT (type=udp, type=uot). TLS links are not supported yet.");
+    println!("The local proxy (SOCKS5 and HTTP CONNECT) listens on {DEFAULT_PROXY} while a session runs.");
 }
 
-// ─── Subcommands ─────────────────────────────────────────────────────────────
-
-fn cmd_list() {
-    let c = match config::load() {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            println!("no configuration found: ostp import <url>");
-            return;
+fn main(args: liboos::Args) -> i32 {
+    // ostp-core without std takes its clock and entropy from us.
+    ostp_session::install_core_hooks::<platform::OosPlatform>();
+    let argv: Vec<&str> = args.iter().skip(1).collect();
+    match argv.first().copied() {
+        None | Some("help") | Some("-h") | Some("--help") => {
+            usage();
+            0
         }
-        Err(e) => {
-            fail(&e);
-            return;
+        Some("version") | Some("--version") => {
+            println!("ostp {VERSION}");
+            0
         }
-    };
-    if c.links.is_empty() {
-        println!("no servers in config: ostp import <url>");
-        return;
-    }
-    for (i, l) in c.parsed_links().iter().enumerate() {
-        let mark = if i == c.selected { '*' } else { ' ' };
-        match l {
-            Ok(link) => println!(
-                "{} [{}] {} ({})",
-                mark,
-                i + 1,
-                link_label(link),
-                if link.tls { "tls" } else { link.transport.as_str() }
-            ),
-            Err(e) => println!("{} [{}] invalid link: {}", mark, i + 1, e),
+        Some("connect") => cmd_connect(&argv[1..]),
+        Some("status") => cmd_ask("status", 2000),
+        Some("ping") => cmd_ask("ping", 4000),
+        Some("disconnect") => cmd_ask("disconnect", 4000),
+        Some("sub") => cmd_sub(&argv[1..]),
+        Some("proxy") => cmd_proxy(&argv[1..]),
+        Some(other) => {
+            println!("ostp: unknown command {other:?}; `ostp help` lists the commands");
+            2
         }
     }
 }
 
-fn cmd_use(args: &[&str]) {
-    let mut c = match config::load() {
-        Ok(Some(c)) => c,
-        _ => {
-            fail("no config file");
-            return;
-        }
-    };
-    let n: usize = match args.first().and_then(|a| a.parse().ok()) {
-        Some(n) if n >= 1 && n <= c.links.len() => n,
-        _ => {
-            fail(&format!("usage: ostp use <1..{}>", c.links.len().max(1)));
-            return;
-        }
-    };
-    c.selected = n - 1;
-    if let Err(e) = config::save(&c) {
-        fail(&e);
-        return;
-    }
-    info(&format!(
-        "Selected server [{}] {}",
-        n,
-        c.current_link().map(|l| link_label(&l)).unwrap_or_default()
-    ));
+fn parse_addr(s: &str) -> Option<Addr> {
+    let (ip, port) = s.rsplit_once(':')?;
+    Some(Addr::new(parse_ipv4(ip)?, port.parse().ok()?))
 }
 
-fn cmd_import(args: &[&str]) {
-    let Some(src) = args.first() else {
-        usage();
-        return;
-    };
-
-    if src.starts_with("https://") || src.starts_with("http://") {
-        info("Fetching subscription...");
-        match liboos::ostp::http_get(src, 256 * 1024) {
-            Ok(body) => {
-                let text = match String::from_utf8(body) {
-                    Ok(t) => t,
-                    Err(_) => {
-                        fail("response is not valid UTF-8 text");
-                        return;
-                    }
-                };
-                let doc = match SubscriptionDoc::parse(&text) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        fail(&format!("subscription parse failed: {}", e));
-                        return;
-                    }
-                };
-                let valid = doc.valid_links();
-                if valid.is_empty() {
-                    fail("no valid ostp:// links in subscription");
-                    return;
-                }
-                println!("  -- {} link(s), refresh every {} h", valid.len(), doc.update_interval_hours);
-                if let Some(used) = doc.usage.as_ref().map(|u| u.used_bytes) {
-                    let lim = doc
-                        .usage
-                        .as_ref()
-                        .and_then(|u| u.limit_bytes)
-                        .map(format_bytes)
-                        .unwrap_or_else(|| "unlimited".to_string());
-                    println!("  Traffic: {} of {}", format_bytes(used), lim);
-                }
-                for (i, l) in valid.iter().enumerate() {
-                    println!(
-                        "  [{}] {} · {}",
-                        i + 1,
-                        link_label(l),
-                        if l.tls { "TLS" } else { "UDP" }
-                    );
-                }
-                let cfg = ClientConfig {
-                    name: doc.name.clone(),
-                    subscription: Some(src.to_string()),
-                    interval_h: doc.update_interval_hours,
-                    updated: liboos::uptime_ticks() / 100,
-                    used: doc.usage.as_ref().map(|u| u.used_bytes),
-                    limit: doc.usage.as_ref().and_then(|u| u.limit_bytes),
-                    selected: 0,
-                    links: valid.iter().map(|l| l.to_uri()).collect(),
-                    ..Default::default()
-                };
-                if let Err(e) = config::save(&cfg) {
-                    fail(&e);
-                } else {
-                    info(&format!("Configuration successfully imported and saved to \"{}\"", config::CONFIG_PATH));
-                }
-            }
-            Err(e) => fail(&format!("HTTP request failed (error {})", e)),
-        }
-        return;
-    }
-
-    info("Importing configuration from share link...");
-    match ShareLink::parse(src) {
-        Ok(l) => {
-            let cfg = ClientConfig {
-                interval_h: 12,
-                links: alloc::vec![l.to_uri()],
-                ..Default::default()
-            };
-            if let Err(e) = config::save(&cfg) {
-                fail(&e);
-            } else {
-                info(&format!("Configuration saved to \"{}\"", config::CONFIG_PATH));
-            }
-        }
-        Err(e) => fail(&format!("invalid link: {}", e)),
+fn load_store() -> Result<Store, String> {
+    match liboos::fs::read_file(SUBS_PATH) {
+        None => Ok(Store::default()),
+        Some(b) => Store::parse(&String::from_utf8_lossy(&b)).map_err(|e| e.to_string()),
     }
 }
 
-fn cmd_connect(args: &[&str]) {
-    let link = match args {
-        [l] if l.starts_with("ostp://") => match ShareLink::parse(l) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                fail(&format!("invalid link: {}", e));
-                return;
-            }
-        },
-        [hp, key] => {
-            let (h, p) = match hp.rsplit_once(':') {
-                Some((h, p)) => (h, p.parse::<u16>().unwrap_or(DEFAULT_PORT)),
-                None => (*hp, DEFAULT_PORT),
-            };
-            ShareLink::new(*key, h, p)
-        }
-        _ => {
-            let c = match config::load() {
-                Ok(Some(c)) => c,
-                Ok(None) => {
-                    fail("no configuration found (run `ostp import <url>`)");
-                    return;
-                }
-                Err(e) => {
-                    fail(&e);
-                    return;
-                }
-            };
-            match c.current_link() {
-                Ok(l) => l,
-                Err(e) => {
-                    fail(&e);
-                    return;
-                }
-            }
-        }
-    };
-
-    info(&format!(
-        "Connecting to {} · {}...",
-        link_label(&link),
-        if link.tls { "TLS" } else { link.transport.as_str() }
-    ));
-
-    let ip = match resolve_host(&link.host) {
-        Ok(ip) => ip,
-        Err(e) => {
-            fail(&e);
-            return;
-        }
-    };
-
-    let mut session = match ClientSession::new(&link, ip) {
-        Ok(s) => s,
-        Err(e) => {
-            fail(&e);
-            return;
-        }
-    };
-
-    info(&format!(
-        "Handshake with {}:{} ({})...",
-        ip_str(ip),
-        link.port,
-        if link.tls {
-            "tls"
-        } else if session.transport == LinkTransport::Uot {
-            "uot"
-        } else {
-            "udp"
-        }
-    ));
-
-    match session.handshake() {
-        Ok(us) => {
-            info(&format!("Handshake complete (handshake {})", fmt_us(us)));
-            match liboos::ostp::ping() {
-                Ok(rtt) => info(&format!("Tunnel ping ok, rtt {}", fmt_us(rtt))),
-                Err(e) => fail(&format!("tunnel ping failed: error {}", e)),
-            }
-        }
-        Err(e) => fail(&format!("connection failed: error {}", e)),
+fn save_store(st: &Store) -> Result<(), String> {
+    let _ = liboos::fs::mkdir(DIR);
+    let tmp = format!("{SUBS_PATH}.new");
+    if !liboos::fs::write_file(&tmp, st.to_json().as_bytes()) {
+        return Err(format!("cannot write {tmp}"));
     }
+    let _ = liboos::fs::remove(SUBS_PATH);
+    if !liboos::fs::rename(&tmp, SUBS_PATH) {
+        return Err(format!("cannot replace {SUBS_PATH}"));
+    }
+    Ok(())
 }
 
-fn cmd_status() {
-    match liboos::ostp::status() {
-        Ok(text) => {
-            println!("ostp tunnel status:");
-            for kv in text.split(';') {
-                if let Some((k, v)) = kv.split_once('=') {
-                    println!("  {:14} : {}", k, v);
-                }
-            }
-        }
-        Err(_) => println!("ostp: not connected (run `ostp connect`)"),
+/// GET a subscription over HTTPS (the kernel's TLS client, `http_fetch`).
+fn fetch(url: &str) -> Result<ostp_session::ostp_core::subscription::SubscriptionDoc, String> {
+    subs::check_url(url).map_err(|e| e.to_string())?;
+    let shown = subs::redact_url(url);
+    let r = liboos::ostp::http_fetch(url, MAX_SUBSCRIPTION)
+        .map_err(|c| format!("{shown}: request failed ({}): network down, name not found, TLS error or timeout", c))?;
+    match r.status {
+        200 => {}
+        403 => return Err(format!("{shown}: the server refused the subscription (HTTP 403: device limit or a revoked key)")),
+        404 => return Err(format!("{shown}: no such subscription (HTTP 404)")),
+        s => return Err(format!("{shown}: HTTP {s}")),
     }
+    if r.truncated {
+        return Err(format!("{shown}: the reply is larger than {} KiB", MAX_SUBSCRIPTION / 1024));
+    }
+    parse_subscription(&String::from_utf8_lossy(&r.body)).map_err(|e| format!("{shown}: {e}"))
 }
 
-fn cmd_ping(args: &[&str]) {
-    let mut count = 4usize;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if *a == "-c" {
-            count = it.next().and_then(|v| v.parse().ok()).unwrap_or(4);
-        }
-    }
-    for i in 0..count {
-        match liboos::ostp::ping() {
-            Ok(us) => println!("tunnel ping seq={} time={}", i + 1, fmt_us(us)),
-            Err(e) => {
-                println!("tunnel ping seq={}: error {}", i + 1, e);
-                break;
-            }
-        }
-    }
+fn rdrand_ok() -> bool {
+    let mut b = [0u8; 8];
+    liboos::net::getrandom(&mut b).is_ok()
 }
 
-fn cmd_dns(args: &[&str]) {
-    let Some(name) = args.first() else {
-        usage();
-        return;
-    };
-    let resolver = args.get(1).copied().unwrap_or("1.1.1.1:53");
-    match liboos::ostp::dns(name, resolver) {
-        Ok(ips) => {
-            println!("{} via tunnel (resolver {}):", name, resolver);
-            if ips.is_empty() {
-                println!("  (no A records)");
-            }
-            for ip in ips {
-                println!("  {}", ip_str(ip));
-            }
-        }
-        Err(e) => println!("ostp dns: error {}", e),
-    }
-}
-
-fn cmd_get(args: &[&str]) {
-    let Some(hp) = args.first() else {
-        usage();
-        return;
-    };
-    let path = args.get(1).copied().unwrap_or("/");
-    let (host, target) = match hp.rsplit_once(':') {
-        Some((h, _)) => (h, *hp),
-        None => (*hp, *hp),
-    };
-    let target = if target.contains(':') {
-        target.to_string()
-    } else {
-        format!("{}:80", target)
-    };
-    let req = format!(
-        "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: ospab-ostp\r\nConnection: close\r\n\r\n",
-        path, host
-    );
-    match liboos::ostp::tcp_exchange(&target, req.as_bytes(), 64 * 1024) {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            println!("{}", text);
-            println!("[{} bytes received through the tunnel]", bytes.len());
-        }
-        Err(e) => println!("ostp get: error {}", e),
-    }
-}
-
-fn cmd_close() {
-    let _ = liboos::ostp::close();
-    info("session closed");
-}
-
-fn cmd_gk(args: &[&str]) {
-    let mut count = 1usize;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if *a == "-n" {
-            count = it.next().and_then(|v| v.parse().ok()).unwrap_or(1);
-        }
-    }
-    for _ in 0..count {
-        let mut b = [0u8; 16];
-        if liboos::ostp::random(&mut b).is_ok() {
-            for x in b {
-                liboos::print!("{:02x}", x);
-            }
-            println!("");
-        }
-    }
-}
-
-fn cmd_proxy(args: &[&str]) {
-    let mut socks_port = 1080u16;
-    let mut http_port = 8080u16;
-
+fn cmd_connect(args: &[&str]) -> i32 {
+    let mut target: Option<&str> = None;
+    let mut proxy = DEFAULT_PROXY;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match *a {
-            "--socks" => socks_port = it.next().and_then(|p| p.parse().ok()).unwrap_or(1080),
-            "--http" => http_port = it.next().and_then(|p| p.parse().ok()).unwrap_or(8080),
-            _ => {}
+            "--proxy" => match it.next().and_then(|v| parse_addr(v)) {
+                Some(p) => proxy = p,
+                None => {
+                    println!("ostp: --proxy needs ip:port, e.g. 127.0.0.1:1088");
+                    return 2;
+                }
+            },
+            t if target.is_none() => target = Some(t),
+            other => {
+                println!("ostp: unexpected argument {other:?}");
+                return 2;
+            }
         }
     }
+    let target = match target {
+        Some(t) => t,
+        None => {
+            println!("ostp: connect needs an ostp:// link, a subscription (see `ostp sub list`) or a subscription URL");
+            return 2;
+        }
+    };
+    if !rdrand_ok() {
+        println!("ostp: this CPU has no RDRAND, which the keys are made from (QEMU: use -cpu max)");
+        return 1;
+    }
 
-    info(&format!(
-        "Starting inbound proxy daemon: SOCKS5 127.0.0.1:{}, HTTP 127.0.0.1:{}",
-        socks_port, http_port
-    ));
-
-    // Initialize proxy handler
-    let socks = proxy::Socks5Handler::new();
-    println!("  SOCKS5 handler ready on port {} (state: {:?})", socks_port, socks.state);
-    println!("  HTTP CONNECT handler ready on port {}", http_port);
-    info("Proxy worker active (running)");
+    let (server, label) = if target.starts_with("ostp://") {
+        match Server::parse(target) {
+            Ok(s) => {
+                let label = s.name.clone().unwrap_or_else(|| s.address());
+                (s, label)
+            }
+            Err(e) => {
+                println!("ostp: {e}");
+                return 1;
+            }
+        }
+    } else {
+        let (doc, label) = if target.starts_with("https://") || target.starts_with("http://") {
+            match fetch(target) {
+                Ok(d) => {
+                    let label = if d.name.is_empty() { subs::redact_url(target) } else { d.name.clone() };
+                    (d, label)
+                }
+                Err(e) => {
+                    println!("ostp: {e}");
+                    return 1;
+                }
+            }
+        } else {
+            let st = match load_store() {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("ostp: {e}");
+                    return 1;
+                }
+            };
+            match st.find(target) {
+                Some(i) => {
+                    let sub = &st.subscriptions[i];
+                    let doc = ostp_session::ostp_core::subscription::SubscriptionDoc {
+                        name: sub.name.clone(),
+                        update_interval_hours: sub.update_interval_hours,
+                        links: sub.links.clone(),
+                        usage: None,
+                    };
+                    (doc, sub.name.clone())
+                }
+                None => {
+                    println!("ostp: {target:?} is not a link, a subscription URL or a kept subscription (`ostp sub list`)");
+                    return 1;
+                }
+            }
+        };
+        let (ok, skipped) = usable_servers(&doc);
+        match ok.into_iter().next() {
+            Some(s) => {
+                for why in &skipped {
+                    println!("ostp: skipped {why}");
+                }
+                (s, label)
+            }
+            None => {
+                println!("ostp: {label}: no link this client can use");
+                for why in &skipped {
+                    println!("  {why}");
+                }
+                return 1;
+            }
+        }
+    };
+    daemon::run(&server, &label, proxy)
 }
 
-fn cmd_check() {
-    match config::load() {
-        Ok(Some(cfg)) => {
-            println!("Configuration valid: \"{}\"", config::CONFIG_PATH);
-            println!("  Name: {}", if cfg.name.is_empty() { "(unnamed)" } else { &cfg.name });
-            println!("  Servers: {}", cfg.links.len());
-            println!("  SOCKS5 Port: {}", cfg.socks_port);
-            println!("  HTTP Port: {}", cfg.http_port);
-            println!("  DNS Server: {}", cfg.dns_server);
-            for (i, l) in cfg.parsed_links().iter().enumerate() {
-                match l {
-                    Ok(link) => println!("    [{}] {} ({})", i + 1, link_label(link), link.transport.as_str()),
-                    Err(e) => println!("    [{}] INVALID: {}", i + 1, e),
+fn cmd_ask(cmd: &str, timeout_ms: u64) -> i32 {
+    match control::ask(cmd, timeout_ms) {
+        Some(reply) => {
+            println!("{reply}");
+            0
+        }
+        None => {
+            println!("ostp: not connected (no session answered on {})", control::CONTROL);
+            1
+        }
+    }
+}
+
+fn fmt_age(updated: u64) -> String {
+    let now = liboos::net::unix_secs();
+    if updated == 0 || now < updated {
+        return String::from("unknown");
+    }
+    let s = now - updated;
+    if s < 120 {
+        format!("{s} s ago")
+    } else if s < 7200 {
+        format!("{} min ago", s / 60)
+    } else if s < 172_800 {
+        format!("{} h ago", s / 3600)
+    } else {
+        format!("{} days ago", s / 86_400)
+    }
+}
+
+fn cmd_sub(args: &[&str]) -> i32 {
+    let mut st = match load_store() {
+        Ok(s) => s,
+        Err(e) => {
+            println!("ostp: {e}");
+            return 1;
+        }
+    };
+    match args.first().copied() {
+        Some("add") => {
+            let url = match args.get(1) {
+                Some(u) => *u,
+                None => {
+                    println!("ostp: sub add needs an https:// URL");
+                    return 2;
+                }
+            };
+            let name = if args.len() > 2 { Some(args[2..].join(" ")) } else { None };
+            let doc = match fetch(url) {
+                Ok(d) => d,
+                Err(e) => {
+                    println!("ostp: {e}");
+                    return 1;
+                }
+            };
+            let i = match st.add(name.as_deref(), url, &doc, liboos::net::unix_secs()) {
+                Ok(i) => i,
+                Err(e) => {
+                    println!("ostp: {e}");
+                    return 1;
+                }
+            };
+            if let Err(e) = save_store(&st) {
+                println!("ostp: {e}");
+                return 1;
+            }
+            let (ok, skipped) = usable_servers(&doc);
+            println!("{}. {}: {} links, {} usable here", i + 1, st.subscriptions[i].name, doc.links.len(), ok.len());
+            for why in skipped {
+                println!("  skipped {why}");
+            }
+            0
+        }
+        Some("list") | None => {
+            if st.subscriptions.is_empty() {
+                println!("no subscriptions (ostp sub add <https://url>)");
+                return 0;
+            }
+            for (i, s) in st.subscriptions.iter().enumerate() {
+                let doc = ostp_session::ostp_core::subscription::SubscriptionDoc {
+                    name: s.name.clone(),
+                    update_interval_hours: s.update_interval_hours,
+                    links: s.links.clone(),
+                    usage: None,
+                };
+                let (ok, _) = usable_servers(&doc);
+                println!(
+                    "{}. {}  {}  {} links ({} usable), updated {}",
+                    i + 1,
+                    s.name,
+                    subs::redact_url(&s.url),
+                    s.links.len(),
+                    ok.len(),
+                    fmt_age(s.updated_unix)
+                );
+            }
+            0
+        }
+        Some("update") => {
+            let which: Vec<usize> = match args.get(1) {
+                Some(w) => match st.find(w) {
+                    Some(i) => alloc::vec![i],
+                    None => {
+                        println!("ostp: no subscription {w:?} (ostp sub list)");
+                        return 1;
+                    }
+                },
+                None => (0..st.subscriptions.len()).collect(),
+            };
+            if which.is_empty() {
+                println!("no subscriptions (ostp sub add <https://url>)");
+                return 0;
+            }
+            let mut failed = 0;
+            for i in which {
+                let url = st.subscriptions[i].url.clone();
+                match fetch(&url) {
+                    Ok(doc) => {
+                        st.update(i, &doc, liboos::net::unix_secs());
+                        println!("{}. {}: {} links", i + 1, st.subscriptions[i].name, doc.links.len());
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        println!("{}. {}: {e}", i + 1, st.subscriptions[i].name);
+                    }
+                }
+            }
+            if let Err(e) = save_store(&st) {
+                println!("ostp: {e}");
+                return 1;
+            }
+            if failed > 0 { 1 } else { 0 }
+        }
+        Some("remove") => {
+            let w = match args.get(1) {
+                Some(w) => *w,
+                None => {
+                    println!("ostp: sub remove needs a name or number");
+                    return 2;
+                }
+            };
+            match st.find(w).and_then(|i| st.remove(i)) {
+                Some(s) => {
+                    if let Err(e) = save_store(&st) {
+                        println!("ostp: {e}");
+                        return 1;
+                    }
+                    println!("removed {}", s.name);
+                    0
+                }
+                None => {
+                    println!("ostp: no subscription {w:?} (ostp sub list)");
+                    1
                 }
             }
         }
-        Ok(None) => println!("No configuration file found at {}", config::CONFIG_PATH),
-        Err(e) => println!("Invalid configuration: {}", e),
-    }
-}
-
-fn cmd_links() {
-    if let Ok(Some(cfg)) = config::load() {
-        for l in cfg.links {
-            println!("{}", l);
+        Some(other) => {
+            println!("ostp: unknown sub command {other:?} (add, list, update, remove)");
+            2
         }
     }
 }
 
-fn cmd_init(args: &[&str]) {
-    let mode = args.first().copied().unwrap_or("client");
-    if mode != "client" {
-        println!("usage: ostp init client");
-        return;
+fn cmd_proxy(args: &[&str]) -> i32 {
+    match args.first().copied() {
+        Some("on") => {
+            let addr = match args.get(1) {
+                Some(a) => match parse_addr(a) {
+                    Some(a) => a,
+                    None => {
+                        println!("ostp: expected ip:port, e.g. 127.0.0.1:1088");
+                        return 2;
+                    }
+                },
+                None => DEFAULT_PROXY,
+            };
+            let text = format!("# Written by `ostp proxy on`; `ostp proxy off` removes it.\nhttp_proxy={addr}\n");
+            if !liboos::fs::write_file(PROXY_CONF, text.as_bytes()) {
+                println!("ostp: cannot write {PROXY_CONF}");
+                return 1;
+            }
+            println!("curl, surf and other kernel HTTP clients now go through {addr} ({PROXY_CONF})");
+            if control::ask("status", 1000).is_none() {
+                println!("note: no session is running, so their requests fail until `ostp connect`");
+            }
+            0
+        }
+        Some("off") => {
+            if liboos::fs::stat(PROXY_CONF).is_none() {
+                println!("no system proxy is set");
+                return 0;
+            }
+            if !liboos::fs::remove(PROXY_CONF) {
+                println!("ostp: cannot remove {PROXY_CONF}");
+                return 1;
+            }
+            println!("curl, surf and other kernel HTTP clients connect directly again");
+            0
+        }
+        Some("status") | None => {
+            match liboos::fs::read_file(PROXY_CONF) {
+                Some(b) => {
+                    let t = String::from_utf8_lossy(&b);
+                    let line = t.lines().find(|l| l.trim_start().starts_with("http_proxy=")).unwrap_or("(no http_proxy line)");
+                    println!("system proxy: {} ({PROXY_CONF})", line.trim());
+                }
+                None => println!("system proxy: off"),
+            }
+            0
+        }
+        Some(other) => {
+            println!("ostp: unknown proxy command {other:?} (on, off, status)");
+            2
+        }
     }
-    let cfg = ClientConfig::default();
-    if let Err(e) = config::save(&cfg) {
-        fail(&e);
-    } else {
-        info(&format!("Initialized empty client configuration at {}", config::CONFIG_PATH));
-    }
-}
-
-// ─── Entry Point ─────────────────────────────────────────────────────────────
-
-fn main(args: liboos::Args) -> i32 {
-    sys_hooks::init();
-
-    let words: Vec<&str> = args.iter().skip(1).collect();
-    match words.first().copied() {
-        Some("connect") => cmd_connect(&words[1..]),
-        Some("import") => cmd_import(&words[1..]),
-        Some("list") => cmd_list(),
-        Some("use") => cmd_use(&words[1..]),
-        Some("check") => cmd_check(),
-        Some("links") => cmd_links(),
-        Some("init") => cmd_init(&words[1..]),
-        Some("status") => cmd_status(),
-        Some("ping") => cmd_ping(&words[1..]),
-        Some("dns") => cmd_dns(&words[1..]),
-        Some("get") => cmd_get(&words[1..]),
-        Some("close") => cmd_close(),
-        Some("gk") | Some("generate-key") => cmd_gk(&words[1..]),
-        Some("proxy") => cmd_proxy(&words[1..]),
-        Some("bench") => bench::run(),
-        _ => usage(),
-    }
-    0
 }
