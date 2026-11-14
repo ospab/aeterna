@@ -1,8 +1,8 @@
 name = "sysmon"
-version = "0.1.0"
-description = "System Monitor for ospab.os (CPU, RAM, Tasks, SMP)"
+version = "0.2.0"
+description = "System monitor for ospab.os: full-screen text version (sysmon) and desktop version, data from /proc"
 arch = "x86_64"
-gui = true
+gui = "both"
 depends = []
 
 [[files]]

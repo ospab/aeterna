@@ -1,268 +1,308 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! sysmon: System Monitor for ospab.os (GUI & CLI)
-//!
-//! Provides live CPU, SMP cores, memory frames, and task scheduler monitoring.
+//! sysmon: system monitor for ospab.os. `data` reads /proc and is shared with the full-screen
+//! text version (src/main.rs); `SysmonApp` is the desktop version.
 #![no_std]
 
 extern crate alloc;
+
+pub mod data;
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use data::{fmt_bytes, fmt_uptime, Monitor, Sort, HISTORY};
 use oos_ui::app::{Action, AppEvent, AppInfo, Application, Ctx, WindowSpec};
-use oos_ui::geom::Insets;
+use oos_ui::color::Color;
+use oos_ui::geom::{Insets, Rect};
 use oos_ui::icons::Icon;
+use oos_ui::page::{PageBox, PageContent, PageRun};
 use oos_ui::proto::WinId;
-use oos_ui::ui::{Align, Axis, BoxStyle, ButtonKind, Column, Length, ListItem, NodeId, TextRole, Ui};
+use oos_ui::theme::{Theme, UI, UI_SEMIBOLD};
+use oos_ui::ui::{Align, Axis, ButtonKind, Column, Length, ListItem, NodeId, TextRole, Ui};
 
-#[derive(Clone, Default)]
-pub struct TaskInfo {
-    pub pid: u64,
-    pub priority: String,
-    pub state: String,
-    pub cpu_ticks: u64,
-    pub name: String,
-}
-
-#[derive(Clone, Default)]
-pub struct SysStats {
-    pub cpu_brand: String,
-    pub cpu_mhz: u64,
-    pub cpus_online: usize,
-    pub mem_total_kb: u64,
-    pub mem_free_kb: u64,
-    pub mem_used_kb: u64,
-    pub frames_used: u64,
-    pub frames_free: u64,
-    pub uptime_secs: u64,
-    pub tasks: Vec<TaskInfo>,
-}
+const TAB_PROCS: usize = 0;
+const TAB_PERF: usize = 1;
+const TAB_NET: usize = 2;
+const TAB_DISKS: usize = 3;
 
 pub struct SysmonApp {
     win: WinId,
-    tab_overview_btn: NodeId,
-    tab_procs_btn: NodeId,
-    tab_hw_btn: NodeId,
-    refresh_btn: NodeId,
-    kill_btn: NodeId,
-    active_tab: usize,
-    page_overview: NodeId,
+    tabs: NodeId,
     page_procs: NodeId,
-    page_hw: NodeId,
-
-    // Dynamic labels in Overview
-    cpu_label: NodeId,
-    mem_label: NodeId,
-    mem_bar: NodeId,
-    uptime_label: NodeId,
-    tasks_count_label: NodeId,
-
-    // Process list
+    page_perf: NodeId,
+    page_net: NodeId,
+    page_disks: NodeId,
     proc_list: NodeId,
-    selected_pid: Option<u64>,
-
-    // Hardware details labels
-    hw_cpu_flags: NodeId,
-    hw_mem_regions: NodeId,
-    hw_frames_detail: NodeId,
-
-    stats: SysStats,
-    last_tick: u32,
+    status: NodeId,
+    sort_cpu: NodeId,
+    sort_mem: NodeId,
+    sort_pid: NodeId,
+    kill_btn: NodeId,
+    confirm_row: NodeId,
+    confirm_label: NodeId,
+    confirm_yes: NodeId,
+    confirm_no: NodeId,
+    active_tab: usize,
+    sort: Sort,
+    selected_pid: Option<u32>,
+    mon: Monitor,
+    last_ms: u64,
 }
 
 impl Default for SysmonApp {
     fn default() -> Self {
         SysmonApp {
             win: 0,
-            tab_overview_btn: 0,
-            tab_procs_btn: 0,
-            tab_hw_btn: 0,
-            refresh_btn: 0,
-            kill_btn: 0,
-            active_tab: 0,
-            page_overview: 0,
+            tabs: 0,
             page_procs: 0,
-            page_hw: 0,
-            cpu_label: 0,
-            mem_label: 0,
-            mem_bar: 0,
-            uptime_label: 0,
-            tasks_count_label: 0,
+            page_perf: 0,
+            page_net: 0,
+            page_disks: 0,
             proc_list: 0,
+            status: 0,
+            sort_cpu: 0,
+            sort_mem: 0,
+            sort_pid: 0,
+            kill_btn: 0,
+            confirm_row: 0,
+            confirm_label: 0,
+            confirm_yes: 0,
+            confirm_no: 0,
+            active_tab: TAB_PROCS,
+            sort: Sort::Cpu,
             selected_pid: None,
-            hw_cpu_flags: 0,
-            hw_mem_regions: 0,
-            hw_frames_detail: 0,
-            stats: SysStats::default(),
-            last_tick: 0,
+            mon: Monitor::new(),
+            last_ms: 0,
         }
     }
 }
 
-fn parse_proc_meminfo(data: &[u8], stats: &mut SysStats) {
-    let s = String::from_utf8_lossy(data);
-    for line in s.lines() {
-        let mut parts = line.split_whitespace();
-        let key = parts.next().unwrap_or("");
-        let val = parts.next().unwrap_or("0").parse::<u64>().unwrap_or(0);
-        match key {
-            "MemTotal:" => stats.mem_total_kb = val,
-            "MemFree:" => stats.mem_free_kb = val,
-            "MemUsed:" => stats.mem_used_kb = val,
-            "FramesUsed:" => stats.frames_used = val,
-            "FramesFree:" => stats.frames_free = val,
-            _ => {}
-        }
-    }
+/// Builder for a `PageContent` (cards, text, line graphs).
+struct Gfx<'a> {
+    c: PageContent,
+    th: &'a Theme,
 }
 
-fn parse_proc_cpuinfo(data: &[u8], stats: &mut SysStats) {
-    let s = String::from_utf8_lossy(data);
-    for line in s.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            let k = k.trim();
-            let v = v.trim();
-            match k {
-                "model name" => stats.cpu_brand = String::from(v),
-                "cpu MHz" => {
-                    let mhz_str = v.split_whitespace().next().unwrap_or("0");
-                    stats.cpu_mhz = mhz_str.parse().unwrap_or(0);
-                }
-                "cpus online" => {
-                    let c_str = v.split_whitespace().next().unwrap_or("1");
-                    stats.cpus_online = c_str.parse().unwrap_or(1);
-                }
-                _ => {}
+impl<'a> Gfx<'a> {
+    fn new(th: &'a Theme) -> Self {
+        Gfx { c: PageContent::new(), th }
+    }
+
+    fn rect(&mut self, r: Rect, fill: Option<Color>, stroke: Option<Color>, radius: i32) {
+        self.c.boxes.push(PageBox { rect: r, fill, stroke, radius });
+    }
+
+    fn text(&mut self, x: i32, y: i32, s: &str, size: u16, color: Color, bold: bool) {
+        self.c.runs.push(PageRun {
+            x,
+            y,
+            text: String::from(s),
+            font: if bold { UI_SEMIBOLD } else { UI },
+            size,
+            color,
+            underline: false,
+        });
+    }
+
+    /// A card with a title and a line graph of `hist` (newest on the right). `max` is the
+    /// value at the top of the graph. Returns the y below the card.
+    fn graph(&mut self, x: i32, y: i32, w: i32, h: i32, title: &str, value: &str, hist: &[u64], max: u64, color: Color) -> i32 {
+        let col = self.th.color;
+        self.rect(Rect::new(x, y, w, h), Some(col.surface), Some(col.hairline), self.th.radius.md);
+        self.text(x + 12, y + 8, title, 13, col.text_secondary, false);
+        self.text(x + 12, y + 26, value, 20, col.text, true);
+        let (gx, gy, gw, gh) = (x + 12, y + 58, w - 24, h - 70);
+        if gw < 10 || gh < 10 {
+            return y + h;
+        }
+        self.rect(Rect::new(gx, gy, gw, gh), Some(col.field), Some(col.hairline), 3);
+        for q in 1..4 {
+            self.rect(Rect::new(gx, gy + gh * q / 4, gw, 1), Some(col.hairline), None, 0);
+        }
+        let max = max.max(1);
+        let bw = (gw / HISTORY as i32).max(1);
+        let start = HISTORY.saturating_sub(hist.len()) as i32;
+        let mut prev_top: Option<i32> = None;
+        for (i, &v) in hist.iter().enumerate() {
+            let bh = ((v.min(max) * gh as u64) / max) as i32;
+            let top = gy + gh - bh;
+            let bx = gx + (start + i as i32) * bw;
+            if bx + bw > gx + gw {
+                break;
             }
+            if bh > 0 {
+                self.rect(Rect::new(bx, top, bw, bh), Some(color.with_alpha(60)), None, 0);
+            }
+            // The line: a 2 px cap on each column, joined to the previous one.
+            let t = top.min(gy + gh - 2);
+            let (a, b) = match prev_top {
+                Some(p) => (t.min(p), t.max(p)),
+                None => (t, t),
+            };
+            self.rect(Rect::new(bx, a, bw, (b - a).max(0) + 2), Some(color), None, 0);
+            prev_top = Some(t);
         }
+        y + h
+    }
+
+    fn card(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let col = self.th.color;
+        self.rect(Rect::new(x, y, w, h), Some(col.surface), Some(col.hairline), self.th.radius.md);
     }
 }
 
-fn parse_proc_tasks(data: &[u8], stats: &mut SysStats) {
-    stats.tasks.clear();
-    let s = String::from_utf8_lossy(data);
-    for (i, line) in s.lines().enumerate() {
-        if i == 0 || line.trim().is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 5 {
-            let pid = parts[0].parse::<u64>().unwrap_or(0);
-            let prio = String::from(parts[1]);
-            let state = String::from(parts[2]);
-            let ticks = parts[3].parse::<u64>().unwrap_or(0);
-            let name = parts[4..].join(" ");
-            stats.tasks.push(TaskInfo {
-                pid,
-                priority: prio,
-                state,
-                cpu_ticks: ticks,
-                name,
-            });
-        }
-    }
+fn pct(pm: u32) -> String {
+    format!("{}.{}%", pm / 10, pm % 10)
 }
 
 impl SysmonApp {
-    pub fn reload_data(&mut self, cx: &mut Ctx) {
-        if let Some(mem_bytes) = cx.platform().read_file("/proc/meminfo") {
-            parse_proc_meminfo(&mem_bytes, &mut self.stats);
-        }
-        if let Some(cpu_bytes) = cx.platform().read_file("/proc/cpuinfo") {
-            parse_proc_cpuinfo(&cpu_bytes, &mut self.stats);
-        }
-        if let Some(task_bytes) = cx.platform().read_file("/proc/tasks") {
-            parse_proc_tasks(&task_bytes, &mut self.stats);
-        }
-        self.stats.uptime_secs = cx.platform().uptime_ms() / 1000;
-
+    fn refresh(&mut self, cx: &mut Ctx) {
+        let now = cx.platform().uptime_ms();
+        self.last_ms = now;
+        let plat = cx.platform();
+        self.mon.update(now, &mut |p| plat.read_file(p));
+        self.mon.sort(self.sort);
         self.update_views(cx);
     }
 
-    pub fn update_views(&mut self, cx: &mut Ctx) {
+    fn update_views(&mut self, cx: &mut Ctx) {
+        let theme = *cx.theme();
         let win = self.win;
         let Some(ui) = cx.ui(win) else { return };
 
-        // CPU text
-        let cpu_info = format!(
-            "{} @ {} MHz (SMP: {} active core(s))",
-            if self.stats.cpu_brand.is_empty() {
-                "x86_64 Processor"
-            } else {
-                &self.stats.cpu_brand
-            },
-            self.stats.cpu_mhz,
-            self.stats.cpus_online.max(1)
-        );
-        ui.set_text(self.cpu_label, &cpu_info);
-
-        // Memory text & bar
-        let used_mb = self.stats.mem_used_kb / 1024;
-        let total_mb = self.stats.mem_total_kb / 1024;
-        let free_mb = self.stats.mem_free_kb / 1024;
-        let pct = if total_mb > 0 {
-            (used_mb * 100) / total_mb
-        } else {
-            0
-        };
-        let mem_info = format!(
-            "{} MB used of {} MB ({}% used, {} MB free)",
-            used_mb, total_mb, pct, free_mb
-        );
-        ui.set_text(self.mem_label, &mem_info);
-
-        // Adjust bar fill
-        let bar_width_px = ((pct.min(100) as i32 * 580) / 100).max(8);
-        ui.size(self.mem_bar, Length::Px(bar_width_px), Length::Fill(1));
-
-        // System labels
-        let uptime_str = format!("Uptime: {}m {}s", self.stats.uptime_secs / 60, self.stats.uptime_secs % 60);
-        ui.set_text(self.uptime_label, &uptime_str);
-        let task_cnt = format!("Active tasks: {}", self.stats.tasks.len());
-        ui.set_text(self.tasks_count_label, &task_cnt);
-
-        // Process list update
-        let list_items: Vec<ListItem> = self
-            .stats
-            .tasks
+        let items: Vec<ListItem> = self
+            .mon
+            .procs
             .iter()
-            .map(|t| {
-                let pid_s = format!("{}", t.pid);
-                let ticks_s = format!("{}", t.cpu_ticks);
-                ListItem::new(&[
-                    &pid_s,
-                    &t.name,
-                    &t.state,
-                    &t.priority,
-                    &ticks_s,
-                ])
-                .icon(Icon::Activity, None)
+            .map(|p| {
+                let cells = [
+                    format!("{}", p.pid),
+                    p.name.clone(),
+                    p.state.clone(),
+                    format!("{}.{}", p.cpu_pm / 10, p.cpu_pm % 10),
+                    format!("{}", p.mem_kb / 1024),
+                    format!("{}", p.threads),
+                ];
+                let refs: Vec<&str> = cells.iter().map(|s| s.as_str()).collect();
+                ListItem::new(&refs)
             })
             .collect();
-        if let Some(items) = ui.list_items_mut(self.proc_list) {
-            *items = list_items;
+        if let Some(l) = ui.list_items_mut(self.proc_list) {
+            *l = items;
         }
-
-        // Hardware details
-        let frames_str = format!(
-            "Frames Used: {} ({} KiB)\nFrames Free: {} ({} KiB)\nPage Size: 4096 bytes",
-            self.stats.frames_used,
-            self.stats.frames_used * 4,
-            self.stats.frames_free,
-            self.stats.frames_free * 4
+        if let Some(pid) = self.selected_pid {
+            match self.mon.procs.iter().position(|p| p.pid == pid) {
+                Some(i) => ui.set_selected(self.proc_list, Some(i)),
+                None => {
+                    self.selected_pid = None;
+                    ui.set_selected(self.proc_list, None);
+                    ui.set_visible(self.confirm_row, false);
+                }
+            }
+        }
+        let m = &self.mon;
+        let s = format!(
+            "{} processes   CPU {}   Memory {} / {} MiB   Up {}",
+            m.procs.len(),
+            pct(m.cpu_pm),
+            m.mem_used_kb / 1024,
+            m.mem_total_kb / 1024,
+            fmt_uptime(m.uptime_s)
         );
-        ui.set_text(self.hw_frames_detail, &frames_str);
+        ui.set_text(self.status, &s);
+
+        let w_of = |ui: &Ui, id: NodeId| ui.node(id).bounds.w.max(320) - 4;
+
+        // Performance.
+        let w = w_of(ui, self.page_perf);
+        let mut g = Gfx::new(&theme);
+        let col = theme.color;
+        let half = (w - 12) / 2;
+        let cpu: Vec<u64> = m.cpu_hist.iter().map(|&v| v as u64).collect();
+        let mem: Vec<u64> = m.mem_hist.iter().map(|&v| v as u64).collect();
+        g.graph(0, 0, half, 150, "CPU", &pct(m.cpu_pm), &cpu, 1000, col.accent_text);
+        g.graph(half + 12, 0, half, 150, "Memory", &format!("{} / {} MiB", m.mem_used_kb / 1024, m.mem_total_kb / 1024), &mem, 1000, col.success);
+        g.card(0, 162, w, 110);
+        let model = if m.cpu_model.is_empty() { "unknown CPU" } else { m.cpu_model.as_str() };
+        g.text(12, 170, model, 14, col.text, true);
+        let l1 = format!("{} MHz (TSC)   uptime {}   {} processes", m.cpu_mhz, fmt_uptime(m.uptime_s), m.procs.len());
+        g.text(12, 192, &l1, 13, col.text_secondary, false);
+        let l2 = format!("Kernel heap {} / {} KiB", m.heap_used_kb, m.heap_total_kb);
+        g.text(12, 212, &l2, 13, col.text_secondary, false);
+        g.text(12, 232, "Load is the share of timer ticks spent outside the idle task.", 12, col.text_disabled, false);
+        g.c.height = 280;
+        ui.set_page(self.page_perf, g.c);
+
+        // Network.
+        let w = w_of(ui, self.page_net);
+        let mut g = Gfx::new(&theme);
+        match &m.net {
+            Some(n) => {
+                let half = (w - 12) / 2;
+                let max = m.rx_hist.iter().chain(m.tx_hist.iter()).copied().max().unwrap_or(0).max(1024);
+                g.graph(0, 0, half, 150, "Receive", &format!("{}/s", fmt_bytes(n.rx_bps)), &m.rx_hist, max, col.accent_text);
+                g.graph(half + 12, 0, half, 150, "Send", &format!("{}/s", fmt_bytes(n.tx_bps)), &m.tx_hist, max, col.warning);
+                g.card(0, 162, w, 100);
+                g.text(12, 170, &format!("{}  link {}", n.iface, if n.link_up { "up" } else { "down" }), 14, col.text, true);
+                g.text(12, 192, &format!("Received {} in {} packets", fmt_bytes(n.rx_bytes), n.rx_packets), 13, col.text_secondary, false);
+                g.text(12, 212, &format!("Sent {} in {} packets", fmt_bytes(n.tx_bytes), n.tx_packets), 13, col.text_secondary, false);
+                g.text(12, 232, &format!("Graph scale: {}/s", fmt_bytes(max)), 12, col.text_disabled, false);
+            }
+            None => {
+                g.card(0, 0, w, 60);
+                g.text(12, 20, "No network interface is up.", 14, col.text_secondary, false);
+            }
+        }
+        g.c.height = 280;
+        ui.set_page(self.page_net, g.c);
+
+        // Disks.
+        let w = w_of(ui, self.page_disks);
+        let mut g = Gfx::new(&theme);
+        let half = (w - 12) / 2;
+        let max = m.disk_r_hist.iter().chain(m.disk_w_hist.iter()).copied().max().unwrap_or(0).max(4096);
+        let rn = m.disk_r_hist.last().copied().unwrap_or(0);
+        let wn = m.disk_w_hist.last().copied().unwrap_or(0);
+        g.graph(0, 0, half, 150, "Read", &format!("{}/s", fmt_bytes(rn)), &m.disk_r_hist, max, col.accent_text);
+        g.graph(half + 12, 0, half, 150, "Write", &format!("{}/s", fmt_bytes(wn)), &m.disk_w_hist, max, col.warning);
+        let mut y = 162;
+        if m.disks.is_empty() {
+            g.card(0, y, w, 50);
+            g.text(12, y + 16, "No disks found.", 14, col.text_secondary, false);
+            y += 62;
+        }
+        for d in &m.disks {
+            g.card(0, y, w, 62);
+            g.text(12, y + 8, &format!("{}   {} MB", d.name, d.size_mb), 14, col.text, true);
+            g.text(
+                12,
+                y + 32,
+                &format!(
+                    "read {} ({} ops)   write {} ({} ops)   now {}/s read, {}/s write",
+                    fmt_bytes(d.sectors_read * 512), d.reads, fmt_bytes(d.sectors_written * 512), d.writes,
+                    fmt_bytes(d.read_bps), fmt_bytes(d.write_bps)
+                ),
+                12,
+                col.text_secondary,
+                false,
+            );
+            y += 72;
+        }
+        g.c.height = y + 8;
+        ui.set_page(self.page_disks, g.c);
     }
 
-    pub fn switch_tab(&mut self, cx: &mut Ctx, tab: usize) {
+    fn show_tab(&mut self, cx: &mut Ctx, tab: usize) {
         self.active_tab = tab;
         let win = self.win;
         let Some(ui) = cx.ui(win) else { return };
-        ui.set_visible(self.page_overview, tab == 0);
-        ui.set_visible(self.page_procs, tab == 1);
-        ui.set_visible(self.page_hw, tab == 2);
+        ui.set_visible(self.page_procs, tab == TAB_PROCS);
+        ui.set_visible(self.page_perf, tab == TAB_PERF);
+        ui.set_visible(self.page_net, tab == TAB_NET);
+        ui.set_visible(self.page_disks, tab == TAB_DISKS);
+        self.update_views(cx);
     }
 }
 
@@ -276,165 +316,104 @@ impl Application for SysmonApp {
         let c = theme.color;
         let mut ui = Ui::new(Axis::Column, c.bg1);
         let root = ui.root();
-        ui.padding(root, Insets::new(16, 16, 16, 16));
-        ui.gap(root, 12);
+        ui.padding(root, Insets::new(14, 14, 14, 14));
+        ui.gap(root, 10);
 
-        // Header with Tabs & Refresh
-        let header = ui.row(root);
-        ui.align(header, Align::SpaceBetween, Align::Center);
-        ui.size(header, Length::Fill(1), Length::Px(36));
+        self.tabs = ui.tabs(root, &["Processes", "Performance", "Network", "Disks"], 0);
 
-        let tabs = ui.row(header);
-        ui.gap(tabs, 6);
-        self.tab_overview_btn = ui.button(tabs, "Overview", ButtonKind::Primary);
-        self.tab_procs_btn = ui.button(tabs, "Processes", ButtonKind::Secondary);
-        self.tab_hw_btn = ui.button(tabs, "Hardware", ButtonKind::Secondary);
-
-        let actions = ui.row(header);
-        ui.gap(actions, 8);
-        self.refresh_btn = ui.button(actions, "Refresh", ButtonKind::Secondary);
-        self.kill_btn = ui.button(actions, "End Task", ButtonKind::Danger);
-
-        // Page 0: Overview
-        self.page_overview = ui.column(root);
-        ui.size(self.page_overview, Length::Fill(1), Length::Fill(1));
-        ui.gap(self.page_overview, 12);
-
-        let cpu_card = ui.container(
-            self.page_overview,
-            Axis::Column,
-            BoxStyle {
-                bg: Some(c.surface),
-                border: Some(c.hairline),
-                radius: theme.radius.md,
-            },
-        );
-        ui.padding(cpu_card, Insets::new(14, 14, 14, 14));
-        ui.gap(cpu_card, 6);
-        ui.label(cpu_card, "Processor (CPU & SMP)", TextRole::Title);
-        self.cpu_label = ui.label(cpu_card, "Scanning CPU...", TextRole::Body);
-
-        let mem_card = ui.container(
-            self.page_overview,
-            Axis::Column,
-            BoxStyle {
-                bg: Some(c.surface),
-                border: Some(c.hairline),
-                radius: theme.radius.md,
-            },
-        );
-        ui.padding(mem_card, Insets::new(14, 14, 14, 14));
-        ui.gap(mem_card, 8);
-        ui.label(mem_card, "Memory (Physical RAM)", TextRole::Title);
-        self.mem_label = ui.label(mem_card, "Calculating...", TextRole::Body);
-
-        // Progress bar background container
-        let bar_bg = ui.container(
-            mem_card,
-            Axis::Row,
-            BoxStyle {
-                bg: Some(c.field),
-                border: Some(c.hairline),
-                radius: theme.radius.sm,
-            },
-        );
-        ui.size(bar_bg, Length::Fill(1), Length::Px(16));
-        self.mem_bar = ui.container(
-            bar_bg,
-            Axis::Row,
-            BoxStyle {
-                bg: Some(c.accent),
-                border: None,
-                radius: theme.radius.sm,
-            },
-        );
-        ui.size(self.mem_bar, Length::Px(50), Length::Fill(1));
-
-        let sys_row = ui.row(self.page_overview);
-        ui.gap(sys_row, 12);
-        self.uptime_label = ui.label(sys_row, "Uptime: 0s", TextRole::Secondary);
-        self.tasks_count_label = ui.label(sys_row, "Active tasks: 0", TextRole::Secondary);
-
-        // Page 1: Processes
+        // Processes
         self.page_procs = ui.column(root);
         ui.size(self.page_procs, Length::Fill(1), Length::Fill(1));
         ui.gap(self.page_procs, 8);
-        ui.set_visible(self.page_procs, false);
-
-        let proc_cols = vec![
-            Column::new("PID", Length::Px(50)),
+        let bar = ui.row(self.page_procs);
+        ui.gap(bar, 6);
+        ui.size(bar, Length::Fill(1), Length::Px(34));
+        ui.align(bar, Align::Start, Align::Center);
+        ui.label(bar, "Sort by", TextRole::Secondary);
+        self.sort_cpu = ui.button(bar, "CPU", ButtonKind::Secondary);
+        self.sort_mem = ui.button(bar, "Memory", ButtonKind::Secondary);
+        self.sort_pid = ui.button(bar, "PID", ButtonKind::Secondary);
+        ui.spacer(bar);
+        self.kill_btn = ui.button(bar, "End process", ButtonKind::Danger);
+        self.confirm_row = ui.row(self.page_procs);
+        ui.gap(self.confirm_row, 8);
+        ui.size(self.confirm_row, Length::Fill(1), Length::Px(34));
+        ui.align(self.confirm_row, Align::Start, Align::Center);
+        self.confirm_label = ui.label(self.confirm_row, "", TextRole::Body);
+        self.confirm_yes = ui.button(self.confirm_row, "End it", ButtonKind::Danger);
+        self.confirm_no = ui.button(self.confirm_row, "Cancel", ButtonKind::Secondary);
+        ui.set_visible(self.confirm_row, false);
+        let cols = vec![
+            Column::new("PID", Length::Px(56)),
             Column::new("Name", Length::Fill(1)),
             Column::new("State", Length::Px(80)),
-            Column::new("Priority", Length::Px(80)),
-            Column::new("CPU Ticks", Length::Px(90)),
+            Column::new("CPU %", Length::Px(64)).right(),
+            Column::new("Mem MiB", Length::Px(76)).right(),
+            Column::new("Thr", Length::Px(44)).right(),
         ];
-        self.proc_list = ui.list(self.page_procs, proc_cols, true, Vec::new(), 28);
+        self.proc_list = ui.list(self.page_procs, cols, true, Vec::new(), 26);
+        ui.size(self.proc_list, Length::Fill(1), Length::Fill(1));
 
-        // Page 2: Hardware
-        self.page_hw = ui.column(root);
-        ui.size(self.page_hw, Length::Fill(1), Length::Fill(1));
-        ui.gap(self.page_hw, 12);
-        ui.set_visible(self.page_hw, false);
+        self.page_perf = ui.page(root);
+        self.page_net = ui.page(root);
+        self.page_disks = ui.page(root);
+        for p in [self.page_perf, self.page_net, self.page_disks] {
+            ui.size(p, Length::Fill(1), Length::Fill(1));
+            ui.set_visible(p, false);
+        }
 
-        let hw_card = ui.container(
-            self.page_hw,
-            Axis::Column,
-            BoxStyle {
-                bg: Some(c.surface),
-                border: Some(c.hairline),
-                radius: theme.radius.md,
-            },
-        );
-        ui.padding(hw_card, Insets::new(14, 14, 14, 14));
-        ui.gap(hw_card, 6);
-        ui.label(hw_card, "Hardware Architecture & Features", TextRole::Title);
-        self.hw_cpu_flags = ui.label(hw_card, "Architecture: x86_64\nInstruction sets: FPU, TSC, APIC, MTRR, SSE, SSE2, AVX, AVX2, AES, NX", TextRole::Body);
+        self.status = ui.label(root, "", TextRole::Secondary);
 
-        let frames_card = ui.container(
-            self.page_hw,
-            Axis::Column,
-            BoxStyle {
-                bg: Some(c.surface),
-                border: Some(c.hairline),
-                radius: theme.radius.md,
-            },
-        );
-        ui.padding(frames_card, Insets::new(14, 14, 14, 14));
-        ui.gap(frames_card, 6);
-        ui.label(frames_card, "Physical Memory Frames & Allocator", TextRole::Title);
-        self.hw_frames_detail = ui.label(frames_card, "4 KiB Paging: Active", TextRole::Body);
-        self.hw_mem_regions = ui.label(frames_card, "NUMA / Memory Regions: Unified", TextRole::Secondary);
-
-        self.win = cx.open_window(
-            WindowSpec::new("System Monitor", 640, 440),
-            ui,
-        );
-
-        self.reload_data(cx);
+        self.win = cx.open_window(WindowSpec::new("System Monitor", 720, 520), ui);
+        self.refresh(cx);
     }
 
     fn event(&mut self, cx: &mut Ctx, win: WinId, ev: &AppEvent) {
         match ev {
-            AppEvent::Action(Action::Clicked(node)) => {
-                let node = *node;
-                if node == self.tab_overview_btn {
-                    self.switch_tab(cx, 0);
-                } else if node == self.tab_procs_btn {
-                    self.switch_tab(cx, 1);
-                } else if node == self.tab_hw_btn {
-                    self.switch_tab(cx, 2);
-                } else if node == self.refresh_btn {
-                    self.reload_data(cx);
-                } else if node == self.kill_btn {
-                    if let Some(pid) = self.selected_pid {
-                        let _ = pid;
-                        self.reload_data(cx);
-                    }
-                }
+            AppEvent::Action(Action::Selected(id, i)) if *id == self.tabs => {
+                self.show_tab(cx, *i);
             }
-            AppEvent::Action(Action::Selected(id, index)) if *id == self.proc_list => {
-                if let Some(t) = self.stats.tasks.get(*index) {
-                    self.selected_pid = Some(t.pid);
+            AppEvent::Action(Action::Selected(id, i)) if *id == self.proc_list => {
+                self.selected_pid = self.mon.procs.get(*i).map(|p| p.pid);
+            }
+            AppEvent::Action(Action::Clicked(n)) => {
+                let n = *n;
+                if n == self.sort_cpu || n == self.sort_mem || n == self.sort_pid {
+                    self.sort = if n == self.sort_cpu { Sort::Cpu } else if n == self.sort_mem { Sort::Mem } else { Sort::Pid };
+                    self.mon.sort(self.sort);
+                    self.update_views(cx);
+                } else if n == self.kill_btn {
+                    let target = self.selected_pid.and_then(|pid| self.mon.procs.iter().find(|p| p.pid == pid));
+                    let msg = match target {
+                        Some(p) => format!("End process {} ({})?", p.pid, p.name),
+                        None => String::from("Select a process first."),
+                    };
+                    let show = target.is_some();
+                    let win = self.win;
+                    if let Some(ui) = cx.ui(win) {
+                        ui.set_text(self.confirm_label, &msg);
+                        ui.set_visible(self.confirm_row, true);
+                        ui.set_visible(self.confirm_yes, show);
+                    }
+                } else if n == self.confirm_yes || n == self.confirm_no {
+                    let mut msg = String::new();
+                    if n == self.confirm_yes {
+                        if let Some(pid) = self.selected_pid {
+                            let r = data::kill(pid, 9);
+                            msg = match r {
+                                0 => format!("Process {} ended.", pid),
+                                -2 => String::from("Not allowed."),
+                                _ => format!("Cannot end process {}: kernel task or already gone.", pid),
+                            };
+                        }
+                    }
+                    let win = self.win;
+                    if let Some(ui) = cx.ui(win) {
+                        ui.set_visible(self.confirm_row, !msg.is_empty());
+                        ui.set_text(self.confirm_label, &msg);
+                        ui.set_visible(self.confirm_yes, false);
+                    }
+                    self.refresh(cx);
                 }
             }
             AppEvent::CloseRequested if win == self.win => {
@@ -445,9 +424,8 @@ impl Application for SysmonApp {
     }
 
     fn tick(&mut self, cx: &mut Ctx) {
-        self.last_tick = self.last_tick.wrapping_add(1);
-        if self.last_tick % 60 == 0 {
-            self.reload_data(cx);
+        if cx.platform().uptime_ms().saturating_sub(self.last_ms) >= 1000 {
+            self.refresh(cx);
         }
     }
 }

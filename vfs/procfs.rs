@@ -42,7 +42,14 @@ const PROC_FILES: &[&str] = &[
     "mounts",
     "cmdline",
     "interrupts",
+    "stat",
+    "processes",
+    "diskstats",
+    "net/dev",
 ];
+
+/// Subdirectories of /proc.
+const PROC_DIRS: &[&str] = &["net"];
 
 /// CPUID feature bits worth showing: (leaf, register, bit, name).
 /// register: 0 = EDX of leaf 1, 1 = ECX of leaf 1, 2 = EBX of leaf 7,
@@ -88,8 +95,79 @@ impl ProcFsInstance {
             "mounts"  => Some(self.gen_mounts()),
             "cmdline" => Some(self.gen_cmdline()),
             "interrupts" => Some(crate::arch::x86_64::irq::stat_text().into_bytes()),
+            "stat" => Some(self.gen_stat()),
+            "processes" => Some(self.gen_processes()),
+            "diskstats" => Some(self.gen_diskstats()),
+            "net/dev" => Some(self.gen_net_dev()),
             _ => None,
         }
+    }
+
+    /// `cpu <busy> <idle>` in 100 Hz timer ticks, `ticks <total>`, `processes <n>`.
+    /// Idle = ticks spent in the boot/idle task; busy = every other task.
+    fn gen_stat(&self) -> Vec<u8> {
+        let (busy, idle) = crate::core::scheduler::cpu_ticks_total();
+        format!(
+            "cpu {} {}\nticks {}\nhz {}\nprocesses {}\n",
+            busy, idle,
+            crate::arch::x86_64::idt::timer_ticks(),
+            TIMER_HZ,
+            crate::core::scheduler::task_count()
+        )
+        .into_bytes()
+    }
+
+    /// One line per live task: PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME.
+    /// Every task is one thread. MEM_KB is the memory the kernel charged to the task.
+    fn gen_processes(&self) -> Vec<u8> {
+        use crate::core::scheduler::{TaskSnapshot, TaskState, Priority, name_from_snapshot};
+        // SAFETY: TaskSnapshot is plain data; only the prefix written by get_tasks is read.
+        let mut snapshots: [TaskSnapshot; 64] = unsafe { core::mem::zeroed() };
+        let count = crate::core::scheduler::get_tasks(&mut snapshots);
+        let mut s = String::from("PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME\n");
+        for t in &snapshots[..count] {
+            let state = match t.state {
+                TaskState::Ready => "ready",
+                TaskState::Running => "running",
+                TaskState::Waiting => "waiting",
+                TaskState::Dead => "dead",
+            };
+            let prio = match t.priority {
+                Priority::Idle => "idle",
+                Priority::Normal => "norm",
+                Priority::System => "sys",
+                Priority::RealTime => "rt",
+                Priority::Compute => "comp",
+            };
+            s.push_str(&format!("{} {} {} 1 {} {} {}\n",
+                t.pid, state, prio, t.cpu_ticks, t.memory_bytes / 1024, name_from_snapshot(t)));
+        }
+        s.into_bytes()
+    }
+
+    /// `name reads sectors_read writes sectors_written size_mb` per disk (512-byte sectors).
+    fn gen_diskstats(&self) -> Vec<u8> {
+        let mut s = String::from("# name reads sectors_read writes sectors_written size_mb\n");
+        for i in 0..crate::drivers::disk_count() {
+            if let Some(d) = crate::drivers::disk_info(i) {
+                let (r, rs, w, ws) = crate::drivers::io_stats(i);
+                s.push_str(&format!("{} {} {} {} {} {}\n",
+                    crate::drivers::dev_name_for_index(i), r, rs, w, ws, d.size_mb));
+            }
+        }
+        s.into_bytes()
+    }
+
+    /// `iface: rx_bytes rx_packets tx_bytes tx_packets link` for the active NIC.
+    fn gen_net_dev(&self) -> Vec<u8> {
+        use crate::userspace::net as n;
+        let mut s = String::from("# iface: rx_bytes rx_packets tx_bytes tx_packets link\n");
+        if n::is_up() {
+            s.push_str(&format!("{}: {} {} {} {} {}\n", n::nic_name(),
+                n::rx_bytes(), n::rx_packets(), n::tx_bytes(), n::tx_packets(),
+                if n::link_up() { "up" } else { "down" }));
+        }
+        s.into_bytes()
     }
 
     fn gen_cpuinfo(&self) -> Vec<u8> {
@@ -278,7 +356,7 @@ impl FileSystem for ProcFsInstance {
     fn exists(&self, path: &str) -> bool {
         let name = path.trim_start_matches('/');
         if name.is_empty() { return true; } // Root /proc itself
-        PROC_FILES.contains(&name)
+        PROC_FILES.contains(&name) || PROC_DIRS.contains(&name)
     }
 
     fn stat(&self, path: &str) -> Option<DirEntry> {
@@ -289,6 +367,9 @@ impl FileSystem for ProcFsInstance {
                 node_type: NodeType::Directory,
                 size: 0,
             });
+        }
+        if PROC_DIRS.contains(&name) {
+            return Some(DirEntry { name: String::from(name), node_type: NodeType::Directory, size: 0 });
         }
         if PROC_FILES.contains(&name) {
             let data = self.generate(path)?;
@@ -304,10 +385,24 @@ impl FileSystem for ProcFsInstance {
 
     fn readdir(&self, path: &str) -> Option<Vec<DirEntry>> {
         let name = path.trim_start_matches('/');
-        if !name.is_empty() { return None; } // Only root directory listing
+        if !name.is_empty() {
+            if !PROC_DIRS.contains(&name) { return None; }
+            let mut entries = Vec::new();
+            for &file in PROC_FILES {
+                if let Some(rest) = file.strip_prefix(name).and_then(|r| r.strip_prefix('/')) {
+                    let size = self.generate(file).map(|d| d.len()).unwrap_or(0);
+                    entries.push(DirEntry { name: String::from(rest), node_type: NodeType::File, size });
+                }
+            }
+            return Some(entries);
+        }
 
         let mut entries = Vec::new();
+        for d in PROC_DIRS {
+            entries.push(DirEntry { name: String::from(*d), node_type: NodeType::Directory, size: 0 });
+        }
         for &file in PROC_FILES {
+            if file.contains('/') { continue; }
             let size = self.generate(file).map(|d| d.len()).unwrap_or(0);
             entries.push(DirEntry {
                 name: String::from(file),

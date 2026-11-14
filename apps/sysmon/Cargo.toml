@@ -1,6 +1,6 @@
 [package]
 name = "sysmon"
-description = "System Monitor for ospab.os (CPU, RAM, Tasks, SMP)"
+description = "System monitor for ospab.os: full-screen text version and desktop version, data from /proc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
