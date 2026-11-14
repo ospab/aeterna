@@ -199,17 +199,45 @@ fn run_fs() -> bool {
     true
 }
 
+/// Hidden kernel self-test syscall (360). Ids: 1 heap, 2 sched, 3 net,
+/// 4 audio, 6 netdiag. The kernel prints the details to the console.
+const SYS_SELFTEST: u64 = 360;
+
+fn kernel_test(title: &str, id: u64) -> bool {
+    liboos::println!("=== testbox {} (kernel self-test) ===", title);
+    let r = unsafe { liboos::sys::syscall2(SYS_SELFTEST, id, 0) };
+    if r < 0 {
+        liboos::println!("[-] FAIL: kernel has no self-test {} (error {})", id, r);
+        return false;
+    }
+    liboos::println!("  Status: {}\n", if r == 0 { "PASSED" } else { "FAILED" });
+    r == 0
+}
+
+fn run_kheap() -> bool { kernel_test("kheap", 1) }
+fn run_sched() -> bool { kernel_test("sched", 2) }
+fn run_net() -> bool { kernel_test("net", 3) }
+fn run_audio() -> bool { kernel_test("audio", 4) }
+fn run_netdiag() -> bool { kernel_test("netdiag", 6) }
+
 fn print_help() {
     liboos::println!("testbox - ospab.os test suite and benchmark runner");
-    liboos::println!("Usage: testbox <command> [args]");
+    liboos::println!("Usage: testbox <test> [args]   |   testbox list   |   testbox all");
     liboos::println!("");
-    liboos::println!("Commands:");
-    liboos::println!("  bench [iters]   Run CPU FMA latency and jitter benchmark (default: 2048)");
-    liboos::println!("  ring3           Verify Ring-3 user mode execution and syscalls");
-    liboos::println!("  mem             Test virtual memory mapping and page r/w");
-    liboos::println!("  fs              Test VFS file creation, write, readback, removal");
-    liboos::println!("  all             Run all automated test suites sequentially");
-    liboos::println!("  help            Show this help text");
+    liboos::println!("Tests:");
+    liboos::println!("  ring3           Ring-3 execution, getpid, uptime, yield");
+    liboos::println!("  mem             mmap a region, write and verify every byte");
+    liboos::println!("  fs              VFS create, write, readback, remove");
+    liboos::println!("  kheap           Kernel heap write/read test (kernel self-test)");
+    liboos::println!("  sched           Timer and scheduler test (kernel self-test)");
+    liboos::println!("  net             Network stack self-test (needs a NIC)");
+    liboos::println!("  audio           Audio driver self-test (needs a sound device)");
+    liboos::println!("  netdiag         NIC diagnostics, full report on serial COM1");
+    liboos::println!("  bench [iters]   CPU latency and jitter benchmark (default {})", DEFAULT_BENCH_ITERS);
+    liboos::println!("");
+    liboos::println!("  all             ring3, mem, fs, kheap, sched, bench (net/audio/netdiag run on request)");
+    liboos::println!("  list            names only");
+    liboos::println!("  help            this text");
 }
 
 fn main(args: liboos::Args) -> i32 {
@@ -238,6 +266,17 @@ fn main(args: liboos::Args) -> i32 {
         "fs" => {
             if run_fs() { 0 } else { 1 }
         }
+        "kheap" => { if run_kheap() { 0 } else { 1 } }
+        "sched" => { if run_sched() { 0 } else { 1 } }
+        "net" => { if run_net() { 0 } else { 1 } }
+        "audio" => { if run_audio() { 0 } else { 1 } }
+        "netdiag" => { if run_netdiag() { 0 } else { 1 } }
+        "list" => {
+            for n in ["ring3", "mem", "fs", "kheap", "sched", "net", "audio", "netdiag", "bench"] {
+                liboos::println!("{}", n);
+            }
+            0
+        }
         "all" => {
             liboos::println!("========================================");
             liboos::println!("        testbox: Running All Tests      ");
@@ -246,6 +285,8 @@ fn main(args: liboos::Args) -> i32 {
             ok &= run_ring3();
             ok &= run_mem();
             ok &= run_fs();
+            ok &= run_kheap();
+            ok &= run_sched();
             ok &= run_bench(512);
 
             if ok {

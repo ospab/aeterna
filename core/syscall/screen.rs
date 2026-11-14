@@ -231,6 +231,16 @@ pub fn mouse_poll(ptr: u64) -> i64 {
     0
 }
 
+/// 310: block until the start of the next vertical blank. 0 on success, NotSupported if the
+/// GPU has no supported vblank source or it timed out (the caller keeps its software pacing).
+pub fn screen_wait_vblank() -> i64 {
+    check_interrupt();
+    if crate::arch::x86_64::framebuffer::screen_owner() != scheduler::current_pid() {
+        return E::PermissionDenied as i64;
+    }
+    if crate::drivers::gpu::wait_vblank() { 0 } else { E::NotSupported as i64 }
+}
+
 /// 270
 pub fn clock_ns() -> i64 {
     crate::time::monotonic_ns() as i64
@@ -260,9 +270,11 @@ pub fn sleep_ms(ms: u64) -> i64 {
     0
 }
 
-/// The process is gone: give back the screen and the keyboard, close its sound streams.
+/// The process is gone: give back the screen and the keyboard, close its sound streams
+/// and sockets.
 pub fn process_gone(pid: u32) {
     super::audio::process_gone(pid);
+    super::net::process_gone(pid);
     crate::arch::x86_64::keyboard::raw_release(pid);
     crate::arch::x86_64::framebuffer::release_screen(pid);
 }

@@ -27,9 +27,10 @@ pub fn handle_ipv4(data: &[u8]) {
 
     // Check if this packet is for us
     let our_ip = unsafe { super::OUR_IP };
-    // Accept: unicast to our IP, broadcast (255.255.255.255),
+    // Accept: unicast to our IP, loopback (127/8, only ever produced by
+    // `send_ipv4_ttl` below), broadcast (255.255.255.255),
     // or anything when our IP is 0.0.0.0 (DHCP discovery phase)
-    if dst_ip != our_ip && dst_ip != [255, 255, 255, 255] && our_ip != [0, 0, 0, 0] {
+    if dst_ip != our_ip && dst_ip[0] != 127 && dst_ip != [255, 255, 255, 255] && our_ip != [0, 0, 0, 0] {
         return;
     }
 
@@ -82,8 +83,9 @@ pub fn send_ipv4_ttl(protocol: u8, dst_ip: [u8; 4], payload: &[u8], ttl: u8) {
     // Checksum (0 for now, will compute)
     pkt[10] = 0;
     pkt[11] = 0;
-    // Source IP
-    let src = unsafe { super::OUR_IP };
+    // Source IP. A packet to 127/8 comes from that address, so the reply
+    // goes back over loopback and matches the sender's connection.
+    let src = if dst_ip[0] == 127 { dst_ip } else { unsafe { super::OUR_IP } };
     pkt[12..16].copy_from_slice(&src);
     // Destination IP
     pkt[16..20].copy_from_slice(&dst_ip);
@@ -97,9 +99,12 @@ pub fn send_ipv4_ttl(protocol: u8, dst_ip: [u8; 4], payload: &[u8], ttl: u8) {
     pkt[20..20 + payload.len()].copy_from_slice(payload);
 
     // ── Local Loopback ──────────────────────────────────────────────────────
-    // Deliver locally if destination is 127.0.0.1 or our own IP
+    // Destination 127/8 or our own IP: queue it for the next `poll_rx`.
+    // Delivering here, inside the sender, would recurse: TCP answers data
+    // with an ACK, the ACK lets the sender send more, and so on, all on one
+    // kernel stack.
     if is_local(dst_ip) {
-        handle_ipv4(&pkt[..total_len]);
+        loopback_push(&pkt[..total_len]);
         return;
     }
 
@@ -108,6 +113,30 @@ pub fn send_ipv4_ttl(protocol: u8, dst_ip: [u8; 4], payload: &[u8], ttl: u8) {
 
     // Send via Ethernet
     super::ethernet::send_frame(dst_mac, super::ethernet::ETHERTYPE_IPV4, &pkt[..total_len]);
+}
+
+/// Loopback packets not yet delivered. Bounded: a full queue drops, like a NIC ring.
+static LOOPBACK: crate::core::sync::IrqSpinLock<alloc::collections::VecDeque<alloc::vec::Vec<u8>>> =
+    crate::core::sync::IrqSpinLock::new("net.loopback", crate::core::sync::rank::DEV, alloc::collections::VecDeque::new());
+const LOOPBACK_MAX: usize = 256;
+
+fn loopback_push(pkt: &[u8]) {
+    let mut q = LOOPBACK.lock();
+    if q.len() < LOOPBACK_MAX {
+        q.push_back(pkt.to_vec());
+    }
+}
+
+/// Deliver queued loopback packets (called from `poll_rx`). Bounded per call;
+/// packets the deliveries queue in turn wait for the next call.
+pub fn drain_loopback() {
+    for _ in 0..LOOPBACK_MAX {
+        let pkt = LOOPBACK.lock().pop_front();
+        match pkt {
+            Some(p) => handle_ipv4(&p),
+            None => break,
+        }
+    }
 }
 
 /// Build and send an IPv4 packet with the default TTL of 64.

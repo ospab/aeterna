@@ -88,6 +88,12 @@ pub fn flush_rect(x: u32, y: u32, w: u32, h: u32) -> i64 {
     unsafe { sys::syscall2(nr::SCREEN_FLUSH_RECT, xy, wh) }
 }
 
+/// Wait for the next vertical blank (AMD DCN 2.1 only). 0 on success, negative (not supported)
+/// elsewhere: then keep software frame pacing.
+pub fn wait_vblank() -> i64 {
+    unsafe { sys::syscall0(nr::SCREEN_WAIT_VBLANK) }
+}
+
 /// Switch the keyboard between raw events (`true`) and the console line discipline.
 /// The kernel restores the line mode when the program exits. Ctrl+C still kills the program.
 pub fn kbd_raw(on: bool) -> i64 {

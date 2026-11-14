@@ -24,13 +24,15 @@ extern crate alloc;
 
 /// Commands implemented in this file.
 const TERMINAL_COMMANDS: &[&str] = &[
-    "help", "clear", "version", "ver", "uname", "whoami", "hostname",
-    "date", "about", "free", "meminfo", "lsmem", "uptime", "dmesg",
-    "ifconfig", "ntpdate", "netdiag",
+    "help", "clear", "version", "uname", "whoami", "hostname",
+    "date", "free", "lsmem", "uptime", "dmesg", "ntpdate",
     "soundtest", "vol", "mute", "sync", "dump_disk", "changelog",
-    "reboot", "shutdown", "poweroff", "halt", "install", "history", "tutor",
+    "reboot", "shutdown", "install", "history", "tutor",
     "grape", "tomato", "seed", "doom",
 ];
+
+/// Accepted but not listed in help or Tab completion: POSIX spellings.
+const HIDDEN_ALIASES: &[&str] = &["poweroff", "halt"];
 
 /// Shell builtins and file commands, for Tab completion only.
 const SHELL_COMMANDS: &[&str] = &[
@@ -44,7 +46,7 @@ const SHELL_COMMANDS: &[&str] = &[
 const NO_PAGER: &[&str] = &[
     "grape", "doom", "drift", "top", "ping", "install", "tomato", "yes", "clear",
     "reboot", "shutdown", "poweroff", "halt", "traceroute", "seed",
-    "curl", "soundtest", "ntpdate", "netdiag", "verify_audio", "verify_net", "read",
+    "curl", "soundtest", "ntpdate", "testbox", "read",
 ];
 
 /// PIT rate behind `idt::timer_ticks()`.
@@ -749,7 +751,7 @@ fn console_handler(command: &str, args: &str) -> bool {
 }
 
 fn is_console_command(command: &str) -> bool {
-    TERMINAL_COMMANDS.contains(&command)
+    TERMINAL_COMMANDS.contains(&command) || HIDDEN_ALIASES.contains(&command)
 }
 
 /// Run a command implemented in this file. Returns false if `command` is not one.
@@ -757,23 +759,15 @@ fn dispatch_console(command: &str, args: &str) -> bool {
     match command {
         "help"    => cmd_help(args),
         "clear"   => cmd_clear(),
-        "ver" | "version" => cmd_version(),
+        "version" => { if args.trim() == "-a" { cmd_about() } else { cmd_version() } }
         "uname"   => cmd_uname(args),
         "whoami"  => { puts(ospab_os::plum::account::current_user()); puts("\n"); }
         "hostname"=> cmd_hostname(args),
         "date"    => cmd_date(args),
-        "about"   => cmd_about(),
         "free"    => cmd_free(),
-        "meminfo" => cmd_cat_proc("/proc/meminfo"),
         "uptime"  => cmd_uptime(),
         "dmesg"   => cmd_dmesg(),
         "lsmem"   => cmd_lsmem(),
-        "ifconfig"=> cmd_ifconfig(),
-        "netdiag" => {
-            puts("Running network diagnostics (full report on serial COM1)...\n");
-            ospab_os::net::diag::run_full_diagnostic();
-            ospab_os::net::diag::run_screen_summary();
-        }
         "soundtest" => cmd_soundtest(),
         "vol"     => cmd_vol(args),
         "mute"    => cmd_mute(),
@@ -843,13 +837,14 @@ const HELP: &[HelpSection] = &[
         ("rev / tee / yes",  "misc text tools"),
     ]},
     HelpSection { title: "System", cmds: &[
-        ("version / uname",  "kernel version"),
-        ("about",            "what this system is"),
+        ("version [-a]",     "version; -a: what this system is"),
+        ("uname [-a]",       "kernel name and release"),
         ("uptime / date",    "time since boot, clock"),
         ("hostname [name]",  "show or set host name"),
-        ("free / meminfo",   "memory usage"),
+        ("free",             "memory usage (details: cat /proc/meminfo)"),
         ("lsmem",            "physical memory regions"),
-        ("ps / top / kill",  "scheduler tasks"),
+        ("ps [aux] / top",   "tasks; aux adds priority and memory"),
+        ("kill <pid>",       "stop a task"),
         ("dmesg",            "kernel event log"),
         ("lspci",            "PCI devices"),
         ("irqstat",          "interrupt vectors, sources and counts"),
@@ -863,14 +858,13 @@ const HELP: &[HelpSection] = &[
         ("install",          "install to disk (GPT + FAT32)"),
     ]},
     HelpSection { title: "Network", cmds: &[
-        ("ifconfig / ip",    "interface, address, routes"),
+        ("ip [a|link|r]",    "addresses, link and counters, routes"),
         ("ping <host>",      "ICMP echo (-c -i -s -W)"),
         ("nslookup <name>",  "DNS lookup"),
         ("curl <url>",       "HTTP/HTTPS GET"),
         ("traceroute <h>",   "route to a host"),
         ("netstat",          "sockets"),
         ("ntpdate [srv]",    "set clock via SNTP"),
-        ("netdiag",          "NIC diagnostics"),
     ]},
     HelpSection { title: "Apps", cmds: &[
         ("grape [file]",     "text editor"),
@@ -878,16 +872,11 @@ const HELP: &[HelpSection] = &[
         ("seed",             "service list"),
         ("doom",             "DOOM (if the WAD was bundled)"),
     ]},
-    HelpSection { title: "Hardware & tests", cmds: &[
-        ("soundtest",        "audio driver check + 440 Hz tone"),
+    HelpSection { title: "Sound & power", cmds: &[
+        ("soundtest",        "audio driver status + 440 Hz tone"),
         ("vol [n] / mute",   "volume"),
-        ("bench [n]",        "TSC timing/jitter benchmark"),
-        ("verify_mem",       "heap allocation test"),
-        ("verify_sched",     "timer/scheduler test"),
-        ("verify_net",       "network self-test"),
-        ("verify_audio",     "audio self-test"),
-        ("testbox [cmd]",    "test suite and benchmarks"),
-        ("reboot / shutdown","power"),
+        ("reboot",           "restart"),
+        ("shutdown",         "power off (also: poweroff, halt)"),
     ]},
 ];
 
@@ -987,8 +976,17 @@ fn help_detail(topic: &str) {
             "Set the clock via SNTP. Without an argument tries the QEMU gateway",
             "and then public NTP servers. 'date' shows the result.",
         ]),
-        "ifconfig" | "ip" => help_line("ifconfig | ip [addr|link|route]", &[
-            "Interface address, MAC, link state, gateway and packet counters.",
+        "ip" => help_line("ip [a|addr | l|link | r|route]", &[
+            "a: addresses. link: MAC, state, packet counters. r: routes.",
+        ]),
+        "ps" => help_line("ps [aux]", &[
+            "Scheduler tasks: PID, ticks, state, name. aux adds priority and memory.",
+        ]),
+        "version" => help_line("version [-a]", &[
+            "OS and kernel version. -a: what this system is.",
+        ]),
+        "shutdown" => help_line("shutdown", &[
+            "Power off. poweroff and halt are accepted as the same command.",
         ]),
         "tutor" => help_line("tutor [topic]", &[
             "Topics: intro fs disk persistence net mem kernel shell axon commands",
@@ -1028,8 +1026,8 @@ fn help_detail(topic: &str) {
         "uname" => help_line("uname [-a|-s|-n|-r|-m]", &[
             "-a all, -s kernel name, -n host name, -r release, -m machine.",
         ]),
-        "free" | "meminfo" => help_line("free | meminfo", &[
-            "free: physical frames and kernel heap. meminfo: /proc/meminfo.",
+        "free" => help_line("free", &[
+            "Physical frames and kernel heap. More: cat /proc/meminfo.",
         ]),
         "date" => help_line("date [-e | -n | --unix]", &[
             "Local date/time. The clock starts from the CMOS RTC at boot and",
@@ -1040,8 +1038,9 @@ fn help_detail(topic: &str) {
             "The last 32 kernel events (boot, faults, commands). Full boot",
             "log is on serial COM1.",
         ]),
-        "testbox" => help_line("testbox [bench|ring3|mem|fs|all|help]", &[
-            "Runs the userspace test suite or CPU benchmark.",
+        "testbox" => help_line("testbox <test> | list | all", &[
+            "Test suite and benchmark (package testbox, install with tomato).",
+            "Not part of the base system. 'testbox list' shows the tests.",
         ]),
         _ => {
             for sec in HELP {
@@ -1202,7 +1201,7 @@ fn cmd_about() {
     framebuffer::draw_string("  Today:", FG_WARN, BG);
     puts(" the kernel, drivers, network stack, this shell and every tool\n");
     puts("  run together in ring 0 in one address space. Ring 3 works for test\n");
-    puts("  tasks only (see 'ring3test'). Capabilities are not enforced yet.\n");
+    puts("  tasks only (see the testbox package). Capabilities are not enforced yet.\n");
     puts("  One CPU is used (no SMP).\n\n");
     dim_print("  License: ");
     dim_print(crate::version::LICENSE);
@@ -1685,63 +1684,6 @@ fn net_down_message() {
     dim_print("QEMU example: -netdev user,id=n0 -device e1000,netdev=n0\n");
 }
 
-fn cmd_ifconfig() {
-    if !ospab_os::net::is_up() {
-        net_down_message();
-        return;
-    }
-    let ip = unsafe { ospab_os::net::OUR_IP };
-    let gw = unsafe { ospab_os::net::GATEWAY_IP };
-    let mask = unsafe { ospab_os::net::SUBNET_MASK };
-    let mac = unsafe { ospab_os::net::OUR_MAC };
-    let gw_mac = unsafe { ospab_os::net::GATEWAY_MAC };
-    let driver = ospab_os::net::nic_name();
-    let hw_link = ospab_os::net::link_up();
-
-    hl_print("eth0");
-    puts(": ");
-    if hw_link {
-        framebuffer::draw_string("UP", FG_OK, BG);
-    } else {
-        err_print("NO-CARRIER");
-    }
-    dim_print("  driver ");
-    dim_print(driver);
-    puts("\n");
-    puts("      inet ");
-    print_ip(ip);
-    puts("  netmask ");
-    print_ip(mask);
-    puts("  broadcast ");
-    print_ip(ip_broadcast(ip, mask));
-    puts("\n");
-    puts("      ether ");
-    print_mac(mac);
-    puts("\n");
-    puts("      gateway ");
-    print_ip(gw);
-    puts("  (");
-    print_mac(gw_mac);
-    if gw_mac == [0xFF; 6] {
-        dim_print(", ARP not resolved, using broadcast");
-    }
-    puts(")\n");
-    puts("      RX packets ");
-    print_dec(ospab_os::net::rx_packets());
-    puts("  bytes ");
-    print_dec(ospab_os::net::rx_bytes());
-    puts("\n");
-    puts("      TX packets ");
-    print_dec(ospab_os::net::tx_packets());
-    puts("  bytes ");
-    print_dec(ospab_os::net::tx_bytes());
-    puts("\n");
-}
-
-fn ip_broadcast(ip: [u8; 4], mask: [u8; 4]) -> [u8; 4] {
-    [ip[0] | !mask[0], ip[1] | !mask[1], ip[2] | !mask[2], ip[3] | !mask[3]]
-}
-
 fn cmd_ntpdate(args: &str) {
     if !ospab_os::net::is_up() {
         net_down_message();
@@ -1949,7 +1891,7 @@ fn tutor_intro() {
     tutor_try("cat /proc/cpuinfo", "live data from the kernel");
     tutor_try("free  ;  lsmem", "memory");
     tutor_try("lspci  ;  lsblk", "hardware the kernel found");
-    tutor_try("ifconfig  ;  ping -c 3 10.0.2.2", "network (needs a NIC)");
+    tutor_try("ip a  ;  ping -c 3 10.0.2.2", "network (needs a NIC)");
     tutor_try("ntpdate  ;  date", "set the clock from the internet");
     tutor_try("grape /tmp/notes.txt", "text editor");
     tutor_try("dmesg", "kernel event log");
@@ -2027,7 +1969,7 @@ fn tutor_net() {
     puts("gateway depends on the host.\n");
 
     tutor_head("Try");
-    tutor_try("ifconfig", "address and counters");
+    tutor_try("ip link", "address and counters");
     tutor_try("ping -c 3 10.0.2.2", "reach the gateway");
     tutor_try("nslookup example.com", "DNS");
     tutor_try("curl http://example.com", "HTTP");
@@ -2053,7 +1995,7 @@ fn tutor_mem() {
     tutor_try("free", "frames and heap in use");
     tutor_try("lsmem", "usable RAM regions");
     tutor_try("cat /proc/meminfo", "all counters");
-    tutor_try("verify_mem", "heap allocation test");
+    tutor_try("cat /proc/meminfo", "memory details");
     puts("\n");
 }
 

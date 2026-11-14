@@ -18,6 +18,8 @@ extern crate alloc;
 
 pub mod audio;
 pub mod drv;
+pub mod libc;
+pub mod net;
 pub mod objects;
 pub mod ostp;
 pub mod screen;
@@ -201,6 +203,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (265, |a| screen::mouse_poll(a.arg1)),
     (266, |a| screen::screen_flush_rect(a.arg1, a.arg2)),
     (270, |_| screen::clock_ns()),
+    (310, |_| screen::screen_wait_vblank()),
     // Sound streams (docs/en/syscall-abi.md, "Audio")
     (271, |a| audio::audio_open(a.arg1, a.arg2)),
     (272, |a| audio::audio_write(a.arg1, a.arg2, a.arg3)),
@@ -209,6 +212,22 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (275, |a| audio::audio_volume(a.arg1, a.arg2)),
     // OSTP control (tunnel, status, ping, dns, proxy)
     (280, |a| ostp::ostp_ctl(a.arg1, a.arg2, a.arg3, a.arg4, a.arg5)),
+    // UDP and TCP sockets for ring 3 (docs/en/syscall-abi.md, "Sockets")
+    (340, |a| net::sock_open(a.arg1)),
+    (341, |a| net::sock_bind(a.arg1, a.arg2, a.arg3)),
+    (342, |a| net::sock_connect(a.arg1, a.arg2, a.arg3)),
+    (343, |a| net::sock_listen(a.arg1)),
+    (344, |a| net::sock_accept(a.arg1, a.arg2, a.arg3)),
+    (345, |a| net::sock_send(a.arg1, a.arg2, a.arg3, a.arg4)),
+    (346, |a| net::sock_sendto(a.arg1, a.arg2, a.arg3, a.arg4, a.arg5)),
+    (347, |a| net::sock_recv(a.arg1, a.arg2, a.arg3, a.arg4)),
+    (348, |a| net::sock_recvfrom(a.arg1, a.arg2, a.arg3, a.arg4, a.arg5)),
+    (349, |a| net::sock_close(a.arg1)),
+    (350, |a| net::sock_poll(a.arg1, a.arg2, a.arg3)),
+    (351, |a| net::sock_info(a.arg1, a.arg2)),
+    (352, |_| net::clock_unix()),
+    (353, |a| net::getrandom(a.arg1, a.arg2)),
+    (354, |a| net::net_resolve(a.arg1, a.arg2, a.arg3)),
     // Kernel objects and handles (docs/en/syscall-abi.md)
     (200, |a| objects::handle_close(a.arg1)),
     (201, |a| objects::handle_dup(a.arg1, a.arg2)),
@@ -221,6 +240,8 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (220, |_| objects::notify_create()),
     (221, |a| objects::notify_signal(a.arg1, a.arg2)),
     (222, |a| objects::notify_wait(a.arg1, a.arg2)),
+    // Hidden kernel self-tests, called by the testbox package (360).
+    (360, |a| crate::userspace::ivs::selftest(a.arg1, a.arg2)),
     (230, |_| objects::process_self()),
     (231, |_| objects::thread_self()),
     (232, |a| objects::process_wait(a.arg1, a.arg2, a.arg3)),
@@ -247,7 +268,25 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (297, |a| drv::fs_readdir(a.arg1, a.arg2, a.arg3, a.arg4)),
     (298, |a| drv::klog_write(a.arg1, a.arg2, a.arg3)),
     (299, |a| drv::netdrv_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
+    // System monitor (docs/en/sysmon.md)
+    (300, |a| proc_signal(a.arg1, a.arg2)),
+    // C library support (docs/en/dev/c-programs.md)
+    (380, |a| libc::set_fs_base(a.arg1)),
+    (381, |_| libc::clock_real_ns()),
 ];
+
+/// 300: proc_signal(pid, signal) -> 0, or -2 without Framebuf/System capability,
+/// -1 for a kernel thread, pid 0/1 or an unknown pid. Same effect as the shell's `kill`.
+fn proc_signal(pid: u64, signal: u64) -> i64 {
+    use crate::core::scheduler::{self, Capability};
+    if !scheduler::has_capability(Capability::Framebuf) && !scheduler::has_capability(Capability::System) {
+        return -2;
+    }
+    if pid > u32::MAX as u64 || signal > 64 {
+        return -1;
+    }
+    scheduler::signal_user_pid(pid as u32, signal as u32)
+}
 
 /// Dispatch a syscall by looking up the number in the dispatch table
 pub fn dispatch(args: &SyscallArgs) -> i64 {

@@ -31,13 +31,19 @@
 - Текст: `grep` (регулярные выражения, `-E -F -i -v -n -c -l -o -w -x -r -q`), `head`, `tail`, `wc`,
   `sort`, `uniq`, `cut`, `tr`, `rev`, `nl`, `xxd`, `diff`, `awk` (подмножество), `seq`, `printf`,
   `xargs`, `yes`.
-- Система: `uname`, `date`, `uptime`, `hostname`, `free`, `lsmem`, `ps`, `top`, `kill`, `dmesg`,
-  `lspci`, `irqstat`, `shutdown`, `reboot`.
+- Система: `version [-a]`, `uname`, `date`, `uptime`, `hostname`, `free`, `lsmem`, `ps [aux]`,
+  `top`, `kill`, `dmesg`, `lspci`, `irqstat`, `shutdown`, `reboot`.
 - Диски: `lsblk`, `fdisk -l`, `mkfs`, `mount`, `fsck`, `snap`, `install`.
-- Сеть: `ip`, `ifconfig`, `ping`, `nslookup`, `curl`, `traceroute`, `netstat`, `ntpdate`, `ostp`.
-  См. [Сеть и OSTP](networking.md).
+- Сеть: `ip` (`ip a`, `ip link`, `ip r`), `ping`, `nslookup`, `curl`, `traceroute`, `netstat`,
+  `ntpdate`, `ostp`. См. [Сеть и OSTP](networking.md).
 - Приложения: `grape` (текстовый редактор), `tomato` (пакеты), `doom`, `soundtest`, `vol`, `clip`.
 - Экран: `display` (см. ниже).
+
+Одна команда на одну задачу, варианты задаются опциями. Нет `ifconfig` (используйте `ip a`),
+`ver` (`version`), `about` (`version -a`) и `meminfo` (`free` или `cat /proc/meminfo`).
+`ps aux` - тот же `ps` с колонками приоритета и памяти. `poweroff` и `halt` работают как
+`shutdown`, но в списке не показываются. Тесты и бенчмарки - не команды оболочки, они в пакете
+`testbox` ([Тестирование](dev/testing.md)).
 
 `help` показывает все команды, `help <команда>` объясняет одну.
 

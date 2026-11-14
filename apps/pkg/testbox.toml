@@ -1,6 +1,7 @@
 name = "testbox"
-version = "0.1.0"
-description = "ospab.os test suite and CPU benchmark utilities"
+version = "0.2.0"
+gui = "tui"
+description = "ospab.os tests and benchmark: ring 3, memory, VFS, kernel heap, scheduler, net, audio, bench"
 arch = "x86_64"
 depends = []
 

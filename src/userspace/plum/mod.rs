@@ -213,8 +213,8 @@ pub(crate) fn external_handler() -> Option<fn(&str, &str) -> bool> {
 
 /// Commands implemented inside the console (src/terminal.rs), not in plum.
 pub const CONSOLE_COMMANDS: &[&str] = &[
-    "help", "clear", "ver", "version", "uname", "whoami", "hostname", "date", "about",
-    "meminfo", "free", "uptime", "dmesg", "lsmem", "ifconfig", "netdiag", "soundtest",
+    "help", "clear", "version", "uname", "whoami", "hostname", "date",
+    "free", "uptime", "dmesg", "lsmem", "soundtest",
     "vol", "mute", "ntpdate", "sync", "dump_disk", "changelog", "reboot", "shutdown",
     "poweroff", "halt", "install", "history", "tutor", "doom",
 ];

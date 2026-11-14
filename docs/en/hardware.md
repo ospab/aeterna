@@ -44,6 +44,31 @@ Without VMware Tools the host may not send `Resolution_Set` at all. `display set
 then. The serial log shows every step with the `[DISPLAY]` tag (channel open, capabilities,
 requests, mode changes).
 
+## AMD integrated graphics (DCN 2.1)
+
+Device ids 1002:1636 (Renoir), 1638 (Cezanne), 164C (Lucienne), 15E7 (Barcelo), for example
+the Ryzen 7 5825U. The display stays on the UEFI framebuffer; there is no AMD modesetting,
+acceleration or power management.
+
+Works (as designed, not yet confirmed on real hardware): the kernel finds the GPU, maps the
+register BAR5 uncached, reads the state of the four display timing generators (OTG), picks the
+one whose frame counter runs, and `screen_wait_vblank` (syscall 310) waits for the start of
+vblank on it. Nothing is written to the GPU.
+
+Untested: everything above on real hardware. Page flip (`amdgpu.flip=1` on the kernel command
+line, off by default; set `amdgpu.flip=1`) only checks the surface layout and prepares a second buffer behind the
+framebuffer in VRAM; nothing calls it yet, so it has no visible effect.
+
+Other AMD GPUs are only named in the boot log. Virtual machines have no AMD GPU and the code
+never runs there. Disable: kernel command line `amdgpu.off=1` (only the PCI id is read; 310
+returns -7 and the desktop keeps software pacing).
+
+Serial log lines start with `[AMDGPU]`. Expected on a working machine: `chip: Barcelo`, four
+`OTGn control=... position=...` lines, `OTGn frame counter A -> B in 40 ms` with A different
+from B (about 2 frames at 60 Hz) for the active one, then `vblank wait available`. If the
+registers read as all-ones or no OTG runs, the log says `vblank disabled` and 310 returns -7.
+Report such a log: the register layout would then need fixing for that chip.
+
 ## Diagnostics
 
 Every driver logs to the first serial port with a tag such as `[AHCI]`, `[NVME]`, `[XHCI]`,

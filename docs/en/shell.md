@@ -30,15 +30,21 @@ one after another, not concurrently.
 - Text: `grep` (regular expressions, `-E -F -i -v -n -c -l -o -w -x -r -q`), `head`, `tail`, `wc`,
   `sort`, `uniq`, `cut`, `tr`, `rev`, `nl`, `xxd`, `diff`, `awk` (subset), `seq`, `printf`,
   `xargs`, `yes`.
-- System: `uname`, `date`, `uptime`, `hostname`, `free`, `lsmem`, `ps`, `top`, `kill`, `dmesg`,
-  `lspci`, `irqstat`, `shutdown`, `reboot`.
+- System: `version [-a]`, `uname`, `date`, `uptime`, `hostname`, `free`, `lsmem`, `ps [aux]`,
+  `top`, `kill`, `dmesg`, `lspci`, `irqstat`, `shutdown`, `reboot`.
 - Disks: `lsblk`, `fdisk -l`, `mkfs`, `mount`, `fsck`, `snap`, `install`.
-- Network: `ip`, `ifconfig`, `ping`, `nslookup`, `curl`, `traceroute`, `netstat`, `ntpdate`,
-  `ostp`. See [Networking](networking.md).
+- Network: `ip` (`ip a`, `ip link`, `ip r`), `ping`, `nslookup`, `curl`, `traceroute`,
+  `netstat`, `ntpdate`, `ostp`. See [Networking](networking.md).
 - Apps: `grape` (text editor), `tomato` (packages), `doom`, `soundtest`, `vol`, `clip`.
 - Display: `display` (see below).
 
-`help` lists everything; `help <command>` explains one command.
+One command per job; variants are options. There is no `ifconfig` (use `ip a`), no `ver`
+(use `version`), no `about` (use `version -a`) and no `meminfo` (use `free` or
+`cat /proc/meminfo`). `ps aux` is `ps` with priority and memory columns. `poweroff` and `halt`
+work as spellings of `shutdown` but are not listed. Tests and benchmarks are not shell
+commands: they are in the `testbox` package ([Testing](dev/testing.md)).
+
+`help` lists the user commands in groups; `help <command>` explains one command.
 
 ## Programs from packages
 

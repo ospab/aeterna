@@ -267,10 +267,12 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     boot_step("GPU");
     let mut gpu_found = false;
     if ospab_os::drivers::gpu::amdgpu::probe() {
-        if ospab_os::drivers::registry::try_init_driver("GPU (AMD Radeon APU/dGPU)", || {
+        if ospab_os::drivers::registry::try_init_driver("GPU (AMD)", || {
             ospab_os::drivers::gpu::amdgpu::init()
         }) {
-            boot_log!(Status::Ok, "GPU", "AMD Radeon APU ({})", ospab_os::drivers::gpu::amdgpu::chip_name());
+            boot_log!(Status::Ok, "GPU", "AMD {} (detected; vblank {}; boot framebuffer)",
+                ospab_os::drivers::gpu::amdgpu::chip_name(),
+                if ospab_os::drivers::gpu::amdgpu::vblank_available() { "on" } else { "off" });
             gpu_found = true;
         }
     }

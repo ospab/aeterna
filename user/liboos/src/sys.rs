@@ -50,6 +50,7 @@ pub mod nr {
     pub const SCREEN_RELEASE: u64 = 261;
     pub const SCREEN_FLUSH: u64 = 262;
     pub const SCREEN_FLUSH_RECT: u64 = 266;
+    pub const SCREEN_WAIT_VBLANK: u64 = 310;
     pub const KBD_MODE: u64 = 263;
     pub const KBD_EVENT: u64 = 264;
     pub const MOUSE_POLL: u64 = 265;
@@ -61,6 +62,29 @@ pub mod nr {
     pub const AUDIO_VOLUME: u64 = 275;
     pub const OSTP_CTL: u64 = 280;
     pub const FS_READDIR: u64 = 297;
+    pub const PROC_SIGNAL: u64 = 300;
+    pub const SOCK_OPEN: u64 = 340;
+    pub const SOCK_BIND: u64 = 341;
+    pub const SOCK_CONNECT: u64 = 342;
+    pub const SOCK_LISTEN: u64 = 343;
+    pub const SOCK_ACCEPT: u64 = 344;
+    pub const SOCK_SEND: u64 = 345;
+    pub const SOCK_SENDTO: u64 = 346;
+    pub const SOCK_RECV: u64 = 347;
+    pub const SOCK_RECVFROM: u64 = 348;
+    pub const SOCK_CLOSE: u64 = 349;
+    pub const SOCK_POLL: u64 = 350;
+    pub const SOCK_INFO: u64 = 351;
+    pub const CLOCK_UNIX: u64 = 352;
+    pub const GETRANDOM: u64 = 353;
+    pub const NET_RESOLVE: u64 = 354;
+}
+
+/// Send `signal` (9 kill, 15 terminate, 19 stop, 18 continue) to the ring-3 process `pid`.
+/// Returns 0, or a negative value: -2 no capability, -1 protected or unknown pid.
+pub fn proc_signal(pid: u32, signal: u32) -> i64 {
+    // SAFETY: plain value arguments, no pointers.
+    unsafe { syscall2(nr::PROC_SIGNAL, pid as u64, signal as u64) }
 }
 
 /// Kernel error codes (negated in RAX).

@@ -35,6 +35,9 @@ const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 
 const AT_NULL: u64 = 0;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
 const AT_ENTRY: u64 = 9;
 
@@ -202,7 +205,21 @@ fn load_segment(cr3: u64, image: &[u8], s: &Segment) -> Result<(), ElfError> {
 }
 
 /// Build the initial stack. Returns the user RSP (pointing at argc).
-fn build_stack(cr3: u64, entry: u64, args: &[&str]) -> Result<u64, ElfError> {
+/// AT_PHDR, AT_PHENT, AT_PHNUM for the C library (it finds PT_TLS through them). Empty when the
+/// program headers are not inside a loaded segment.
+fn phdr_aux(image: &[u8], segs: &[Segment]) -> Vec<u64> {
+    let phoff = u64_at(image, 32);
+    let phent = u16_at(image, 54) as u64;
+    let phnum = u16_at(image, 56) as u64;
+    for s in segs {
+        if phoff >= s.offset && phoff + phent * phnum <= s.offset + s.filesz {
+            return alloc::vec![AT_PHDR, s.vaddr + (phoff - s.offset), AT_PHENT, phent, AT_PHNUM, phnum];
+        }
+    }
+    Vec::new()
+}
+
+fn build_stack(cr3: u64, entry: u64, args: &[&str], phdr: &[u64]) -> Result<u64, ElfError> {
     let bottom = USER_STACK_TOP - USER_STACK_PAGES * PAGE;
     let mut frames = Vec::with_capacity(USER_STACK_PAGES as usize);
     let flags = vmm::FLAG_USER | vmm::FLAG_WRITABLE | vmm::FLAG_OWNED | vmm::nx_flag();
@@ -245,7 +262,9 @@ fn build_stack(cr3: u64, entry: u64, args: &[&str]) -> Result<u64, ElfError> {
     words.extend_from_slice(&argv_ptrs);
     words.push(0); // argv terminator
     words.push(0); // empty envp
-    words.extend_from_slice(&[AT_PAGESZ, PAGE, AT_ENTRY, entry, AT_NULL, 0]);
+    words.extend_from_slice(&[AT_PAGESZ, PAGE, AT_ENTRY, entry]);
+    words.extend_from_slice(phdr);
+    words.extend_from_slice(&[AT_NULL, 0]);
     sp = (sp - words.len() as u64 * 8) & !0xF;
     if sp < bottom + PAGE {
         return Err(ElfError::TooManyArgs);
@@ -285,7 +304,7 @@ pub fn spawn_with_handles(
         for s in &segs {
             load_segment(cr3, image, s)?;
         }
-        let rsp = build_stack(cr3, entry, args)?;
+        let rsp = build_stack(cr3, entry, args, &phdr_aux(image, &segs))?;
         vmm::sync_kernel_mappings(cr3);
         // The task becomes runnable inside spawn_user_task: install its handles before the
         // next timer tick can start it.

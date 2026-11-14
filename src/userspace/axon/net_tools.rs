@@ -852,20 +852,18 @@ pub fn cmd_curl(args: &str) {
             (tls, String::from(h), po, String::from(p))
         };
 
-        // ── Resolve ──────────────────────────────────────────────────────────
-        let ip = match crate::userspace::net::resolver::resolve_host(&host) {
-            Ok(ip) => ip,
-            Err(e) => {
-                err("curl: cannot resolve '"); err(&host);
-                err("': "); err(e.as_str()); err("\n");
-                return;
-            }
-        };
-
+        // ── Connect (directly, or through the system proxy) ──────────────────
         if verbose {
-            dim(&format!("* Trying {}.{}.{}.{}:{} ...\n",
-                ip[0], ip[1], ip[2], ip[3], port));
+            match system_proxy() {
+                Some((pip, pport)) => dim(&format!("* Using proxy {}.{}.{}.{}:{} ({}) for {}:{}\n",
+                    pip[0], pip[1], pip[2], pip[3], pport, PROXY_CONF, host, port)),
+                None => dim(&format!("* Trying {}:{} ...\n", host, port)),
+            }
         }
+        let conn = match open_tcp(&host, port) {
+            Ok(c) => c,
+            Err(e) => { err("curl: "); err(&e); err("\n"); return; }
+        };
 
         // ── Build HTTP/1.1 request ────────────────────────────────────────────
         let mut req = String::with_capacity(256);
@@ -894,9 +892,12 @@ pub fn cmd_curl(args: &str) {
         // ── Connect, send, and receive the full response ─────────────────────
         let raw: Vec<u8> = 'conn: {
             if use_tls {
-                let mut tls = match crate::userspace::net::tls::connect(ip, port, &host) {
+                let mut tls = match crate::userspace::net::tls::handshake::tls_connect(conn, &host) {
                     Ok(c)  => c,
-                    Err(e) => { err("curl: TLS failed: "); err(e); err("\n"); return; }
+                    Err(e) => {
+                        crate::userspace::net::tcp::tcp_close(conn);
+                        err("curl: TLS failed: "); err(e); err("\n"); return;
+                    }
                 };
                 if verbose { dim("* SSL connection established\n"); }
                 if tls.send(req.as_bytes()).is_err() {
@@ -923,10 +924,6 @@ pub fn cmd_curl(args: &str) {
                 tls.close();
                 break 'conn acc;
             } else {
-                let conn = match crate::userspace::net::tcp::tcp_connect(ip, port) {
-                    Ok(c)  => c,
-                    Err(e) => { err("curl: connect failed: "); err(e.as_str()); err("\n"); return; }
-                };
                 if crate::userspace::net::tcp::tcp_send(conn, req.as_bytes()).is_err() {
                     err("curl: send failed\n");
                     crate::userspace::net::tcp::tcp_close(conn);
@@ -1067,6 +1064,86 @@ pub fn cmd_curl(args: &str) {
     }
 }
 
+// ─── System proxy (/etc/proxy.conf) ─────────────────────────────────────────
+
+/// Written by `ostp proxy on` (the OSTP package), removed by `ostp proxy off`.
+pub const PROXY_CONF: &str = "/etc/proxy.conf";
+
+/// `http_proxy=ip:port` from /etc/proxy.conf: the HTTP CONNECT proxy that curl and
+/// http_fetch (surf, tomato, subscriptions) use. None: connect directly.
+pub fn system_proxy() -> Option<([u8; 4], u16)> {
+    let data = crate::fs::read_file(PROXY_CONF)?;
+    let text = core::str::from_utf8(&data).ok()?;
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix("http_proxy=") {
+            let v = v.trim();
+            let v = v.strip_prefix("http://").unwrap_or(v).trim_end_matches('/');
+            let (h, p) = v.rsplit_once(':')?;
+            let ip = crate::userspace::net::resolver::parse_ipv4(h)?;
+            let port = p.parse::<u16>().ok().filter(|&p| p != 0)?;
+            return Some((ip, port));
+        }
+    }
+    None
+}
+
+/// A TCP connection to `host:port`: directly, or, with a system proxy, through an
+/// HTTP CONNECT tunnel (the proxy resolves the name, so no DNS query leaves this
+/// machine). Returns the connection id for `tcp_*` and `tls_connect`.
+pub fn open_tcp(host: &str, port: u16) -> Result<usize, alloc::string::String> {
+    use crate::userspace::net::tcp;
+    let (pip, pport) = match system_proxy() {
+        None => {
+            let ip = crate::userspace::net::resolver::resolve_host(host)
+                .map_err(|e| format!("cannot resolve '{}': {}", host, e.as_str()))?;
+            return tcp::tcp_connect(ip, port)
+                .map_err(|e| format!("connect to {}:{} failed: {}", host, port, e.as_str()));
+        }
+        Some(p) => p,
+    };
+    let conn = tcp::tcp_connect(pip, pport).map_err(|e| format!(
+        "proxy {}.{}.{}.{}:{} ({}): {}; is `ostp connect` running? (`ostp proxy off` connects directly)",
+        pip[0], pip[1], pip[2], pip[3], pport, PROXY_CONF, e.as_str()))?;
+    let authority = if host.contains(':') { format!("[{}]:{}", host, port) } else { format!("{}:{}", host, port) };
+    let req = format!("CONNECT {a} HTTP/1.1\r\nHost: {a}\r\n\r\n", a = authority);
+    if tcp::tcp_send(conn, req.as_bytes()).is_err() {
+        tcp::tcp_close(conn);
+        return Err(alloc::string::String::from("proxy: send failed"));
+    }
+    // The proxy answers once the far side is reached, which may take a round trip
+    // through a tunnel and the target's own connect.
+    let deadline = crate::arch::x86_64::idt::timer_ticks() + 2000;
+    let mut acc: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut buf = [0u8; 256];
+    let head_end = loop {
+        if check_ctrl_c() {
+            tcp::tcp_close(conn);
+            return Err(alloc::string::String::from("interrupted"));
+        }
+        match tcp::tcp_recv(conn, &mut buf, 100) {
+            Ok(0) => break None,
+            Ok(n) => acc.extend_from_slice(&buf[..n]),
+            Err(tcp::TcpError::TimedOut) => {}
+            Err(_) => break None,
+        }
+        if let Some(i) = acc.windows(4).position(|w| w == b"\r\n\r\n") { break Some(i); }
+        if acc.len() > 4096 || crate::arch::x86_64::idt::timer_ticks() > deadline { break None; }
+    };
+    let status_line = core::str::from_utf8(&acc).unwrap_or("").lines().next().unwrap_or("").trim();
+    let ok = status_line.starts_with("HTTP/1.") && status_line.split(' ').nth(1) == Some("200");
+    match head_end {
+        Some(end) if ok && acc.len() == end + 4 => Ok(conn),
+        _ => {
+            tcp::tcp_close(conn);
+            if status_line.is_empty() {
+                Err(format!("proxy gave no answer for {}", authority))
+            } else {
+                Err(format!("proxy refused {}: {}", authority, status_line))
+            }
+        }
+    }
+}
+
 // ─── http_get — shared HTTP(S) GET helper (tomato and other in-kernel clients) ─
 
 /// Split `http[s]://host[:port]/path` into (tls, host, port, path).
@@ -1116,8 +1193,7 @@ pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, alloc::strin
     let mut cur = String::from(url);
     for _hop in 0..=5usize {
         let (use_tls, host, port, path) = parse_url(&cur)?;
-        let ip = crate::userspace::net::resolver::resolve_host(&host)
-            .map_err(|e| format!("cannot resolve '{}': {}", host, e.as_str()))?;
+        let conn = open_tcp(&host, port)?;
         let req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tomato/1.0 (æterna)\r\nAccept: */*\r\nConnection: close\r\n\r\n",
             path, host);
@@ -1127,8 +1203,13 @@ pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, alloc::strin
         // Headers + body are read until complete; body limit applies to the whole buffer.
         let limit = max_bytes.saturating_add(16 * 1024);
         if use_tls {
-            let mut tls = crate::userspace::net::tls::connect(ip, port, &host)
-                .map_err(|e| format!("TLS failed: {}", e))?;
+            let mut tls = match crate::userspace::net::tls::handshake::tls_connect(conn, &host) {
+                Ok(t) => t,
+                Err(e) => {
+                    crate::userspace::net::tcp::tcp_close(conn);
+                    return Err(format!("TLS failed: {}", e));
+                }
+            };
             if tls.send(req.as_bytes()).is_err() { tls.close(); return Err(String::from("TLS send failed")); }
             loop {
                 if check_ctrl_c() { tls.close(); return Err(String::from("interrupted")); }
@@ -1141,8 +1222,6 @@ pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, alloc::strin
             }
             tls.close();
         } else {
-            let conn = crate::userspace::net::tcp::tcp_connect(ip, port)
-                .map_err(|e| format!("connect failed: {}", e.as_str()))?;
             if crate::userspace::net::tcp::tcp_send(conn, req.as_bytes()).is_err() {
                 crate::userspace::net::tcp::tcp_close(conn);
                 return Err(String::from("send failed"));

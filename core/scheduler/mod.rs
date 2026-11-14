@@ -117,6 +117,8 @@ pub struct TaskControlBlock {
     pub fds: crate::core::fd::FdTable,
     /// The address space was created for this task (not the kernel's): free it on reaping.
     pub own_cr3: bool,
+    /// IA32_FS_BASE of a ring-3 task (thread pointer of the C library); loaded on switch-in.
+    pub fs_base: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -239,6 +241,19 @@ fn new_tcb(name: &str, priority: Priority) -> TaskControlBlock {
         io_bitmap: alloc::vec::Vec::new(),
         fds: crate::core::fd::FdTable::new(),
         own_cr3: false,
+        fs_base: 0,
+    }
+}
+
+/// Set the FS base of the current task and load it now (syscall 380).
+pub fn set_current_fs_base(addr: u64) {
+    if let Some(t) = SCHED.lock().cur() {
+        t.fs_base = addr;
+    }
+    // SAFETY: IA32_FS_BASE (0xC0000100) takes a canonical address; the caller checked it.
+    unsafe {
+        core::arch::asm!("wrmsr", in("ecx") 0xC000_0100u32, in("eax") addr as u32,
+            in("edx") (addr >> 32) as u32, options(nomem, nostack, preserves_flags));
     }
 }
 
@@ -386,6 +401,33 @@ pub fn spawn_user_task(
             None
         }
     }
+}
+
+/// Timer ticks (100 Hz) spent running a task other than the boot/idle task (slot 0).
+static BUSY_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Timer ticks spent in the boot/idle task.
+static IDLE_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// (busy, idle) timer ticks since the scheduler started, for /proc/stat.
+pub fn cpu_ticks_total() -> (u64, u64) {
+    (
+        BUSY_TICKS.load(core::sync::atomic::Ordering::Relaxed),
+        IDLE_TICKS.load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Signal a ring-3 process on behalf of another ring-3 process (syscall 300).
+/// Kernel threads (no kernel stack of their own) and pid 0/1 are refused.
+/// Returns 0 on success, -1 for a protected or unknown pid.
+pub fn signal_user_pid(pid: TaskId, signal: u32) -> i64 {
+    if pid <= 1 {
+        return -1;
+    }
+    let is_user = {
+        let mut s = SCHED.lock();
+        s.find(pid).map_or(false, |t| t.kstack_phys != 0)
+    };
+    if is_user && signal_pid(pid, signal) { 0 } else { -1 }
 }
 
 pub fn has_capability(cap: Capability) -> bool {
@@ -799,6 +841,12 @@ pub fn on_timer_irq(saved_state: *mut u8, fx_area: *mut u8) {
 
     wake_expired(s);
     let cur_slot = s.current;
+    // CPU accounting for /proc/stat: slot 0 is the boot/idle task, everything else is busy.
+    if cur_slot == 0 {
+        IDLE_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    } else {
+        BUSY_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(cur) = s.tasks[cur_slot].as_mut() {
         cur.cpu_ticks = cur.cpu_ticks.saturating_add(1);
 
@@ -879,6 +927,11 @@ pub fn on_timer_irq(saved_state: *mut u8, fx_area: *mut u8) {
             crate::core::syscall::set_kernel_stack(next.kstack_top);
             // Ring-3 task: its own I/O permissions (none for most tasks).
             crate::arch::x86_64::gdt_simple::load_io_bitmap(next.pid, &next.io_bitmap, false);
+            // SAFETY: fs_base is 0 or a user address set by syscall 380.
+            unsafe {
+                core::arch::asm!("wrmsr", in("ecx") 0xC000_0100u32, in("eax") next.fs_base as u32,
+                    in("edx") (next.fs_base >> 32) as u32, options(nomem, nostack, preserves_flags));
+            }
         }
 
         if fx_area.is_null() {

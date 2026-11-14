@@ -121,9 +121,6 @@ pub fn run(name: &str, args: &[String]) -> bool {
         "fsck" => disk_tools::run_fsck(&joined()),
         "snap" => disk_tools::run_snap(&joined()),
         "mount" => disk_tools::run_mount(&joined()),
-        "verify_mem" | "verify_sched" | "verify_net" | "verify_audio" => {
-            crate::userspace::ivs::dispatch(name, &joined());
-        }
         _ => return false,
     }
     true
@@ -137,7 +134,6 @@ pub fn command_list() -> &'static [&'static str] {
         "nl", "xxd", "diff", "awk", "basename", "dirname", "seq", "yes", "printf", "xargs",
         "sleep", "ps", "top", "kill", "netstat", "ping", "traceroute", "ip", "curl", "nslookup",
         "lspci", "irqstat", "fdisk", "lsblk", "mkfs", "mount", "fsck", "snap", "clip", "display",
-        "verify_mem", "verify_sched", "verify_net", "verify_audio",
     ]
 }
 

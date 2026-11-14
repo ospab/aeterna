@@ -181,6 +181,7 @@ needs the Framebuf capability (the shell gives it to every program it starts).
 | 263 | kbd_mode | raw (0 or 1) → 0 |
 | 264 | kbd_event | → event, 0 if the queue is empty |
 | 270 | clock_ns | → monotonic nanoseconds since boot |
+| 310 | screen_wait_vblank | → 0 after the start of a vertical blank, -7 if not supported |
 
 screen_acquire: maps the boot framebuffer into the caller (read/write, no-execute, uncached,
 as an MmioRegion mapping) and writes 32 bytes to `info*`: `addr: u64`, `width: u32`,
@@ -209,6 +210,13 @@ the screen and the keyboard. Text pasted with Ctrl+V and serial input are not de
 mode.
 
 clock_ns: monotonic, from the TSC when it is calibrated (otherwise the 100 Hz tick).
+
+screen_wait_vblank (310): the caller must own the screen (else -3 permission denied). Blocks
+(polling, at most 40 ms per phase) until the next vertical blank begins. Returns 0 on success.
+Returns -7 when there is no vblank source: every GPU except AMD DCN 2.1 APUs (Renoir, Cezanne,
+Lucienne, Barcelo), all virtual machines, and a timeout. On -7 the program keeps its own 60 Hz
+pacing. Intended use in the desktop: call it before `screen_flush_rect` in the frame loop and
+fall back to software pacing the first time it returns -7. liboos: `screen::wait_vblank()`.
 
 ## Audio (sound output)
 
@@ -278,6 +286,7 @@ New Resource kind `PCI` (2): list and claim PCI functions. Only the kernel creat
 | 296 | proc_spawn | req* → Process handle (READ, WRITE) of the child. `req` is 10 u64 words: path ptr and length, arguments (NUL-separated strings) ptr and length, number of handles (at most 4), 4 handle values, and the child pid written back at offset 72. Needs the Spawn (or System) and FsRead capabilities. The child gets copies of the handles (each needs TRANSFER) as its handles 1, 2, ... and only the Serial capability |
 | 297 | fs_readdir | path*, length, buf*, buf length → bytes; names separated by `\n`, `/` after a directory. Needs FsRead |
 | 298 | klog_write | level, msg*, length (at most 160) → 0; the line goes to the serial log (`[drv] ...`) and to the kernel event log that `dmesg` shows. Needs Serial |
+| 300 | proc_signal | pid, signal. Same effect as the shell's `kill`, for ring-3 processes only. Needs Framebuf or System. 0 = done, -2 = no capability, -1 = kernel thread, pid 0/1 or unknown pid. liboos: `sys::proc_signal` |
 | 299 | netdrv_ctl | op, a, b, c. Op 0: attach (a device, b notification WRITE, c MemoryRegion that is contiguous DMA memory) the packet ring to the kernel network stack; 1: poll, run the stack's receive path now; 2: detach; 3: status. Ring layout: `net/ext.rs` |
 
 Changed: `mem_create_contig` (243) takes a third argument, `flags` (bit 0: map uncached), and
@@ -287,3 +296,70 @@ memory for its own device. `irq_alloc_msi` (254) also takes the `PciDevice` hand
 When the last handle to a `PciDevice` is closed (or its holder exits), the function is
 released: bus master is switched off and the owner is "free" again. The claim table marks storage,
 display, audio, bridge and USB functions as kernel-owned, and the NIC the kernel network stack uses.
+
+## Sockets
+
+Implementation: `core/syscall/net.rs` over the kernel stack in `net/` (UDP in `net/udp.rs`, TCP in
+`net/tcp.rs`); wrapper `user/liboos/src/net.rs` (`Socket`, `Addr`, `poll`, `resolve`); user: the
+OSTP client `apps/ostp`. Every call except 352 and 353 needs the Net (or System) capability; the
+shell gives it to every program it starts.
+
+IPv4 only. `ip` is the address as a big-endian u32 (`10.0.2.2` = `0x0A000202`), `port` a plain
+number. A socket id is a small integer that belongs to the process that opened it; another
+process gets BadHandle (-11) for it. An address record (`addr_out`, `from`) is 8 bytes: the IP
+address, the port big-endian, 2 zero bytes.
+
+| No. | Call | Arguments → result |
+|---|---|---|
+| 340 | sock_open | kind (1 UDP, 2 TCP) → socket id. TableFull (-14) when 64 sockets are open in all |
+| 341 | sock_bind | id, ip, port → 0. UDP: port 0 picks a free port from 32768..49151; a port another socket has gives Busy (-5). TCP: the port for sock_listen |
+| 342 | sock_connect | id, ip, port → 0. UDP: sets the peer (sock_send goes there, datagrams from others are not delivered), binds a port first if needed. TCP: connects, waits up to 10 s; Timeout (-15), PeerClosed (-13) when refused |
+| 343 | sock_listen | id → 0. TCP socket bound to a port; Busy if the port has a listener |
+| 344 | sock_accept | id, addr_out*, timeout_ms → new socket id; the peer's address to addr_out (0: not wanted). Timeout (-15) if no connection came |
+| 345 | sock_send | id, buf*, len, flags → bytes. UDP: one datagram to the peer, at most 1472 bytes (larger: InvalidArgument). TCP: queues all of it, waiting for room; flag 1 (non-blocking): queues what fits, Timeout if nothing does |
+| 346 | sock_sendto | id, buf*, len, ip, port → bytes. UDP only |
+| 347 | sock_recv | id, buf*, len, timeout_ms → bytes. Waits up to timeout_ms (0: does not wait). UDP: one datagram, cut to len. TCP: what is there; 0 = the peer closed (end of stream); PeerClosed after a reset; Timeout if nothing came |
+| 348 | sock_recvfrom | id, buf*, len, timeout_ms, from* → bytes; as sock_recv, and the sender's address to from |
+| 349 | sock_close | id → 0. TCP: sends what is queued and a FIN, waits up to 3 s for the peer's ACK |
+| 350 | sock_poll | fds*, count (at most 64), timeout_ms → entries with events. Each entry is 8 bytes: id (u32), events (u16), revents (u16, written back). Events: 1 IN (data, a connection to accept, or end of stream), 2 OUT (room to send); always reported: 4 HUP (reset or refused), 8 INVALID (not an open socket of this process) |
+| 351 | sock_info | id, out* → 0; 20 bytes: kind (1 UDP, 2 TCP), state (1 open, 2 listening, 3 connected, 4 peer closed, 5 closed), 2 zero bytes, local ip, local port (u16 LE), remote port (u16 LE), remote ip, 4 zero bytes |
+| 352 | clock_unix | → seconds since 1970-01-01 UTC (RTC, or NTP after `ntpdate`). No capability needed |
+| 353 | getrandom | buf*, len (at most 4096) → 0; bytes from RDRAND. NotSupported (-7) on a CPU without RDRAND (QEMU: `-cpu max`); there is no weaker fallback. No capability needed |
+| 354 | net_resolve | name*, len, out* → 0; the IPv4 address (4 bytes) as the kernel resolves the name: a literal, /etc/hosts, the DNS cache, then the servers of /etc/resolv.conf and DHCP. NotFound (-4) without an answer |
+
+Waiting: sock_recv, sock_recvfrom, sock_accept and sock_poll poll the network card, then sleep
+one timer tick (10 ms) at a time until the condition holds or the timeout passes, so a waiting
+program leaves the CPU to the shell and other programs. sock_poll is how one loop serves many
+sockets: wait on all of them, then call the non-waiting forms (timeout 0, flag 1).
+
+TCP sockets that are never read keep the kernel's retransmit timers running through sock_poll
+and sock_recv. The kernel has 16 TCP connections in all (a loopback connection uses two) with
+16 KiB buffers each way.
+
+Loopback: packets to 127/8 and to the machine's own address go through a queue that the next
+receive poll delivers (before 2026-11 they were handed to the receive path inside the sender,
+and packets to 127.0.0.1 were dropped). A program can serve other programs on 127.0.0.1, for
+example a local proxy.
+
+Cleanup: when a process exits or is killed, its UDP sockets are freed at once; its TCP
+connections are reset (RST) by the next socket call of any program, because the exit path must
+not wait on the network.
+
+Example: `apps/ostp` (the OSTP client: a UDP or TCP carrier to the server, a SOCKS5 and HTTP
+CONNECT proxy on 127.0.0.1:1088 and a control socket on UDP 127.0.0.1:1089, all in one sock_poll
+loop).
+
+## C library support (380 to 399)
+
+Used by the C library ([C programs](dev/c-programs.md)); the range 380 to 399 is reserved for
+such calls. No capability is needed.
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 380 | `set_fs_base` | RDI = address | 0, or -3 if the address is not in user space. Sets IA32_FS_BASE of the calling process; the scheduler loads it on every switch to the process. It starts as 0 |
+| 381 | `clock_real_ns` | none | Unix time in nanoseconds (wall clock, same source as `date`) |
+
+Start-up: besides `AT_PAGESZ` and `AT_ENTRY`, the auxiliary vector has `AT_PHDR`, `AT_PHENT` and
+`AT_PHNUM` when the program headers lie inside a loaded segment (the linker script
+`libc/oos.ld` puts them there; `user/link.ld` does not, then the three entries are absent).
+Without them the C library does not find the thread-local segment (`PT_TLS`).

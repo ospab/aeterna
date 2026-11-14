@@ -4,6 +4,7 @@
 //! hit-tests.  Positions are in content coordinates (origin at the top left of
 //! the page, y grows down); the widget applies the scroll offset.
 
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -34,6 +35,15 @@ pub struct PageBox {
     pub radius: i32,
 }
 
+/// A bitmap (premultiplied 0xAARRGGBB, `w * h` pixels) shown scaled into `rect`.
+#[derive(Clone, Debug)]
+pub struct PageImage {
+    pub rect: Rect,
+    pub w: i32,
+    pub h: i32,
+    pub pixels: Rc<Vec<u32>>,
+}
+
 /// A clickable region. A click becomes `Action::Activated(page, id)`.
 #[derive(Clone, Copy, Debug)]
 pub struct PageHit {
@@ -46,6 +56,7 @@ pub struct PageHit {
 pub struct PageContent {
     pub boxes: Vec<PageBox>,
     pub runs: Vec<PageRun>,
+    pub images: Vec<PageImage>,
     pub hits: Vec<PageHit>,
     /// Total height of the content in pixels.
     pub height: i32,
@@ -75,6 +86,13 @@ pub fn paint(c: &mut Canvas, text: &mut TextEngine, content: &PageContent, view:
         if let Some(s) = b.stroke {
             if b.radius > 0 { c.stroke_round_rect(r, b.radius, 1, s); } else { c.stroke_rect(r, 1, s); }
         }
+    }
+    for im in &content.images {
+        if im.rect.bottom() < top || im.rect.y > bottom || im.w <= 0 || im.h <= 0 { continue; }
+        let dst = Rect::new(im.rect.x + ox, im.rect.y + oy, im.rect.w, im.rect.h);
+        let px = crate::surface::Pixels { data: &im.pixels, width: im.w, height: im.h, stride: im.w as usize };
+        let filter = if im.rect.w == im.w && im.rect.h == im.h { crate::canvas::Filter::Nearest } else { crate::canvas::Filter::Bilinear };
+        c.blit_scaled(&px, px.rect(), dst, filter);
     }
     if let Some(h) = hover.and_then(|i| content.hits.get(i)) {
         if h.cursor == CursorShape::Hand {

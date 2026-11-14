@@ -185,9 +185,21 @@ by kernel parameter:
 | `selftest=sched` | lock rules and tasks with their own descriptor tables (`core/selftest.rs`) |
 | `selftest=all` | all of them; groups can be combined: `selftest=ipc,mem` |
 
-Shell commands that test things from inside the running system: `ring3test`, `testmode` (shows
-the panic and fault screens without crashing), `verify_mem`, `verify_sched`, `verify_net`,
-`verify_audio`, `soundtest`, `bench`.
+Tests of the running system are in the `testbox` package (`tomato -S testbox`), not in the
+shell. It is a ring 3 program:
+
+```
+testbox list           test names
+testbox <test>         run one: ring3 mem fs kheap sched net audio netdiag bench [iters]
+testbox all            ring3, mem, fs, kheap, sched, bench
+```
+
+`ring3`, `mem`, `fs` and `bench` run entirely in ring 3 through `liboos`. `kheap`, `sched`,
+`net`, `audio` and `netdiag` need kernel internals, so testbox calls the hidden `selftest`
+syscall (360, arguments: test id, parameter). It runs the check in the kernel, prints the
+details to the console and returns 0 for pass, 1 for fail. Exit code of testbox is 0 only if
+all requested tests passed. `soundtest` stays in the shell: it is a user tool (driver status
+and a test tone).
 
 When you add a feature that a ring 3 program can reach, add a case to the self-tests or a small
 test program in `apps/` (see [Kernel hacking](kernel-hacking.md)).
