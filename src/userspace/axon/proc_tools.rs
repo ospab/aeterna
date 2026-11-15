@@ -161,7 +161,7 @@ pub fn cmd_kill(args: &str) {
         err("kill: invalid PID\n");
         return;
     }
-    if pid <= 1 {
+    if pid == 1 {
         err("kill: cannot kill kernel thread\n");
         return;
     }

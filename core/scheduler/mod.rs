@@ -567,8 +567,10 @@ pub fn signal_thread(slot: usize, signal: u32) {
     }
 }
 
+/// Send `signal` to `pid`. PID 0 is the boot/idle task that runs the console: killing it
+/// is allowed here (the shell's `kill 0`), PID 1 stays protected.
 pub fn signal_pid(pid: TaskId, signal: u32) -> bool {
-    if pid <= 1 {
+    if pid == 1 {
         return false;
     }
     let mut s = SCHED.lock();
