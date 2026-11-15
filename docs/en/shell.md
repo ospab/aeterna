@@ -20,7 +20,8 @@ inside the kernel. Programs installed from packages run as separate ring-3 proce
 Builtins: `cd`, `pwd`, `export`, `unset`, `set`, `env`, `alias`, `source`, `type`/`which`,
 `test`/`[`/`[[`, `read`, `eval`, `shift`, `echo`, `exit`.
 
-Not yet: background jobs (`&` runs in the foreground), here-documents, arrays. Pipeline stages run
+`&` after a program from a package (an ELF file) starts it in the background; a built-in command
+with `&` still runs in the foreground. Not yet: job control (`jobs`, `fg`), here-documents, arrays. Pipeline stages run
 one after another, not concurrently.
 
 ## Commands
@@ -34,7 +35,7 @@ one after another, not concurrently.
   `top`, `kill`, `dmesg`, `lspci`, `irqstat`, `shutdown`, `reboot`.
 - Disks: `lsblk`, `fdisk -l`, `mkfs`, `mount`, `fsck`, `snap`, `install`.
 - Network: `ip` (`ip a`, `ip link`, `ip r`), `ping`, `nslookup`, `curl`, `traceroute`,
-  `netstat`, `ntpdate`, `ostp`. See [Networking](networking.md).
+  `netstat`, `ntpdate`. See [Networking](networking.md); `ostp` is a package.
 - Apps: `grape` (text editor), `tomato` (packages), `doom`, `soundtest`, `vol`, `clip`.
 - Display: `display` (see below).
 
@@ -73,7 +74,7 @@ cannot run a command on its own.
 ```
 # clip                          print the host clipboard
 # clip set hello                copy text to the host clipboard
-# ostp import $(clip)           use the clipboard in a command
+# ostp sub add $(clip)          use the clipboard in a command
 ```
 
 The console also accepts input from the first serial port. In VMware add a serial port using a

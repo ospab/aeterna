@@ -26,7 +26,7 @@ binary with the boot sequence. There is no `[[bin]]` or `[lib]` section in `Carg
 | `mm/` | `physical/` (frames), `virtual/` (page tables), `heap.rs`, `numa/`, `usercopy.rs` |
 | `vfs/` | `mod.rs` (mounts, descriptor calls), `ramfs.rs`, `cow.rs`, `procfs.rs`, `aeternafs.rs`, `disk_sync.rs`, `persist.rs` |
 | `drivers/` | storage (`ata`, `ahci`, `nvme`, `virtio_blk`, `gpt`, `block`), `audio/`, `gpu/` (VMware SVGA, VMMouse, host clipboard), `registry.rs` |
-| `net/` | NIC drivers, Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS, SNTP, `tls/`, `ostp/` |
+| `net/` | NIC drivers, Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS, SNTP, `tls/` |
 | `userland/` | `grape` (editor), `tomato` (packages), `seed` (service table); compiled into the kernel |
 | `fs/aeternafs/` | AeternaFS v2 as a standalone `no_std` crate with host tests |
 | `gui/` | `oos-ui`, the widget toolkit and desktop session |

@@ -8,4 +8,4 @@ license.workspace = true
 [dependencies]
 liboos = { path = "../../user/liboos" }
 # The protocol and the client session, from the OSTP repository (branch oos-support).
-ostp-session = { git = "file:///D:/ospab-projects/ostp", branch = "oos-support", default-features = false }
+ostp-session = { git = "https://github.com/ospab/ostp.git", branch = "oos-support", default-features = false }

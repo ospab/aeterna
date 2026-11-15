@@ -69,40 +69,10 @@ The keys come from the CPU's RDRAND instruction (`getrandom`, syscall 353). With
 `connect` refuses (in QEMU use `-cpu max`). The handshake carries the time, and the server refuses
 a clock that is minutes off: set it with `ntpdate` if needed.
 
-### The built-in client
+The kernel has no OSTP client of its own. The one that older builds had (the built-in shell
+command `ostp` and operations 1-5, 7 and 8 of system call 280) is removed.
 
-Older builds have a client inside the kernel, the shell command `ostp` described below. Once the
-package is installed, `/usr/bin/ostp` is found first and the built-in one is no longer reached by
-that name.
-
-```
-# ostp import ostp://KEY@host:port          save a share link
-# ostp import https://host/sub/TOKEN        save a subscription (all its servers)
-# ostp sub                                  show the subscription: servers, traffic, refresh
-# ostp sub update                           refresh it
-# ostp list                                 saved servers; * marks the selected one
-# ostp use 2                                select another server (reconnects if connected)
-# ostp connect                              connect to the selected server
-# ostp status                               session state, transport, counters
-# ostp ping -c 3                            ping through the tunnel
-# ostp dns example.com                      DNS through the tunnel
-# ostp get example.com /                    HTTP request relayed through the server
-# ostp close                                disconnect
-# ostp check                                validate the saved configuration
-# ostp gk -n 2                              generate access keys
-```
-
-The configuration is stored in `/etc/ostp/config.json`. On an installed system it survives a
-reboot once it has been written to disk (`sync`, or automatically after a few seconds).
-
-Transports: UDP and UoT (UDP over TCP). Links that require TLS are reported as unsupported. While
-the console waits for input it keeps an established session alive with keepalives. If the session
-dies, the next `ostp` command reconnects.
-
-The handshake takes its random numbers from the CPU's RDRAND instruction. On a CPU without RDRAND
-`connect` refuses unless you pass `--weak-rng` (in QEMU use `-cpu max`).
-
-You do not have to type a long link by hand. In VMware use Ctrl+V or `ostp import $(clip)`, see
-[Shell and tools](shell.md).
+You do not have to type a long link by hand. In VMware use Ctrl+V or
+`ostp sub add $(clip)`, see [Shell and tools](shell.md).
 
 Not yet: routing all system traffic through the tunnel (a tunnel network interface).

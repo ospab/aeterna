@@ -27,7 +27,7 @@
 | `mm/` | `physical/` (страницы), `virtual/` (таблицы страниц), `heap.rs`, `numa/`, `usercopy.rs` |
 | `vfs/` | `mod.rs` (точки монтирования, вызовы дескрипторов), `ramfs.rs`, `cow.rs`, `procfs.rs`, `aeternafs.rs`, `disk_sync.rs`, `persist.rs` |
 | `drivers/` | хранилища (`ata`, `ahci`, `nvme`, `virtio_blk`, `gpt`, `block`), `audio/`, `gpu/` (VMware SVGA, VMMouse, буфер обмена хоста), `registry.rs` |
-| `net/` | драйверы сетевых карт, Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS, SNTP, `tls/`, `ostp/` |
+| `net/` | драйверы сетевых карт, Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS, SNTP, `tls/` |
 | `userland/` | `grape` (редактор), `tomato` (пакеты), `seed` (таблица служб); компилируются в ядро |
 | `fs/aeternafs/` | AeternaFS v2 как самостоятельный крейт `no_std` с тестами на хосте |
 | `gui/` | `oos-ui`, набор виджетов и сессия рабочего стола |
