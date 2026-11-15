@@ -10,17 +10,64 @@
 |---|---|
 | Библиотека | musl 1.2.5 (лицензия MIT), `libc.a` с `libm` внутри; заголовки musl |
 | Линковка | только статическая, без динамического загрузчика, без PIE, адрес загрузки 4 МиБ |
-| Слой ОС | `libc/overlay/src/oos/oos_syscall.c`: номера системных вызовов Linux, которые использует musl, переводятся в вызовы ospab.os |
+| Слой ОС | родной: каждый файл musl, делавший системный вызов, заменён кодом из `libc/overlay/`, который вызывает ядро ospab.os напрямую (`<oos/sys.h>`). Слоя вызовов Linux нет |
 | Стартовые файлы | `crt1.o`, `crti.o`, `crtn.o` из musl; аргументы, `environ`, TLS, конструкторы, `atexit`, `exit` |
 | Скрипт компоновщика | `libc/oos.ld` (ставится как `sysroot/lib/oos.ld`) |
 
 Почему musl: он маленький, написан для статической линковки, достаточно полный для CPython
 (POSIX stdio, заглушки locale, `printf` и `strtod` с long double, `qsort`, `regex`, `iconv`,
-`dirent`, `time`, математика), его лицензия (MIT) совместима с AGPL-3.0. Для порта нужен только
-слой, который переводит номера вызовов Linux в вызовы этого ядра, поэтому сама библиотека не
-меняется (заменены `syscall_arch.h` и два ассемблерных файла). relibc (Rust) требует сборки
-большого крейта на nightly и менее распространён; в picolibc и newlib нет `dirent`, `stat`,
-часовых поясов, `locale` и `iconv`, которые нужны CPython.
+`dirent`, `time`, математика), его лицензия (MIT) совместима с AGPL-3.0. Часть musl, не зависящая от
+ОС, используется как есть (строки, буферизация stdio, `printf`, `scanf`, `malloc`, математика,
+`qsort`, `regex`, форматирование времени, locale). Часть, говорящая с операционной системой, не от
+musl: файлы с системными вызовами Linux удалены (`libc/removed.txt`) и заменены файлами, которые
+используют вызовы ospab.os. relibc (Rust) требует сборки большого крейта на nightly и менее
+распространён; в picolibc и newlib нет `dirent`, `stat`, часовых поясов, `locale` и `iconv`, которые
+нужны CPython.
+
+## Как собирается библиотека
+
+```
+архив musl 1.2.5  ->  удалить файлы из libc/removed.txt  ->  наложить libc/overlay/  ->  make
+                                                                                    ->  scripts/check-libc.sh
+```
+
+| Путь (в `libc/overlay/`) | Что |
+|---|---|
+| `include/oos/sys.h` | `oos_syscall0` .. `oos_syscall5`: инструкция SYSCALL с соглашением ядра, номера вызовов (`OOS_SYS_*`), коды ошибок ядра (`OOS_E_*`) и `oos_ret()`, превращающая ошибку ядра в `errno`. Ставится как `<oos/sys.h>`; единственное место с этой инструкцией |
+| `src/internal/syscall.h` | Заменяет заголовок musl. В нём нет `__syscall`, `syscall_cp` и `SYS_xxx`, поэтому файл musl, который их ещё использует, не скомпилируется |
+| `arch/x86_64/bits/syscall.h.in` | Пустой. В `<sys/syscall.h>` нет номеров Linux |
+| `src/oos/oos_fs.c` | Файлы, каталоги, рабочий каталог, `stat`, `ioctl`, `fcntl`, `isatty`: `open`, `openat`, `close`, `read`, `write`, `readv`, `writev`, `pread`, `pwrite`, `lseek`, `fstat`, `fstatat`, `access`, `mkdir`, `unlink`, `rmdir`, `rename`, `remove`, `getcwd`, `chdir` и чтение каталогов под `readdir` |
+| `src/oos/oos_misc.c` | Время (`clock_gettime`, `nanosleep`), память (`mmap`, `munmap`, `mremap`, `brk`), `getrandom`, `_Exit`, `abort`, идентификаторы процесса, `uname`, `getrlimit`, сигналы (принимаются, не доставляются) |
+| `src/oos/oos_thread.c` | Один поток: `__set_thread_area` (вызов 380), мьютексы, условные переменные и барьеры без futex, `pthread_create` даёт `EAGAIN` |
+| `src/oos/oos_enosys.c` | Функции, которые ядро не умеет: `fork`, `exec*`, `pipe`, `dup`, `poll`, `select`, сокеты, `syscall()`, планирование, таймеры. Возвращают -1 с `errno` = `ENOSYS` |
+| `src/stdio`, `src/env`, `src/malloc`, `src/dirent`, `src/conf`, `src/time/__map_file.c` | Копии файлов musl, где строки с системными вызовами заменены на вызовы библиотеки или `oos_syscallN` |
+| `libc/removed.txt` | Удаляемые файлы musl. Каждый из них делал системный вызов Linux |
+
+`scripts/check-libc.sh` запускается в конце `scripts/build-libc.sh` и роняет сборку, если объект
+ссылается на старую прослойку, если объект вне `libc/overlay/` содержит инструкцию SYSCALL или если в
+`libc.a` есть неопределённый символ, который ничто не определяет.
+
+### Как добавить обёртку системного вызова
+
+1. Найдите вызов ядра в `core/syscall/mod.rs` и в [ABI системных вызовов](../syscall-abi.md). Если
+   номера нет в `include/oos/sys.h`, добавьте константу `OOS_SYS_*`.
+2. Напишите функцию в файле под `libc/overlay/src/oos/` (или добавьте в `oos_misc.c`):
+
+   ```c
+   #include <oos/sys.h>
+   int example(int arg)
+   {
+       return oos_ret(oos_syscall1(OOS_SYS_EXAMPLE, arg), EINVAL) < 0 ? -1 : 0;
+   }
+   ```
+
+   `oos_ret(r, e)` возвращает `r`, если он не отрицательный, иначе задаёт `errno` (по коду ядра или
+   `e`, если код не подошёл) и возвращает -1. Соглашение допускает до пяти аргументов.
+3. Если имя есть в `libc/overlay/src/oos/oos_enosys.c`, удалите заглушку. Если то же имя определяет
+   файл musl, добавьте его путь в `libc/removed.txt`. Для внутреннего имени musl (например
+   `__fstat`) определите его и сделайте `weak_alias` для публичного, как в `oos_fs.c`.
+4. Запустите `scripts/build-libc.sh`. Проверка покажет неопределённые или дважды определённые
+   символы.
 
 ## Сборка библиотеки
 
@@ -30,8 +77,8 @@
 scripts/build-libc.sh
 ```
 
-Скрипт скачивает `musl-1.2.5.tar.gz` в `third_party/`, проверяет sha256, распаковывает,
-накладывает `libc/overlay/` и собирает. Результат лежит в `sysroot/` (`include/`, `lib/`).
+Скрипт скачивает `musl-1.2.5.tar.gz` в `third_party/`, проверяет sha256, распаковывает, удаляет
+файлы из `libc/removed.txt`, накладывает `libc/overlay/`, собирает и запускает `scripts/check-libc.sh`. Результат лежит в `sysroot/` (`include/`, `lib/`).
 `third_party/` и `sysroot/` в git не попадают. `OOS_WORK=/tmp/musl-src` собирает в файловой системе
 Linux, это примерно втрое быстрее, чем на смонтированном диске Windows.
 
@@ -98,13 +145,16 @@ dest = "/usr/bin/c-hello"
 - Сигналы не доставляются. `sigprocmask`, `sigaltstack` и таймеры вроде `alarm` ничего не делают.
 - Сокеты: пока не подключены. В ядре они есть ([ABI системных вызовов](../syscall-abi.md),
   «Сокеты»); `socket`, `connect` и другие возвращают `ENOSYS`.
-- `dup`, `dup2`, `pipe`, `select`, `epoll`, `ftruncate`, `truncate`, `symlink`, `readlink`,
-  `link`, `chmod` (принимается, без действия), `utimes` (принимается, без действия).
-- `poll` считает все дескрипторы готовыми.
+- `dup`, `dup2`, `pipe`, `poll`, `select`, `epoll`, `ftruncate`, `truncate`, `symlink`, `readlink`,
+  `link`, `fchdir`, `statvfs`, `mknod`, таймеры (`setitimer`, `timer_create`), `clock_settime`,
+  вызовы планирования, очереди сообщений, псевдотерминалы. `chmod`, `chown`, `utimensat` и `fsync`
+  принимаются и ничего не делают.
 - `dlopen`: динамической загрузки нет.
 - Базы passwd и group, `getpwnam`, сетевые службы имён (`getaddrinfo`).
 - `brk` и `sbrk` не работают; `malloc` использует `mmap`. `mremap` не работает (`realloc`
   копирует).
+- `syscall()` возвращает `ENOSYS`; в `<sys/syscall.h>` нет номеров. Программа, которой нужен вызов
+  ядра, использует `<oos/sys.h>`.
 
 Отличия от Unix, которые заметят программы:
 
@@ -116,8 +166,8 @@ dest = "/usr/bin/c-hello"
 - Ядро сообщает почти обо всех сбоях с файлами одной ошибкой (-1). Библиотека выбирает `ENOENT`,
   `EEXIST`, `EISDIR`, `ENOTDIR`, `ENOTEMPTY`, `EACCES` или `EBADF` по тому, что проверила первым.
 - `clock()` считает от загрузки системы, а не от старта программы.
-- `getrandom` берёт байты из счётчика тактов и часов: годится для затравки хэшей, не для ключей.
-  `/dev/urandom` нет.
+- `getrandom` вызывает вызов ядра 353 (RDRAND). На процессоре без RDRAND он даёт `ENOTSUP` (QEMU
+  нужен `-cpu max`). `/dev/urandom` нет.
 - Стек 64 КиБ (`getrlimit(RLIMIT_STACK)` отвечает 60 КиБ). Не кладите на него большие массивы.
 - Файлы в слое RAM попадают на диск с задержкой; `fsync` ничего не делает.
 - Пути не длиннее 255 символов.
@@ -149,8 +199,9 @@ dest = "/usr/bin/c-hello"
 
 | Путь | Что |
 |---|---|
-| `libc/overlay/` | Файлы, накладываемые на дерево musl: `syscall_arch.h`, `src/oos/oos_syscall.c`, `src/oos/oos_cp.c` |
+| `libc/overlay/` | Файлы, накладываемые на дерево musl (см. «Как собирается библиотека») |
+| `libc/removed.txt` | Файлы musl, удаляемые перед сборкой |
 | `libc/oos.ld` | Скрипт компоновщика |
-| `scripts/build-libc.sh`, `scripts/oos-cc`, `scripts/build-lua.sh` | Сборка библиотеки, компиляция, сборка Lua |
+| `scripts/build-libc.sh`, `scripts/check-libc.sh`, `scripts/oos-cc`, `scripts/build-lua.sh` | Сборка библиотеки, её проверка, компиляция, сборка Lua |
 | `apps/c-examples/` | Примеры программ и `build.sh` |
 | `third_party/`, `sysroot/` | Скачанные исходники и результат сборки, не в git |

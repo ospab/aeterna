@@ -5,10 +5,16 @@
 #   scripts/build-libc.sh            run in WSL/Linux; needs clang, ar, make, tar, curl (or curl.exe)
 #
 # Upstream: musl 1.2.5 (MIT), tarball sha256 pinned below. It is fetched into third_party/ and
-# unpacked fresh into third_party/musl-src on every run, then libc/overlay/ is copied over it:
-#   arch/x86_64/syscall_arch.h   Linux system call numbers go to __oos_syscall, not to SYSCALL
-#   src/oos/oos_syscall.c        the operating system layer (docs/en/dev/c-programs.md)
-#   src/oos/oos_cp.c             replaces syscall_cp.s and __set_thread_area.s
+# unpacked fresh into third_party/musl-src on every run. Then:
+#   1. every file listed in libc/removed.txt is deleted (the musl files that issue Linux system
+#      calls: file, process, memory, thread, signal and Linux-only code);
+#   2. libc/overlay/ is copied over the tree: <oos/sys.h> (the raw ospab.os system calls, the only
+#      place with the SYSCALL instruction), src/internal/syscall.h (no __syscall, no SYS_xxx),
+#      src/oos/*.c (the native replacements and the ENOSYS stubs) and in-place edited copies of
+#      a few musl files (stdio, env, malloc, dirent, conf, time/__map_file.c);
+#   3. musl is built, and scripts/check-libc.sh verifies that nothing of the Linux layer is left.
+# There is no Linux system call translation: the library calls the ospab.os kernel directly
+# (docs/en/dev/c-programs.md).
 # Output (ignored by git): sysroot/include, sysroot/lib/{libc.a,crt1.o,crti.o,crtn.o,oos.ld}.
 # Env: CC (default clang), OOS_JOBS, MUSL_TARBALL (path to a local musl-1.2.5.tar.gz).
 set -e
@@ -37,9 +43,18 @@ rm -rf "$SRC"
 mkdir -p "$SRC"
 tar xzf "$TARBALL" -C "$SRC" --strip-components=1
 
+echo "[libc] removing the files of libc/removed.txt"
+nrem=0
+while read -r f; do
+    case "$f" in ''|'#'*) continue ;; esac
+    [ -e "$SRC/$f" ] || { echo "libc/removed.txt: $f not in the musl tree" >&2; exit 1; }
+    rm -f "$SRC/$f"
+    nrem=$((nrem + 1))
+done < "$ROOT/libc/removed.txt"
+echo "[libc] removed $nrem musl files"
+
 echo "[libc] applying libc/overlay"
 cp -r "$ROOT/libc/overlay/." "$SRC/"
-rm -f "$SRC/src/thread/x86_64/syscall_cp.s" "$SRC/src/thread/x86_64/__set_thread_area.s"
 
 echo "[libc] configure + make ($CC)"
 cd "$SRC"
@@ -47,6 +62,8 @@ cd "$SRC"
     CC="$CC" AR="${AR:-ar}" RANLIB="${RANLIB:-ranlib}" CFLAGS="-O2 -fno-pic -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables" \
     >/dev/null
 make -j"$JOBS" >/dev/null
+echo "[libc] checking the result"
+bash "$ROOT/scripts/check-libc.sh" "$SRC" "$ROOT/libc/overlay"
 rm -rf "$SYSROOT"
 make install >/dev/null
 cp "$ROOT/libc/oos.ld" "$SYSROOT/lib/oos.ld"

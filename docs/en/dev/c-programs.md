@@ -10,16 +10,62 @@ package. This page tells how to build, what the library supports and what it doe
 |---|---|
 | Library | musl 1.2.5 (MIT license), `libc.a` with `libm` inside; headers are musl's |
 | Link | static only, no dynamic loader, no PIE, load address 4 MiB |
-| OS layer | `libc/overlay/src/oos/oos_syscall.c`: musl's Linux system call numbers are translated into ospab.os calls |
+| OS layer | native: every musl file that made a system call is replaced by code under `libc/overlay/` that calls the ospab.os kernel directly (`<oos/sys.h>`). There is no Linux system call layer |
 | Start files | `crt1.o`, `crti.o`, `crtn.o` from musl; arguments, `environ`, TLS, constructors, `atexit`, `exit` |
 | Linker script | `libc/oos.ld` (installed as `sysroot/lib/oos.ld`) |
 
 Why musl: it is small, written for static linking, complete enough for CPython (POSIX stdio, locale
 stubs, `printf` and `strtod` with long double, `qsort`, `regex`, `iconv`, `dirent`, `time`, math), and its
-license (MIT) is compatible with AGPL-3.0. A port needs only the layer that turns Linux system call
-numbers into the calls of this kernel, so the library itself stays unmodified (`syscall_arch.h` and
-two assembly files are replaced). relibc (Rust) needs a nightly build of a large crate and has fewer
-users; picolibc and newlib lack `dirent`, `stat`, `time zones`, `locale` and `iconv` that CPython needs.
+license (MIT) is compatible with AGPL-3.0. The OS-independent part of musl is used as it is (string,
+stdio buffering, `printf`, `scanf`, `malloc`, math, `qsort`, `regex`, time formatting, locale). The
+part that talks to the operating system is not musl's: the files that issue Linux system calls
+are deleted (`libc/removed.txt`) and replaced by files that use the ospab.os calls. relibc (Rust)
+needs a nightly build of a large crate and has fewer users; picolibc and newlib lack `dirent`, `stat`,
+`time zones`, `locale` and `iconv` that CPython needs.
+
+## How the library is built
+
+```
+musl 1.2.5 tarball  ->  delete the files in libc/removed.txt  ->  copy libc/overlay/ over it  ->  make
+                                                                                     ->  scripts/check-libc.sh
+```
+
+| Path (under `libc/overlay/`) | What |
+|---|---|
+| `include/oos/sys.h` | `oos_syscall0` to `oos_syscall5`: the SYSCALL instruction with the kernel's convention, the call numbers (`OOS_SYS_*`), the kernel error codes (`OOS_E_*`), and `oos_ret()`, which turns a kernel error into `errno`. Installed as `<oos/sys.h>`; the only place with the instruction |
+| `src/internal/syscall.h` | Replaces musl's header. It has no `__syscall`, `syscall_cp` or `SYS_xxx`, so a musl file that still used them would not compile |
+| `arch/x86_64/bits/syscall.h.in` | Empty. `<sys/syscall.h>` has no Linux numbers |
+| `src/oos/oos_fs.c` | Files, directories, working directory, `stat`, `ioctl`, `fcntl`, `isatty`: `open`, `openat`, `close`, `read`, `write`, `readv`, `writev`, `pread`, `pwrite`, `lseek`, `fstat`, `fstatat`, `access`, `mkdir`, `unlink`, `rmdir`, `rename`, `remove`, `getcwd`, `chdir` and the directory reading behind `readdir` |
+| `src/oos/oos_misc.c` | Time (`clock_gettime`, `nanosleep`), memory (`mmap`, `munmap`, `mremap`, `brk`), `getrandom`, `_Exit`, `abort`, process identity, `uname`, `getrlimit`, signals (accepted, never delivered) |
+| `src/oos/oos_thread.c` | One thread: `__set_thread_area` (call 380), mutexes, condition variables and barriers without futex, `pthread_create` fails with `EAGAIN` |
+| `src/oos/oos_enosys.c` | Functions the kernel cannot do: `fork`, `exec*`, `pipe`, `dup`, `poll`, `select`, sockets, `syscall()`, scheduling, timers. They return -1 with `errno` = `ENOSYS` |
+| `src/stdio`, `src/env`, `src/malloc`, `src/dirent`, `src/conf`, `src/time/__map_file.c` | Copies of musl files with the system call lines changed to library calls or to `oos_syscallN` |
+| `libc/removed.txt` | The musl files that are deleted. Every file in it made a Linux system call |
+
+`scripts/check-libc.sh` runs at the end of `scripts/build-libc.sh` and fails the build if an object
+refers to the old shim, if an object outside `libc/overlay/` contains a SYSCALL instruction, or if
+`libc.a` has an undefined symbol that nothing defines.
+
+### Add a system call wrapper
+
+1. Find the kernel call in `core/syscall/mod.rs` and [System call ABI](../syscall-abi.md). If the
+   number is not in `include/oos/sys.h`, add an `OOS_SYS_*` constant.
+2. Write the function in a file under `libc/overlay/src/oos/` (or add it to `oos_misc.c`):
+
+   ```c
+   #include <oos/sys.h>
+   int example(int arg)
+   {
+       return oos_ret(oos_syscall1(OOS_SYS_EXAMPLE, arg), EINVAL) < 0 ? -1 : 0;
+   }
+   ```
+
+   `oos_ret(r, e)` returns `r` when it is not negative, otherwise sets `errno` (from the kernel code,
+   or `e` when no code fits) and returns -1. The convention allows up to five arguments.
+3. If the name exists in `libc/overlay/src/oos/oos_enosys.c`, delete the stub there. If a musl
+   file defines the same name, add its path to `libc/removed.txt`. For a musl internal name (such as
+   `__fstat`) define that name and `weak_alias` the public one, as `oos_fs.c` does.
+4. Run `scripts/build-libc.sh`. The check tells if something is undefined or defined twice.
 
 ## Build the library
 
@@ -29,8 +75,8 @@ In WSL or Linux (needs `clang`, `lld`, `ar`, `make`, `tar`, `curl`):
 scripts/build-libc.sh
 ```
 
-The script fetches `musl-1.2.5.tar.gz` into `third_party/`, checks its sha256, unpacks it, copies
-`libc/overlay/` over it and builds. The result is in `sysroot/` (`include/`, `lib/`). `third_party/`
+The script fetches `musl-1.2.5.tar.gz` into `third_party/`, checks its sha256, unpacks it, deletes the
+files of `libc/removed.txt`, copies `libc/overlay/` over it, builds and runs `scripts/check-libc.sh`. The result is in `sysroot/` (`include/`, `lib/`). `third_party/`
 and `sysroot/` are ignored by git. `OOS_WORK=/tmp/musl-src` builds in the Linux file system, which
 is about three times faster than on a mounted Windows drive.
 
@@ -96,12 +142,15 @@ These return -1 with `errno` = `ENOSYS` (or do nothing, where noted):
 - Signals are not delivered. `sigprocmask`, `sigaltstack` and `alarm`-style timers do nothing.
 - Sockets: not mapped yet. The kernel has them ([System call ABI](../syscall-abi.md), "Sockets");
   `socket`, `connect` and so on return `ENOSYS`.
-- `dup`, `dup2`, `pipe`, `select`, `epoll`, `ftruncate`, `truncate`, `symlink`, `readlink`,
-  `link`, `chmod` (accepted, no effect), `utimes` (accepted, no effect).
-- `poll` reports every descriptor ready.
+- `dup`, `dup2`, `pipe`, `poll`, `select`, `epoll`, `ftruncate`, `truncate`, `symlink`, `readlink`,
+  `link`, `fchdir`, `statvfs`, `mknod`, timers (`setitimer`, `timer_create`), `clock_settime`,
+  scheduling calls, message queues, pseudo terminals. `chmod`, `chown`, `utimensat` and `fsync`
+  are accepted and have no effect.
 - `dlopen`: no dynamic loading.
 - Passwd and group databases, `getpwnam`, networking name services (`getaddrinfo`).
 - `brk` and `sbrk` fail; `malloc` uses `mmap`. `mremap` fails (`realloc` copies).
+- `syscall()` fails with `ENOSYS`; `<sys/syscall.h>` has no numbers. A program that wants a
+  kernel call uses `<oos/sys.h>`.
 
 Differences from Unix that programs notice:
 
@@ -113,8 +162,8 @@ Differences from Unix that programs notice:
 - The kernel reports one error (-1) for most file failures. The library chooses `ENOENT`,
   `EEXIST`, `EISDIR`, `ENOTDIR`, `ENOTEMPTY`, `EACCES` or `EBADF` from what it checked first.
 - `clock()` counts from boot, not from the start of the program.
-- `getrandom` takes its bytes from the time stamp counter and the clock: good for hash seeds, not
-  for keys. There is no `/dev/urandom`.
+- `getrandom` calls kernel call 353 (RDRAND). It fails with `ENOTSUP` on a CPU without RDRAND
+  (QEMU needs `-cpu max`). There is no `/dev/urandom`.
 - The stack is 64 KiB (`getrlimit(RLIMIT_STACK)` says 60 KiB). Do not put big arrays on it.
 - Files written to the RAM layer reach the disk with a delay; `fsync` does nothing.
 - Paths are at most 255 characters.
@@ -146,8 +195,9 @@ Run it in WSL after `scripts/build-libc.sh`. The standard library works except `
 
 | Path | What |
 |---|---|
-| `libc/overlay/` | Files copied over the musl tree: `syscall_arch.h`, `src/oos/oos_syscall.c`, `src/oos/oos_cp.c` |
+| `libc/overlay/` | Files copied over the musl tree (see "How the library is built") |
+| `libc/removed.txt` | musl files that are deleted before the build |
 | `libc/oos.ld` | Linker script |
-| `scripts/build-libc.sh`, `scripts/oos-cc`, `scripts/build-lua.sh` | Build the library, compile, build Lua |
+| `scripts/build-libc.sh`, `scripts/check-libc.sh`, `scripts/oos-cc`, `scripts/build-lua.sh` | Build the library, check it, compile, build Lua |
 | `apps/c-examples/` | Example programs and `build.sh` |
 | `third_party/`, `sysroot/` | Downloaded sources and build output, not in git |
