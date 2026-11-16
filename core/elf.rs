@@ -10,8 +10,8 @@ address space and hands it to the scheduler as a ring-3 task:
     mapped with the segment's permissions (writable only if PF_W, no-execute
     unless PF_X when the CPU supports NX); `.bss` is the zeroed tail;
   * a user stack is mapped below USER_STACK_TOP and filled with the System V
-    start-up layout: argc, argv[], NULL, envp[] (empty), NULL, auxv (AT_PAGESZ,
-    AT_ENTRY, AT_NULL), with the argument strings above it.
+    start-up layout: argc, argv[], NULL, envp[], NULL, auxv (AT_PAGESZ, AT_ENTRY,
+    AT_NULL), with the environment and argument strings above it.
 
 All frames are mapped with FLAG_OWNED, so the address space frees them on exit.
 */
@@ -219,7 +219,7 @@ fn phdr_aux(image: &[u8], segs: &[Segment]) -> Vec<u64> {
     Vec::new()
 }
 
-fn build_stack(cr3: u64, entry: u64, args: &[&str], phdr: &[u64]) -> Result<u64, ElfError> {
+fn build_stack(cr3: u64, entry: u64, args: &[&str], envp: &[&str], phdr: &[u64]) -> Result<u64, ElfError> {
     let bottom = USER_STACK_TOP - USER_STACK_PAGES * PAGE;
     let mut frames = Vec::with_capacity(USER_STACK_PAGES as usize);
     let flags = vmm::FLAG_USER | vmm::FLAG_WRITABLE | vmm::FLAG_OWNED | vmm::nx_flag();
@@ -242,26 +242,34 @@ fn build_stack(cr3: u64, entry: u64, args: &[&str], phdr: &[u64]) -> Result<u64,
         }
     };
 
-    // Strings first, at the very top.
+    // Strings first, at the very top: the environment, then the arguments.
     let mut sp = USER_STACK_TOP;
-    let mut argv_ptrs = Vec::with_capacity(args.len());
-    for a in args {
-        let need = a.len() as u64 + 1;
-        if sp - need < bottom + PAGE {
+    let push_str = |s: &str, sp: &mut u64| -> Result<u64, ElfError> {
+        let need = s.len() as u64 + 1;
+        if *sp - need < bottom + PAGE {
             return Err(ElfError::TooManyArgs);
         }
-        sp -= need;
-        write(sp, a.as_bytes());
-        write(sp + a.len() as u64, &[0]);
-        argv_ptrs.push(sp);
+        *sp -= need;
+        write(*sp, s.as_bytes());
+        write(*sp + s.len() as u64, &[0]);
+        Ok(*sp)
+    };
+    let mut envp_ptrs = Vec::with_capacity(envp.len());
+    for e in envp {
+        envp_ptrs.push(push_str(e, &mut sp)?);
+    }
+    let mut argv_ptrs = Vec::with_capacity(args.len());
+    for a in args {
+        argv_ptrs.push(push_str(a, &mut sp)?);
     }
 
-    // Then the vector: argc, argv..., NULL, (envp) NULL, auxv pairs. 16-byte aligned at argc.
+    // Then the vector: argc, argv..., NULL, envp..., NULL, auxv pairs. 16-byte aligned at argc.
     let mut words: Vec<u64> = Vec::new();
     words.push(args.len() as u64);
     words.extend_from_slice(&argv_ptrs);
     words.push(0); // argv terminator
-    words.push(0); // empty envp
+    words.extend_from_slice(&envp_ptrs);
+    words.push(0); // envp terminator
     words.extend_from_slice(&[AT_PAGESZ, PAGE, AT_ENTRY, entry]);
     words.extend_from_slice(phdr);
     words.extend_from_slice(&[AT_NULL, 0]);
@@ -295,6 +303,28 @@ pub fn spawn_with_handles(
     capabilities: Vec<crate::core::scheduler::Capability>,
     handles: &[(crate::core::object::ObjId, u32)],
 ) -> Result<u32, ElfError> {
+    spawn_ex(SpawnOpts { name, image, args, envp: &[], caps: capabilities, handles, fds: None, ppid: None })
+}
+
+/// Everything `spawn_ex` can be told about the new process.
+pub struct SpawnOpts<'a> {
+    pub name: &'a str,
+    pub image: &'a [u8],
+    pub args: &'a [&'a str],
+    /// Environment strings ("NAME=value").
+    pub envp: &'a [&'a str],
+    pub caps: Vec<crate::core::scheduler::Capability>,
+    /// Bootstrap handles, as in [`spawn_with_handles`].
+    pub handles: &'a [(crate::core::object::ObjId, u32)],
+    /// The descriptor table of the new process. None: the console on 0, 1 and 2.
+    pub fds: Option<crate::core::fd::FdTable>,
+    /// Parent process (recorded in core/proc.rs so it can `wait`); None: no parent.
+    pub ppid: Option<u32>,
+}
+
+/// Load `opts.image` into a new address space and spawn it as a ring-3 task.
+pub fn spawn_ex(opts: SpawnOpts) -> Result<u32, ElfError> {
+    let SpawnOpts { name, image, args, envp, caps: capabilities, handles, fds, ppid } = opts;
     let (entry, segs) = parse(image)?;
     let cr3 = vmm::create_address_space().ok_or(ElfError::OutOfMemory)?;
     // Once the task exists the scheduler owns the address space (it frees it on reaping).
@@ -304,21 +334,29 @@ pub fn spawn_with_handles(
         for s in &segs {
             load_segment(cr3, image, s)?;
         }
-        let rsp = build_stack(cr3, entry, args, &phdr_aux(image, &segs))?;
+        let rsp = build_stack(cr3, entry, args, envp, &phdr_aux(image, &segs))?;
         vmm::sync_kernel_mappings(cr3);
-        // The task becomes runnable inside spawn_user_task: install its handles before the
-        // next timer tick can start it.
+        // The task becomes runnable inside spawn_user_task_fds (with its descriptors): install
+        // its handles and the parent link before the next timer tick can start it.
+        let fds = fds.unwrap_or_else(crate::core::fd::FdTable::with_console);
         crate::core::scheduler::without_interrupts(|| {
-            let pid = crate::core::scheduler::spawn_user_task(
+            let pid = crate::core::scheduler::spawn_user_task_fds(
                 name,
                 crate::core::scheduler::Priority::Normal,
                 cr3,
                 entry,
                 rsp,
                 capabilities,
+                fds,
             )
             .ok_or(ElfError::SpawnFailed)?;
             task_owns_cr3.set(true);
+            if let Some(pp) = ppid {
+                if !crate::core::proc::register(pid, pp) {
+                    crate::core::scheduler::exit_pid(pid);
+                    return Err(ElfError::SpawnFailed);
+                }
+            }
             for &(obj, rights) in handles {
                 if crate::core::object::kernel_install(pid, obj, rights).is_none() {
                     crate::core::scheduler::exit_pid(pid);

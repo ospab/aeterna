@@ -238,6 +238,7 @@ static long do_open(int dirfd, const char *path, int flags)
 		if (flags & O_APPEND) mode += 4;
 	}
 	if (mode == 1 && (flags & O_APPEND)) mode = 5;
+	if (flags & O_CLOEXEC) mode |= OOS_OPEN_CLOEXEC;
 	r = oos_syscall3(OOS_SYS_OPEN, (long)abs, strlen(abs), mode);
 	if (r < 0) return -EACCES;
 	return r;
@@ -267,7 +268,6 @@ int close(int fd)
 		dirs[i].used = 0;
 		return 0;
 	}
-	if (fd >= 0 && fd < 3) return 0;
 	return oos_ret(oos_syscall1(OOS_SYS_CLOSE, fd), EBADF) < 0 ? -1 : 0;
 }
 
@@ -318,9 +318,10 @@ off_t __lseek(int fd, off_t off, int whence)
 		errno = EINVAL;
 		return -1;
 	}
-	if (fd >= 0 && fd < 3) { errno = ESPIPE; return -1; }
 	long r = oos_syscall3(OOS_SYS_SEEK, fd, off, whence);
 	if (r == -OOS_E_INVALID_ARGUMENT) { errno = EINVAL; return -1; }
+	/* the console and pipes cannot seek */
+	if (r == -OOS_E_NOT_SUPPORTED) { errno = ESPIPE; return -1; }
 	return oos_ret(r, EBADF);
 }
 weak_alias(__lseek, lseek);
@@ -328,7 +329,7 @@ weak_alias(__lseek, lseek);
 /* pread and pwrite move the file offset and restore it: one process, one thread. */
 static ssize_t pio(int fd, void *buf, size_t n, off_t off, int wr)
 {
-	if (__oos_is_dirfd(fd) || (fd >= 0 && fd < 3)) { errno = ESPIPE; return -1; }
+	if (__oos_is_dirfd(fd)) { errno = ESPIPE; return -1; }
 	off_t cur = __lseek(fd, 0, SEEK_CUR);
 	if (cur < 0) return -1;
 	if (__lseek(fd, off, SEEK_SET) < 0) return -1;
@@ -382,11 +383,13 @@ static void fill_stat(struct stat *st, int kind, unsigned long long size)
 int __fstat(int fd, struct stat *st)
 {
 	if (__oos_is_dirfd(fd)) { fill_stat(st, K_STAT_DIR, 0); return 0; }
-	if (fd >= 0 && fd < 3) {
+	long kind = __oos_fdkind(fd);
+	if (kind < 0) { errno = EBADF; return -1; }
+	if (kind != OOS_KIND_FILE) {
 		memset(st, 0, sizeof *st);
-		st->st_mode = S_IFCHR | 0620;
+		st->st_mode = (kind == OOS_KIND_CONSOLE ? S_IFCHR | 0620 : S_IFIFO | 0600);
 		st->st_nlink = 1;
-		st->st_blksize = 1024;
+		st->st_blksize = kind == OOS_KIND_CONSOLE ? 1024 : 4096;
 		return 0;
 	}
 	long cur = oos_syscall3(OOS_SYS_SEEK, fd, 0, 1);
@@ -514,10 +517,20 @@ mode_t umask(mode_t m) { return 022; }
 
 /* ---- terminal ---- */
 
+/* What a descriptor is (OOS_KIND_*), or -1 for a descriptor that is not open. Directory
+ * descriptors (kept by this library) count as files. */
+long __oos_fdkind(int fd)
+{
+	if (__oos_is_dirfd(fd)) return OOS_KIND_FILE;
+	long r = oos_syscall3(OOS_SYS_FCNTL, fd, OOS_F_KIND, 0);
+	return r < 0 ? -1 : r;
+}
+
 int isatty(int fd)
 {
-	if (fd >= 0 && fd < 3) return 1;
-	errno = ENOTTY;
+	long k = __oos_fdkind(fd);
+	if (k == OOS_KIND_CONSOLE) return 1;
+	errno = k < 0 ? EBADF : ENOTTY;
 	return 0;
 }
 
@@ -528,7 +541,7 @@ int ioctl(int fd, int req, ...)
 	va_start(ap, req);
 	arg = va_arg(ap, void *);
 	va_end(ap);
-	if (fd >= 0 && fd < 3) {
+	if (__oos_fdkind(fd) == OOS_KIND_CONSOLE) {
 		if ((unsigned)req == TIOCGWINSZ) {
 			struct winsize *w = arg;
 			w->ws_row = 25; w->ws_col = 80; w->ws_xpixel = w->ws_ypixel = 0;
@@ -540,12 +553,31 @@ int ioctl(int fd, int req, ...)
 	return -1;
 }
 
+/* The kernel has the descriptor table (docs/en/syscall-abi.md): duplicates, close-on-exec and
+ * the non-blocking flag are real. Directory descriptors are the library's own and only
+ * accept the flag calls. */
 int fcntl(int fd, int cmd, ...)
 {
+	va_list ap;
+	long arg;
+	va_start(ap, cmd);
+	arg = va_arg(ap, long);
+	va_end(ap);
 	switch (cmd) {
-	case F_GETFD: case F_SETFD: case F_SETFL: return 0;
-	case F_GETFL: return O_RDWR;
+	case F_DUPFD:
+	case F_DUPFD_CLOEXEC:
+	case F_GETFD:
+	case F_SETFD:
+	case F_GETFL:
+	case F_SETFL:
+		if (__oos_is_dirfd(fd)) {
+			if (cmd == F_GETFL) return O_RDONLY | O_DIRECTORY;
+			if (cmd == F_GETFD || cmd == F_SETFL || cmd == F_SETFD) return 0;
+			errno = EINVAL;
+			return -1;
+		}
+		return oos_ret(oos_syscall3(OOS_SYS_FCNTL, fd, cmd, arg), EINVAL);
 	}
-	errno = ENOSYS;
+	errno = EINVAL;
 	return -1;
 }

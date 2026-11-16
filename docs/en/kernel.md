@@ -38,6 +38,8 @@ under the `NET_BUSY` rule described below.
 | Rank | Lock | Protects |
 |---|---|---|
 | 5 | OBJ | kernel objects and handle tables |
+| 6 | PIPE | one pipe's buffer and wait lists (`core/pipe.rs`; the number is set in that file) |
+| 7 | PROC | parent, child and exit-status table (`core/proc.rs`; set in that file) |
 | 10 | SCHED | task table, per-task file descriptor table |
 | 15 | VFS | mount table, disk-sync state |
 | 20 | DEV | state shared with interrupt handlers: keyboard paste ring, console stdin, ARP and DNS caches, UDP mailboxes |
@@ -82,6 +84,18 @@ task control block, which closes every descriptor.
 
 `SCHED` is held only while the table is read or changed. Never call into the VFS or the
 allocator of another subsystem from inside `with_current_fds`.
+
+Descriptors (`core/fd.rs`) point to reference-counted open-file objects. The last reference to
+a pipe end closes the pipe end, which takes the pipe lock and wakes tasks (SCHED), so an object
+must never be dropped inside `with_current_fds`: `close`, `dup_to` and `close_from` return the
+removed entries and the caller drops them after the closure. A system call that sleeps (pipe
+read or write) must not keep an `Arc` on its stack, because a task killed while it sleeps never
+runs its destructors; `fs::current_ofd_ref` borrows the object from the task's table instead
+(`OfdRef`).
+
+The scheduler calls `proc::task_reaped(pid)` from `teardown` after it has dropped the dead task's
+descriptors. That turns the child into a zombie for its parent, adopts its children and wakes
+the parent if it sleeps in `wait`.
 
 ## Interrupts
 

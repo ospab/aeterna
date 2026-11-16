@@ -193,7 +193,7 @@ _Noreturn void abort(void)
 }
 
 pid_t getpid(void) { return oos_syscall0(OOS_SYS_GETPID); }
-pid_t getppid(void) { return 1; }
+pid_t getppid(void) { return oos_syscall0(OOS_SYS_GETPPID); }
 uid_t getuid(void) { return 0; }
 uid_t geteuid(void) { return 0; }
 gid_t getgid(void) { return 0; }

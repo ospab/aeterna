@@ -22,6 +22,7 @@ pub mod libc;
 pub mod net;
 pub mod objects;
 pub mod ostp;
+pub mod process;
 pub mod screen;
 
 /// Syscall numbers for AETERNA microkernel
@@ -132,6 +133,10 @@ pub enum SyscallError {
     TableFull = -14,
     /// Timed out
     Timeout = -15,
+    /// A non-blocking call could not proceed (empty or full pipe)
+    WouldBlock = -16,
+    /// The caller has no child (or no such child) to wait for
+    NoChild = -17,
 }
 
 impl From<crate::mm::usercopy::UserCopyError> for SyscallError {
@@ -270,6 +275,14 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (299, |a| drv::netdrv_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
     // System monitor (docs/en/sysmon.md)
     (300, |a| proc_signal(a.arg1, a.arg2)),
+    // Pipes, descriptors, processes (docs/en/syscall-abi.md, "Processes and descriptors")
+    (400, |a| process::pipe(a.arg1, a.arg2)),
+    (401, |a| process::dup(a.arg1)),
+    (402, |a| process::dup3(a.arg1, a.arg2, a.arg3)),
+    (403, |a| process::fcntl(a.arg1, a.arg2, a.arg3)),
+    (404, |a| process::spawn(a.arg1)),
+    (405, |a| process::wait(a.arg1, a.arg2, a.arg3)),
+    (406, |_| process::getppid()),
     // C library support (docs/en/dev/c-programs.md)
     (380, |a| libc::set_fs_base(a.arg1)),
     (381, |_| libc::clock_real_ns()),
@@ -469,6 +482,8 @@ fn syscall_exit(code: u64) -> i64 {
     crate::arch::x86_64::serial::write_str("[SYSCALL] exit(");
     serial_dec(code);
     crate::arch::x86_64::serial::write_str(")\r\n");
+    // exit(-1) must not look like "killed by the kernel" (EXIT_KILLED is -1) to wait().
+    let code = if code as i64 == crate::core::scheduler::EXIT_KILLED { 255 } else { code };
     crate::core::scheduler::exit_current(code);
 
     // We arrived here via the SYSCALL instruction, so `syscall_entry_stub`
@@ -522,10 +537,112 @@ pub fn set_console_stdout(on: bool) {
     CONSOLE_STDOUT.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// The open-file object behind descriptor `fd` of the calling process.
+/// Borrowed, see `fs::OfdRef`: safe to keep across a sleep.
+fn current_ofd(fd: u64) -> Option<crate::fs::OfdRef> {
+    if fd >= crate::core::fd::MAX_FDS as u64 {
+        return None;
+    }
+    crate::fs::current_ofd_ref(fd as usize)
+}
+
+/// Write `len` bytes from user memory into a pipe. Sleeps while it is full; the data is
+/// copied in pieces after each wait, so nothing is held while asleep.
+fn pipe_write(p: &crate::core::pipe::Pipe, buf_ptr: u64, len: usize, nonblock: bool) -> i64 {
+    use crate::core::pipe::PipeError;
+    if len == 0 {
+        return 0;
+    }
+    if !crate::mm::usercopy::range_ok(buf_ptr, len) {
+        return SyscallError::BadAddress as i64;
+    }
+    let mut done = 0usize;
+    while done < len {
+        let step = match p.wait_writable(nonblock) {
+            Ok(room) => {
+                let n = room.min(len - done);
+                match crate::mm::usercopy::read_user_bytes(buf_ptr + done as u64, n, MAX_IO_CHUNK) {
+                    Ok(chunk) => p.try_write(&chunk),
+                    Err(e) => return if done > 0 { done as i64 } else { SyscallError::from(e) as i64 },
+                }
+            }
+            Err(e) => Err(e),
+        };
+        match step {
+            Ok(n) => done += n,
+            Err(e) => {
+                if done > 0 {
+                    return done as i64;
+                }
+                return match e {
+                    PipeError::WouldBlock => SyscallError::WouldBlock as i64,
+                    PipeError::Broken => SyscallError::PeerClosed as i64,
+                };
+            }
+        }
+    }
+    done as i64
+}
+
+/// Read up to `len` bytes from a pipe into user memory. Sleeps while it is empty.
+fn pipe_read(p: &crate::core::pipe::Pipe, buf_ptr: u64, len: usize, nonblock: bool) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    if !crate::mm::usercopy::range_ok(buf_ptr, len) {
+        return SyscallError::BadAddress as i64;
+    }
+    loop {
+        match p.wait_readable(nonblock) {
+            Ok(false) => return 0,
+            Ok(true) => {}
+            Err(_) => return SyscallError::WouldBlock as i64,
+        }
+        let mut buf = alloc::vec![0u8; len];
+        let n = p.try_read(&mut buf);
+        if n == 0 {
+            continue; // another reader took it first
+        }
+        return match crate::mm::usercopy::copy_to_user(buf_ptr, &buf[..n]) {
+            Ok(()) => n as i64,
+            Err(e) => SyscallError::from(e) as i64,
+        };
+    }
+}
+
 fn syscall_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
+    use crate::core::fd::Kind;
+    let ofd = match current_ofd(fd) {
+        Some(o) => o,
+        None => return SyscallError::BadHandle as i64,
+    };
     let len = (len as usize).min(MAX_IO_CHUNK);
-    // stdout/stderr → serial output
-    if fd == 1 || fd == 2 {
+    match &ofd.kind {
+        Kind::Stdout => console_write(1, buf_ptr, len),
+        Kind::Stderr => console_write(2, buf_ptr, len),
+        Kind::Stdin | Kind::PipeRead(_) => SyscallError::BadHandle as i64,
+        Kind::PipeWrite(p) => pipe_write(&p.pipe, buf_ptr, len, ofd.nonblock()),
+        Kind::File(f) => {
+            if !f.writable {
+                return SyscallError::BadHandle as i64;
+            }
+            if !can_fs_write() {
+                return SyscallError::PermissionDenied as i64;
+            }
+            match crate::mm::usercopy::read_user_bytes(buf_ptr, len, MAX_IO_CHUNK) {
+                Ok(buf) => match crate::fs::file_write(f, &buf) {
+                    r if r >= 0 => r,
+                    _ => SyscallError::IoError as i64,
+                },
+                Err(e) => SyscallError::from(e) as i64,
+            }
+        }
+    }
+}
+
+/// Write to the console: stdout (1) or stderr (2).
+fn console_write(fd: u64, buf_ptr: u64, len: usize) -> i64 {
+    {
         if !can_serial_write() {
             return SyscallError::PermissionDenied as i64;
         }
@@ -548,22 +665,49 @@ fn syscall_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
         }
         return len as i64;
     }
+}
 
-    // VFS file descriptor
-    if !can_fs_write() {
-        return SyscallError::PermissionDenied as i64;
-    }
-    match crate::mm::usercopy::read_user_bytes(buf_ptr, len, MAX_IO_CHUNK) {
-        Ok(buf) => crate::fs::sys_write(fd as usize, &buf),
-        Err(e) => SyscallError::from(e) as i64,
+/// sys_read(fd, buf_ptr, len) — read bytes from a file descriptor: the console (stdin), a
+/// file or a pipe.
+fn syscall_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
+    use crate::core::fd::Kind;
+    let ofd = match current_ofd(fd) {
+        Some(o) => o,
+        None => return SyscallError::BadHandle as i64,
+    };
+    let len = (len as usize).min(MAX_IO_CHUNK);
+    match &ofd.kind {
+        Kind::Stdin => console_read(buf_ptr, len),
+        Kind::Stdout | Kind::Stderr | Kind::PipeWrite(_) => SyscallError::BadHandle as i64,
+        Kind::PipeRead(p) => pipe_read(&p.pipe, buf_ptr, len, ofd.nonblock()),
+        Kind::File(f) => {
+            if !f.readable {
+                return SyscallError::BadHandle as i64;
+            }
+            if !can_fs_read() {
+                return SyscallError::PermissionDenied as i64;
+            }
+            if !crate::mm::usercopy::range_ok(buf_ptr, len) {
+                return SyscallError::BadAddress as i64;
+            }
+            let mut buf = alloc::vec![0u8; len];
+            let n = crate::fs::file_read(f, &mut buf);
+            if n < 0 {
+                return SyscallError::IoError as i64;
+            }
+            if n > 0 {
+                if let Err(e) = crate::mm::usercopy::copy_to_user(buf_ptr, &buf[..n as usize]) {
+                    return SyscallError::from(e) as i64;
+                }
+            }
+            n
+        }
     }
 }
 
-/// sys_read(fd, buf_ptr, len) — read bytes from a file descriptor.
-/// fd=0 → keyboard (stdin), fd≥3 → VFS file read.
-fn syscall_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
-    let len = (len as usize).min(MAX_IO_CHUNK);
-    if fd == 0 && CONSOLE_STDOUT.load(core::sync::atomic::Ordering::Relaxed) && len >= 1 {
+/// Read from the console: a typed line, or what the shell passes as the program's stdin.
+fn console_read(buf_ptr: u64, len: usize) -> i64 {
+    if CONSOLE_STDOUT.load(core::sync::atomic::Ordering::Relaxed) && len >= 1 {
         // A program run by the shell reads the shell's stdin: piped / redirected data
         // (0 bytes = end of input), or, on the console, a typed line (core/stdin.rs).
         // The shell kills the program on Ctrl+C.
@@ -580,40 +724,25 @@ fn syscall_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
             Err(e) => SyscallError::from(e) as i64,
         };
     }
-    if fd == 0 {
-        // stdin: read one key from keyboard
-        let key = crate::arch::x86_64::keyboard::poll_key();
-        if let Some(ch) = key {
-            if len >= 1 {
-                return match crate::mm::usercopy::copy_to_user(buf_ptr, &[ch as u8]) {
-                    Ok(()) => 1,
-                    Err(e) => SyscallError::from(e) as i64,
-                };
-            }
-        }
-        return 0;
-    }
-
-    // VFS file descriptor
-    if !can_fs_read() {
-        return SyscallError::PermissionDenied as i64;
-    }
-    if !crate::mm::usercopy::range_ok(buf_ptr, len) {
-        return SyscallError::BadAddress as i64;
-    }
-    let mut buf = alloc::vec![0u8; len];
-    let n = crate::fs::sys_read(fd as usize, &mut buf);
-    if n > 0 {
-        if let Err(e) = crate::mm::usercopy::copy_to_user(buf_ptr, &buf[..n as usize]) {
-            return SyscallError::from(e) as i64;
+    // The console has not started (boot tests): read one key from the keyboard.
+    let key = crate::arch::x86_64::keyboard::poll_key();
+    if let Some(ch) = key {
+        if len >= 1 {
+            return match crate::mm::usercopy::copy_to_user(buf_ptr, &[ch as u8]) {
+                Ok(()) => 1,
+                Err(e) => SyscallError::from(e) as i64,
+            };
         }
     }
-    n
+    0
 }
 
 /// sys_open(path_ptr, path_len, flags) — open a file, returning fd.
 /// flags: 0 read, 1 write (create, empty), 2 read+write (create, keep); +4 append for 1 and 2.
 fn syscall_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
+    // +8: close-on-exec on the new descriptor (what spawn leaves out).
+    let cloexec = flags & OPEN_CLOEXEC != 0;
+    let flags = flags & !OPEN_CLOEXEC;
     if flags & crate::fs::OPEN_APPEND != 0 && flags & 3 == 0 {
         return SyscallError::InvalidArgument as i64;
     }
@@ -637,28 +766,50 @@ fn syscall_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
     }
 
     match crate::mm::usercopy::read_user_str(path_ptr, path_len as usize, MAX_PATH) {
-        Ok(path) => crate::fs::sys_open(&path, flags),
+        Ok(path) => match crate::fs::open_into_table(&path, flags, 0, cloexec) {
+            Some(fd) => fd as i64,
+            None => -1,
+        },
         Err(e) => SyscallError::from(e) as i64,
     }
 }
 
+/// Added to the `open` flags: set close-on-exec on the new descriptor.
+const OPEN_CLOEXEC: u64 = 8;
+
 /// sys_seek(fd, offset, whence) — whence 0 = SET, 1 = CUR, 2 = END. Returns the new offset.
+/// Only files can seek: a pipe or the console gives NotSupported.
 fn syscall_seek(fd: u64, offset: u64, whence: u64) -> i64 {
-    if !can_fs_read() {
-        return SyscallError::PermissionDenied as i64;
-    }
+    use crate::core::fd::Kind;
     if whence > 2 {
         return SyscallError::InvalidArgument as i64;
     }
-    match crate::fs::sys_seek(fd as usize, offset as i64, whence as i32) {
-        r if r >= 0 => r,
-        _ => SyscallError::InvalidArgument as i64,
+    let ofd = match current_ofd(fd) {
+        Some(o) => o,
+        None => return SyscallError::BadHandle as i64,
+    };
+    match &ofd.kind {
+        Kind::File(f) => {
+            if !can_fs_read() {
+                return SyscallError::PermissionDenied as i64;
+            }
+            match crate::fs::file_seek(f, offset as i64, whence as i32) {
+                r if r >= 0 => r,
+                _ => SyscallError::InvalidArgument as i64,
+            }
+        }
+        _ => SyscallError::NotSupported as i64,
     }
 }
 
-/// sys_close(fd) — close a file descriptor.
+/// sys_close(fd) — close a file descriptor. 0, or BadHandle if it is not open.
 fn syscall_close(fd: u64) -> i64 {
-    crate::fs::sys_close(fd as usize)
+    if fd >= crate::core::fd::MAX_FDS as u64 {
+        return SyscallError::BadHandle as i64;
+    }
+    // The entry is dropped here, after the table's lock is released.
+    let closed = crate::core::scheduler::with_current_fds(|t| t.close(fd as usize));
+    if closed.is_some() { 0 } else { SyscallError::BadHandle as i64 }
 }
 
 fn syscall_mkdir(path_ptr: u64, path_len: u64) -> i64 {

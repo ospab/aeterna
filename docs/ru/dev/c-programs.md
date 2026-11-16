@@ -39,7 +39,8 @@ musl: файлы с системными вызовами Linux удалены (
 | `src/oos/oos_fs.c` | Файлы, каталоги, рабочий каталог, `stat`, `ioctl`, `fcntl`, `isatty`: `open`, `openat`, `close`, `read`, `write`, `readv`, `writev`, `pread`, `pwrite`, `lseek`, `fstat`, `fstatat`, `access`, `mkdir`, `unlink`, `rmdir`, `rename`, `remove`, `getcwd`, `chdir` и чтение каталогов под `readdir` |
 | `src/oos/oos_misc.c` | Время (`clock_gettime`, `nanosleep`), память (`mmap`, `munmap`, `mremap`, `brk`), `getrandom`, `_Exit`, `abort`, идентификаторы процесса, `uname`, `getrlimit`, сигналы (принимаются, не доставляются) |
 | `src/oos/oos_thread.c` | Один поток: `__set_thread_area` (вызов 380), мьютексы, условные переменные и барьеры без futex, `pthread_create` даёт `EAGAIN` |
-| `src/oos/oos_enosys.c` | Функции, которые ядро не умеет: `fork`, `exec*`, `pipe`, `dup`, `poll`, `select`, сокеты, `syscall()`, планирование, таймеры. Возвращают -1 с `errno` = `ENOSYS` |
+| `src/oos/oos_proc.c` | Каналы, дубликаты и процессы: `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `posix_spawn` (с файловыми действиями), `posix_spawnp`, `waitpid`, `wait4`, `popen`, `pclose` |
+| `src/oos/oos_enosys.c` | Функции, которые ядро не умеет: `fork`, `exec*`, `poll`, `select`, сокеты, `syscall()`, планирование, таймеры. Возвращают -1 с `errno` = `ENOSYS` |
 | `src/stdio`, `src/env`, `src/malloc`, `src/dirent`, `src/conf`, `src/time/__map_file.c` | Копии файлов musl, где строки с системными вызовами заменены на вызовы библиотеки или `oos_syscallN` |
 | `libc/removed.txt` | Удаляемые файлы musl. Каждый из них делал системный вызов Linux |
 
@@ -129,8 +130,10 @@ dest = "/usr/bin/c-hello"
 | Строки, ctype, `qsort`, `bsearch`, `strtol`, `strtod`, `regex`, `iconv`, locale | полностью, из musl (только локаль C/UTF-8) |
 | Математика | весь `libm`, включая long double |
 | Время | `time`, `gettimeofday`, `clock_gettime` (`CLOCK_REALTIME` — настенные часы, остальные монотонные), `nanosleep`, `sleep`, `usleep`, `strftime`, `gmtime`, `localtime` (UTC), `mktime`, `timegm` |
-| Процесс | `argc`/`argv`, `exit`, `atexit`, `abort`, конструкторы (`init_array`), `getpid`, `getenv`, `setenv`, `putenv`, `environ` (в начале пуст), `rand`, `getrandom` |
-| Терминал | `isatty` истинно для дескрипторов 0, 1 и 2; `TIOCGWINSZ` даёт 80 x 25 |
+| Процесс | `argc`/`argv`, `exit`, `atexit`, `abort`, конструкторы (`init_array`), `getpid`, `getppid`, `getenv`, `setenv`, `putenv`, `environ` (то, что передал родитель), `rand`, `getrandom` |
+| Дескрипторы | `pipe`, `pipe2` (`O_CLOEXEC`, `O_NONBLOCK`), `dup`, `dup2`, `dup3`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`), `O_CLOEXEC` в `open`. `fstat` канала даёт `S_IFIFO`, консоли — `S_IFCHR`; `lseek` для них даёт `ESPIPE` |
+| Процессы | `posix_spawn` и `posix_spawnp` (файловые действия `addclose`, `adddup2`, `addopen`), `waitpid`, `wait`, `wait3`, `wait4` (расход ресурсов нулевой), `popen`, `pclose`. См. «Процессы» ниже |
+| Терминал | `isatty` истинно для дескриптора, который указывает на консоль (0, 1 и 2, если родитель их не заменил); `TIOCGWINSZ` даёт 80 x 25 |
 | TLS | переменные `__thread` работают в главном потоке (musl задаёт базу FS системным вызовом 380) |
 | Сигналы | `signal` и `sigaction` принимают обработчики и никогда их не вызывают; `raise` и `kill` себя завершают процесс с кодом 128 + сигнал |
 
@@ -138,14 +141,18 @@ dest = "/usr/bin/c-hello"
 
 Эти вызовы возвращают -1 с `errno` = `ENOSYS` (или ничего не делают, где указано):
 
-- `fork`, `vfork`, `exec*`, `system`, `popen`, `wait*`, `posix_spawn`: у ядра нет создания
-  процессов для программ ring 3.
+- `fork`, `vfork`, `execve` и семейство `exec*`, `fexecve`, `waitid`: `fork` нет, а процесс не
+  может заменить собственный образ. Запускайте программу через `posix_spawn` (ниже).
+- `system` и `popen` вызывают `posix_spawn("/bin/sh", "-c", ...)`. Оболочка `plum` работает в
+  ядре; программы `/bin/sh` в ring 3 пока нет, поэтому обе функции не работают: `popen` даёт NULL
+  с `errno` = `ENOENT`, `system` даёт -1 с `errno` = `ENOENT` (`system(NULL)` даёт 1). Заработают,
+  когда будет установлена программа `/bin/sh`. `os.execute` и `io.popen` в Lua упираются в то же.
 - Потоки: `pthread_create` возвращает `EAGAIN`. Блокировки работают в одном потоке. `futex` —
   заглушка.
 - Сигналы не доставляются. `sigprocmask`, `sigaltstack` и таймеры вроде `alarm` ничего не делают.
 - Сокеты: пока не подключены. В ядре они есть ([ABI системных вызовов](../syscall-abi.md),
   «Сокеты»); `socket`, `connect` и другие возвращают `ENOSYS`.
-- `dup`, `dup2`, `pipe`, `poll`, `select`, `epoll`, `ftruncate`, `truncate`, `symlink`, `readlink`,
+- `poll`, `select`, `epoll`, `ftruncate`, `truncate`, `symlink`, `readlink`,
   `link`, `fchdir`, `statvfs`, `mknod`, таймеры (`setitimer`, `timer_create`), `clock_settime`,
   вызовы планирования, очереди сообщений, псевдотерминалы. `chmod`, `chown`, `utimensat` и `fsync`
   принимаются и ничего не делают.
@@ -172,12 +179,47 @@ dest = "/usr/bin/c-hello"
 - Файлы в слое RAM попадают на диск с задержкой; `fsync` ничего не делает.
 - Пути не длиннее 255 символов.
 
+## Процессы
+
+Одна программа запускает другую через `posix_spawn`. Ядро загружает ELF-файл и даёт потомку
+ровно те дескрипторы, которые определил `posix_spawn`: все дескрипторы вызывающего без
+`FD_CLOEXEC`, изменённые файловыми действиями в том порядке, в каком их добавили (`addclose`,
+`adddup2`, `addopen`). Потомок получает переданные аргументы и окружение, состояния сигналов у
+него нет, а стартует он в `/` (рабочий каталог не передаётся). Атрибуты запуска принимаются и
+игнорируются. `posix_spawnp` ищет файл в `$PATH` (по умолчанию `/usr/bin:/bin`).
+
+Обычное правило для каналов: делайте их через `pipe2(fds, O_CLOEXEC)`, а концы потомка
+ставьте на 0 и 1 через `adddup2` (он снимает флаг). С обычным `pipe` потомок унаследует и
+остальные концы и не дождётся конца своего ввода.
+
+```c
+int in[2], out[2];
+pipe2(in, O_CLOEXEC); pipe2(out, O_CLOEXEC);
+posix_spawn_file_actions_t fa;
+posix_spawn_file_actions_init(&fa);
+posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+pid_t pid;
+posix_spawn(&pid, "/usr/bin/c-cat", &fa, NULL, (char *[]){ "c-cat", NULL }, environ);
+close(in[0]); close(out[1]);              /* у потомка свои копии */
+write(in[1], "hello\n", 6); close(in[1]); /* потомок увидит конец ввода */
+/* read(out[0], ...) до нуля, затем: */
+int status; waitpid(pid, &status, 0);     /* WEXITSTATUS(status) */
+```
+
+`waitpid` собирает потомков, запущенных этим процессом (`pid` -1 или 0 — любой потомок). Если их
+нет, возвращает -1 с `ECHILD`. Потомок, которого завершило ядро (сбой), виден как
+`WIFSIGNALED` с сигналом 9. Сигналов и `SIGPIPE` нет: запись в канал без читателей даёт -1 с
+`EPIPE`. Полный пример — `apps/c-examples/pipe_spawn.c` (пакет `c-examples`, программа
+`c-pipe`).
+
 ## Системные вызовы, добавленные для библиотеки
 
 | Номер | Имя | Что делает |
 |---|---|---|
 | 380 | `set_fs_base(addr)` | Задаёт указатель потока (базу FS) процесса; ядро восстанавливает её при каждом переключении |
 | 381 | `clock_real_ns()` | Настенные часы, наносекунды с 1970-01-01 UTC |
+| 400–406 | `pipe`, `dup`, `dup3`, `fcntl`, `spawn`, `wait`, `getppid` | Каналы, дескрипторы и процессы: [ABI системных вызовов](../syscall-abi.md), «Процессы и дескрипторы» |
 
 Загрузчик теперь также передаёт `AT_PHDR`, `AT_PHENT` и `AT_PHNUM` во вспомогательном векторе,
 чтобы библиотека находила сегмент TLS. Подробности: [ABI системных вызовов](../syscall-abi.md).
@@ -193,7 +235,8 @@ dest = "/usr/bin/c-hello"
 ```
 
 Запускайте в WSL после `scripts/build-libc.sh`. Стандартная библиотека работает, кроме
-`os.execute` и `io.popen` (нет процессов) и `require` для C-модулей (нет `dlopen`).
+`os.execute` и `io.popen` (они запускают `/bin/sh`, а его в ring 3 пока нет) и `require` для
+C-модулей (нет `dlopen`).
 
 ## Файлы
 

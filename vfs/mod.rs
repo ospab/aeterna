@@ -387,12 +387,17 @@ pub fn rename(from: &str, to: &str) -> bool {
 
 // ─── File descriptor operations ─────────────────────────────────────────────
 //
-// The table belongs to the calling task (core/fd.rs, in its control block). fd 0, 1, 2 are
-// the standard streams and are handled by the syscall layer; files start at fd 3. The table
-// is touched only briefly under the scheduler lock; the file I/O itself runs without a lock.
+// The table belongs to the calling task (core/fd.rs, in its control block). The system calls
+// (core/syscall) look up the open-file object of a descriptor and call `file_read`,
+// `file_write` and `file_seek` on it. The `sys_*` functions below are the in-kernel API for
+// kernel threads (the console, DOOM): they use descriptors from 3 up and return -1 on any
+// error. The table is touched only briefly under the scheduler lock; the file I/O itself
+// runs without a lock. Objects are never dropped under that lock (core/fd.rs).
 
-use crate::core::fd::OpenFile;
+use crate::core::fd::{Kind, Ofd, VfsFile};
 use crate::core::scheduler::with_current_fds;
+use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
 
 /// Open a file for the current task, returning a file descriptor number.
 /// flags: 0 = read, 1 = write, 2 = read+write
@@ -406,57 +411,142 @@ pub const OPEN_READ_WRITE: u64 = 2;
 /// With a write mode: start at the end of the file and keep its contents.
 pub const OPEN_APPEND: u64 = 4;
 
-pub fn sys_open(path: &str, flags: u64) -> i64 {
+pub fn open_file(path: &str, flags: u64) -> Option<Arc<Ofd>> {
     let mode = flags & 3;
     let append = flags & OPEN_APPEND != 0;
     if mode == 3 || flags & !7 != 0 {
-        return -1;
+        return None;
     }
     let readable = mode == OPEN_READ || mode == OPEN_READ_WRITE;
     let writable = mode != OPEN_READ;
 
     if !exists(path) {
         if !writable || !touch(path) {
-            return -1;
+            return None;
         }
     } else if mode == OPEN_WRITE && !append {
         if !write_file(path, &[]) {
-            return -1;
+            return None;
         }
     }
 
     let offset = if append { stat(path).map_or(0, |e| e.size) } else { 0 };
-    let file = OpenFile { path: String::from(path), offset, readable, writable, dirty: false };
-    match with_current_fds(|t| t.alloc(file)) {
+    Some(Ofd::file(path, offset, readable, writable))
+}
+
+/// Open a file and install it in the current task's table at the lowest free descriptor
+/// from `min`. None on error or when the table is full.
+pub fn open_into_table(path: &str, flags: u64, min: usize, cloexec: bool) -> Option<usize> {
+    let ofd = open_file(path, flags)?;
+    // On failure the object comes back out of the closure inside the Option and is dropped
+    // here, outside the lock.
+    let (fd, rejected) = with_current_fds(|t| match t.alloc_from(min, ofd.clone(), cloexec) {
+        Some(fd) => (Some(fd), None),
+        None => (None, Some(ofd)),
+    });
+    drop(rejected);
+    fd
+}
+
+pub fn sys_open(path: &str, flags: u64) -> i64 {
+    match open_into_table(path, flags, 3, false) {
         Some(fd) => fd as i64,
-        None => -1, // No FDs available
+        None => -1,
     }
+}
+
+/// The open-file object behind descriptor `fd` of the current task.
+pub fn current_ofd(fd: usize) -> Option<Arc<Ofd>> {
+    with_current_fds(|t| t.get(fd))
+}
+
+/// A borrowed open-file object that holds no reference of its own.
+///
+/// A system call that sleeps (pipe read or write) must not keep an `Arc` on its kernel
+/// stack: if the process is killed while asleep, the stack is freed without running
+/// destructors and the reference would leak, keeping a pipe end open for ever. The table
+/// of the calling process keeps the object alive instead. That is sound because a process
+/// has one thread: nobody can close or replace its descriptors while it sleeps in a call,
+/// and its table is dropped only after the process is dead.
+pub struct OfdRef(*const Ofd);
+
+impl core::ops::Deref for OfdRef {
+    type Target = Ofd;
+    fn deref(&self) -> &Ofd {
+        // SAFETY: see the type's documentation.
+        unsafe { &*self.0 }
+    }
+}
+
+/// Like `current_ofd`, without taking a reference.
+pub fn current_ofd_ref(fd: usize) -> Option<OfdRef> {
+    let a = with_current_fds(|t| t.get(fd))?;
+    let p = Arc::as_ptr(&a);
+    drop(a); // the table still holds one
+    Some(OfdRef(p))
+}
+
+/// Read from an open file at its shared offset. Returns bytes read (0 at the end), -1 on error.
+pub fn file_read(f: &VfsFile, buf: &mut [u8]) -> i64 {
+    if !f.readable {
+        return -1;
+    }
+    let (fs, rel_path) = match resolve(&f.path) {
+        Some(res) => res,
+        None => return -1,
+    };
+    let offset = f.offset.load(Ordering::Relaxed);
+    match fs.read_at(&rel_path, offset, buf) {
+        Some(n) => {
+            f.offset.store(offset + n, Ordering::Relaxed);
+            n as i64
+        }
+        None => -1,
+    }
+}
+
+/// Write to an open file at its shared offset. Returns bytes written, -1 on error.
+pub fn file_write(f: &VfsFile, data: &[u8]) -> i64 {
+    if !f.writable {
+        return -1;
+    }
+    let (fs, rel_path) = match resolve(&f.path) {
+        Some(res) => res,
+        None => return -1,
+    };
+    let offset = f.offset.load(Ordering::Relaxed);
+    if fs.write_at(&rel_path, offset, data) {
+        f.offset.store(offset + data.len(), Ordering::Relaxed);
+        f.dirty.store(true, Ordering::Relaxed);
+        data.len() as i64
+    } else {
+        -1
+    }
+}
+
+/// Move the offset of an open file. whence: 0 = SEEK_SET, 1 = SEEK_CUR, 2 = SEEK_END.
+/// Returns the new offset or -1.
+pub fn file_seek(f: &VfsFile, offset: i64, whence: i32) -> i64 {
+    let new_pos = match whence {
+        0 => offset,
+        1 => f.offset.load(Ordering::Relaxed) as i64 + offset,
+        2 => stat(&f.path).map_or(0i64, |e| e.size as i64) + offset,
+        _ => return -1,
+    };
+    if new_pos < 0 {
+        return -1;
+    }
+    f.offset.store(new_pos as usize, Ordering::Relaxed);
+    new_pos
 }
 
 /// Read from a file descriptor into a buffer. Returns bytes read.
 pub fn sys_read(fd: usize, buf: &mut [u8]) -> i64 {
-    let (path, offset) = match with_current_fds(|t| {
-        t.get(fd).filter(|f| f.readable).map(|f| (f.path.clone(), f.offset))
-    }) {
-        Some(x) => x,
-        None => return -1,
-    };
-
-    // Resolve absolute VFS path to (filesystem, RelativePath)
-    let (fs, rel_path) = match resolve(&path) {
-        Some(res) => res,
-        None => return -1,
-    };
-
-    match fs.read_at(&rel_path, offset, buf) {
-        Some(n) => {
-            with_current_fds(|t| {
-                if let Some(f) = t.get_mut(fd) {
-                    f.offset = offset + n;
-                }
-            });
-            n as i64
-        }
+    match current_ofd(fd) {
+        Some(o) => match &o.kind {
+            Kind::File(f) => file_read(f, buf),
+            _ => -1,
+        },
         None => -1,
     }
 }
@@ -472,29 +562,12 @@ pub fn sys_write(fd: usize, data: &[u8]) -> i64 {
         return data.len() as i64;
     }
 
-    let (path, offset) = match with_current_fds(|t| {
-        t.get(fd).filter(|f| f.writable).map(|f| (f.path.clone(), f.offset))
-    }) {
-        Some(x) => x,
-        None => return -1,
-    };
-
-    // Resolve absolute VFS path to (filesystem, RelativePath)
-    let (fs, rel_path) = match resolve(&path) {
-        Some(res) => res,
-        None => return -1,
-    };
-
-    if fs.write_at(&rel_path, offset, data) {
-        with_current_fds(|t| {
-            if let Some(f) = t.get_mut(fd) {
-                f.offset = offset + data.len();
-                f.dirty = true;
-            }
-        });
-        data.len() as i64
-    } else {
-        -1
+    match current_ofd(fd) {
+        Some(o) => match &o.kind {
+            Kind::File(f) => file_write(f, data),
+            _ => -1,
+        },
+        None => -1,
     }
 }
 
@@ -503,44 +576,27 @@ pub fn sys_write(fd: usize, data: &[u8]) -> i64 {
 /// when the previous session exited via longjmp (bypassing fclose).
 pub fn close_all_vfs_fds() {
     // No forced sync here — deferred_tick() will flush within ~10 s.
-    with_current_fds(|t| t.close_files());
+    let closed = with_current_fds(|t| t.close_from(3));
+    drop(closed); // outside the table's lock
 }
 
 /// Close a file descriptor of the current task.
 pub fn sys_close(fd: usize) -> i64 {
     // The deferred timer in the terminal idle loop flushes to disk ~10 s after the last
     // write. No blocking sync here.
-    if with_current_fds(|t| t.close(fd)) { 0 } else { -1 }
+    let closed = with_current_fds(|t| t.close(fd));
+    if closed.is_some() { 0 } else { -1 }
 }
 
 /// Seek within a file descriptor.
 /// whence: 0 = SEEK_SET, 1 = SEEK_CUR, 2 = SEEK_END.
 /// Returns new offset or -1 on error.
 pub fn sys_seek(fd: usize, offset: i64, whence: i32) -> i64 {
-    let (path, cur) = match with_current_fds(|t| t.get(fd).map(|f| (f.path.clone(), f.offset))) {
-        Some(x) => x,
-        None => return -1,
-    };
-
-    // File size for SEEK_END
-    let file_size = if whence == 2 {
-        stat(&path).map_or(0i64, |e| e.size as i64)
-    } else {
-        0
-    };
-
-    let new_pos = match whence {
-        0 => offset,                // SEEK_SET
-        1 => cur as i64 + offset,   // SEEK_CUR
-        2 => file_size + offset,    // SEEK_END
-        _ => return -1,
-    };
-
-    if new_pos < 0 { return -1; }
-    with_current_fds(|t| {
-        if let Some(f) = t.get_mut(fd) {
-            f.offset = new_pos as usize;
-        }
-    });
-    new_pos
+    match current_ofd(fd) {
+        Some(o) => match &o.kind {
+            Kind::File(f) => file_seek(f, offset, whence),
+            _ => -1,
+        },
+        None => -1,
+    }
 }

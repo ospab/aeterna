@@ -48,18 +48,9 @@ pid_t _Fork(void) { errno = ENOSYS; return -1; }
 NOSYS(pid_t, vfork, (void))
 NOSYS(int, execve, (const char *p, char *const a[], char *const e[]))
 NOSYS(int, fexecve, (int fd, char *const a[], char *const e[]))
-NOSYS_E(int, posix_spawn, (pid_t *restrict pid, const char *restrict p,
-	const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *restrict at,
-	char *const a[restrict], char *const e[restrict]))
+/* posix_spawn, posix_spawnp, waitpid, wait4, popen, pclose, pipe, pipe2, dup, dup2, dup3 are
+ * real now: oos_proc.c. fork and exec stay stubs (docs/en/dev/c-programs.md, "Processes"). */
 NOSYS(int, waitid, (idtype_t t, id_t id, siginfo_t *si, int o))
-NOSYS(pid_t, wait4, (pid_t pid, int *st, int o, struct rusage *ru))
-NOSYS(FILE *, popen, (const char *cmd, const char *mode))
-NOSYS(int, pclose, (FILE *f))
-NOSYS(int, pipe, (int fd[2]))
-NOSYS(int, pipe2, (int fd[2], int flags))
-NOSYS(int, dup, (int fd))
-NOSYS(int, dup2, (int a, int b))
-NOSYS(int, dup3, (int a, int b, int f))
 NOSYS(int, pause, (void))
 NOSYS(int, setpgid, (pid_t p, pid_t g))
 NOSYS(pid_t, setsid, (void))
@@ -102,7 +93,6 @@ NOSYS(int, recvmmsg, (int fd, struct mmsghdr *m, unsigned n, unsigned f, struct 
 NOSYS(int, sendmmsg, (int fd, struct mmsghdr *m, unsigned n, unsigned f))
 NOSYS(unsigned, if_nametoindex, (const char *n))
 char *if_indextoname(unsigned i, char *n) { errno = ENXIO; return 0; }
-NOSYS(pid_t, waitpid, (pid_t p, int *st, int o))
 
 /* more file calls the kernel file systems cannot do */
 NOSYS(int, link, (const char *a, const char *b))
@@ -177,7 +167,6 @@ int __ptsname_r(int fd, char *buf, size_t len) { return ENOTTY; }
 weak_alias(__ptsname_r, ptsname_r);
 NOSYS(int, prctl, (int op, ...))
 NOSYS(int, clock_adjtime, (clockid_t c, struct timex *t))
-NOSYS(int, __dup3, (int a, int b, int f))
 
 /* name services: the kernel resolves names itself (call 354); the C library does not ask */
 int __res_msend(int n, const unsigned char *const *q, const int *ql, unsigned char *const *a,

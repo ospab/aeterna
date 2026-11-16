@@ -613,8 +613,29 @@ fn run_elf(name: &str, image: &[u8], args: &[String]) -> i32 {
     argv.push(name);
     for a in args { argv.push(a.as_str()); }
     let prog = name.rsplit('/').next().unwrap_or(name);
-    let caps = alloc::vec![Capability::Serial, Capability::FsRead, Capability::FsWrite, Capability::Framebuf, Capability::Net];
-    let pid = match crate::core::elf::spawn(prog, image, &argv, caps) {
+    // Spawn lets the program start children (posix_spawn); they get the same capabilities at most.
+    let caps = alloc::vec![Capability::Serial, Capability::FsRead, Capability::FsWrite, Capability::Framebuf, Capability::Net, Capability::Spawn];
+    // The shell's variables become the program's environment. Its descriptors 0, 1 and 2 are
+    // the console, whose output the shell routes (screen, pipe or redirection).
+    let env_strings: Vec<String> = shell()
+        .env
+        .iter()
+        .filter(|(k, v)| k.len() + v.len() < 256)
+        .take(48)
+        .map(|(k, v)| alloc::format!("{}={}", k, v))
+        .collect();
+    let envp: Vec<&str> = env_strings.iter().map(|s| s.as_str()).collect();
+    let spawned = crate::core::elf::spawn_ex(crate::core::elf::SpawnOpts {
+        name: prog,
+        image,
+        args: &argv,
+        envp: &envp,
+        caps,
+        handles: &[],
+        fds: None,
+        ppid: None,
+    });
+    let pid = match spawned {
         Ok(pid) => pid,
         Err(e) => {
             io::err("plum: ");

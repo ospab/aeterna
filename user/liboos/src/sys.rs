@@ -78,6 +78,13 @@ pub mod nr {
     pub const CLOCK_UNIX: u64 = 352;
     pub const GETRANDOM: u64 = 353;
     pub const NET_RESOLVE: u64 = 354;
+    pub const PIPE: u64 = 400;
+    pub const DUP: u64 = 401;
+    pub const DUP3: u64 = 402;
+    pub const FCNTL: u64 = 403;
+    pub const SPAWN: u64 = 404;
+    pub const WAIT: u64 = 405;
+    pub const GETPPID: u64 = 406;
 }
 
 /// Send `signal` (9 kill, 15 terminate, 19 stop, 18 continue) to the ring-3 process `pid`.
@@ -96,12 +103,17 @@ pub mod err {
     pub const BUSY: i64 = -5;
     pub const OUT_OF_MEMORY: i64 = -6;
     pub const NOT_SUPPORTED: i64 = -7;
+    pub const IO_ERROR: i64 = -8;
     pub const BAD_ADDRESS: i64 = -10;
     pub const BAD_HANDLE: i64 = -11;
     pub const WRONG_TYPE: i64 = -12;
     pub const PEER_CLOSED: i64 = -13;
     pub const TABLE_FULL: i64 = -14;
     pub const TIMEOUT: i64 = -15;
+    /// Non-blocking read or write on an empty or full pipe.
+    pub const WOULD_BLOCK: i64 = -16;
+    /// `wait`: no such child.
+    pub const NO_CHILD: i64 = -17;
 }
 
 #[inline(always)]

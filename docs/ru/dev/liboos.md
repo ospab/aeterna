@@ -98,10 +98,12 @@ pub fn uptime_ticks() -> u64;
 - `uptime_ticks` считает такты по 100 Гц с момента загрузки (разрешение 10 мс). Для более точного
   времени есть `screen::clock_ns`.
 
-Недоступно: переменные окружения (ядро передаёт пустой `envp`), текущий каталог, запуск других
-программ (нет `spawn`, `exec`, `fork`; `sys::nr::WAITPID` есть, но обёртки нет, да и ждать
-нечего), потоки, сигналы. Программа, запущенная из оболочки, получает привилегии Serial, FsRead,
-FsWrite и Framebuf. Привилегии Net у неё нет, поэтому сокетов нет.
+`args.env()` перечисляет строки окружения («ИМЯ=значение»), которые передал родитель, а
+`args.getenv("ИМЯ")` ищет одну из них. Запуск других программ описан ниже, в «Процессах и
+каналах».
+
+Недоступно: текущий каталог, `exec` и `fork`, потоки, сигналы. Программа, запущенная из
+оболочки, получает привилегии Serial, FsRead, FsWrite, Framebuf, Net и Spawn.
 
 ## Вывод и ввод консоли
 
@@ -594,6 +596,56 @@ pub struct Resource(pub Handle);       // право на DMA для MemoryRegio
 Диапазон MMIO приходит дескриптором `MemoryRegion` вида `MmioRegion` и отображается без кэша тем
 же вызовом `map`. `user/uartdrv` — готовый драйвер COM2 в ring 3 и лучший пример.
 
+## Процессы и каналы (`process`)
+
+`liboos::process` оборачивает системные вызовы 400–406
+([ABI системных вызовов](../syscall-abi.md), «Процессы и дескрипторы»). Ошибки — отрицательные
+коды ядра (`sys::err`, среди них `WOULD_BLOCK` и `NO_CHILD`).
+
+```rust
+pub struct Fd;                                  // дескриптор во владении, закрывается при drop
+impl Fd {
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize>;      // Ok(0) = конец ввода
+    pub fn write(&self, buf: &[u8]) -> Result<usize>;
+    pub fn write_all(&self, buf: &[u8]) -> Result<()>;
+    pub fn read_to_end(&self) -> Result<Vec<u8>>;
+    pub fn try_clone(&self) -> Result<Fd>;                    // dup
+    pub fn set_cloexec(&self, on: bool) -> Result<()>;
+    pub fn set_nonblocking(&self, on: bool) -> Result<()>;
+    pub fn kind(&self) -> Result<i64>;                        // 1 консоль, 2 файл, 3/4 конец канала
+}
+pub fn open(path: &str, flags: u64) -> Result<Fd>;
+pub fn pipe() -> Result<(Fd, Fd)>;                            // (конец для чтения, для записи)
+pub fn dup2(old: i32, new: i32) -> Result<i32>;
+pub fn dup3(old: i32, new: i32, cloexec: bool) -> Result<i32>;
+pub fn getppid() -> u32;
+
+pub fn spawn(path: &str, args: &[&str]) -> Result<u32>;       // консоль на 0, 1, 2
+pub fn spawn_with(o: &SpawnOptions) -> Result<u32>;           // явная карта дескрипторов, окружение, права
+pub fn wait(pid: Option<u32>, nohang: bool) -> Result<Option<(u32, Status)>>;
+pub fn wait_pid(pid: u32) -> Result<Status>;
+pub struct Status;  // code() -> Option<i32>, signal() -> Option<i32>, success()
+
+pub struct Command;  // new(path), arg, env, stdin, stdout, stderr, fd, clear_fds, caps, spawn
+pub struct Child;    // pid; wait(), try_wait()
+```
+
+```rust
+let (r, w) = process::pipe()?;
+let child = process::Command::new("/usr/bin/c-cat").stdin(&r).spawn()?; // 1 и 2: консоль
+drop(r);                  // читает только потомок
+w.write_all(b"hello\n")?;
+drop(w);                  // конец ввода
+let status = child.wait()?;
+```
+
+- `Command` отдаёт потомку дескрипторы по ссылке: `stdin(&fd)` делает 0 потомка копией `fd`. По
+  умолчанию у потомка 0, 1 и 2 вызывающего; `clear_fds` их убирает.
+- Закрывайте ненужные концы. Другая сторона видит конец ввода только тогда, когда закрыты все
+  концы для записи во всех процессах. `Fd` закрывается при drop, так что `drop(w)` — это и есть
+  способ.
+- `spawn` требует права Spawn; у программ, запущенных из оболочки, оно есть.
+
 ## Сырые системные вызовы (`sys`)
 
 `sys::syscall0` .. `sys::syscall3` выполняют `SYSCALL` с числом аргументов до трёх, `sys::nr`
@@ -605,10 +657,10 @@ pub struct Resource(pub Handle);       // право на DMA для MemoryRegio
 
 ## Чего пока нет
 
-- Переменных окружения и текущего каталога.
+- Текущего каталога.
 - Чтения каталога, `stat`, `mkdir`, `unlink`, `rename` из ring 3.
 - Сокетов и любого доступа к сети.
-- `spawn`, `exec`, `wait` для других программ; потоков; сигналов.
+- `exec` и `fork`; потоков; сигналов.
 - Календарного времени и часовых поясов.
 - `std`, `eprintln!`, математических функций с плавающей точкой вроде `sin` и `sqrt` (арифметика
   над `f32` и `f64` работает, на SSE2; функции напишите сами или возьмите `no_std`-крейт вроде

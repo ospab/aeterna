@@ -38,7 +38,8 @@ musl 1.2.5 tarball  ->  delete the files in libc/removed.txt  ->  copy libc/over
 | `src/oos/oos_fs.c` | Files, directories, working directory, `stat`, `ioctl`, `fcntl`, `isatty`: `open`, `openat`, `close`, `read`, `write`, `readv`, `writev`, `pread`, `pwrite`, `lseek`, `fstat`, `fstatat`, `access`, `mkdir`, `unlink`, `rmdir`, `rename`, `remove`, `getcwd`, `chdir` and the directory reading behind `readdir` |
 | `src/oos/oos_misc.c` | Time (`clock_gettime`, `nanosleep`), memory (`mmap`, `munmap`, `mremap`, `brk`), `getrandom`, `_Exit`, `abort`, process identity, `uname`, `getrlimit`, signals (accepted, never delivered) |
 | `src/oos/oos_thread.c` | One thread: `__set_thread_area` (call 380), mutexes, condition variables and barriers without futex, `pthread_create` fails with `EAGAIN` |
-| `src/oos/oos_enosys.c` | Functions the kernel cannot do: `fork`, `exec*`, `pipe`, `dup`, `poll`, `select`, sockets, `syscall()`, scheduling, timers. They return -1 with `errno` = `ENOSYS` |
+| `src/oos/oos_proc.c` | Pipes, duplicates and processes: `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `posix_spawn` (with the file actions), `posix_spawnp`, `waitpid`, `wait4`, `popen`, `pclose` |
+| `src/oos/oos_enosys.c` | Functions the kernel cannot do: `fork`, `exec*`, `poll`, `select`, sockets, `syscall()`, scheduling, timers. They return -1 with `errno` = `ENOSYS` |
 | `src/stdio`, `src/env`, `src/malloc`, `src/dirent`, `src/conf`, `src/time/__map_file.c` | Copies of musl files with the system call lines changed to library calls or to `oos_syscallN` |
 | `libc/removed.txt` | The musl files that are deleted. Every file in it made a Linux system call |
 
@@ -127,8 +128,10 @@ The exit status of `main` is the exit status of the process.
 | Strings, ctype, `qsort`, `bsearch`, `strtol`, `strtod`, `regex`, `iconv`, locale | complete, from musl (only the C/UTF-8 locale) |
 | Math | all of `libm`, long double included |
 | Time | `time`, `gettimeofday`, `clock_gettime` (`CLOCK_REALTIME` is the wall clock, the others are monotonic), `nanosleep`, `sleep`, `usleep`, `strftime`, `gmtime`, `localtime` (UTC), `mktime`, `timegm` |
-| Process | `argc`/`argv`, `exit`, `atexit`, `abort`, constructors (`init_array`), `getpid`, `getenv`, `setenv`, `putenv`, `environ` (empty at start), `rand`, `getrandom` |
-| Terminal | `isatty` is true for descriptors 0, 1 and 2; `TIOCGWINSZ` reports 80 x 25 |
+| Process | `argc`/`argv`, `exit`, `atexit`, `abort`, constructors (`init_array`), `getpid`, `getppid`, `getenv`, `setenv`, `putenv`, `environ` (what the parent passed), `rand`, `getrandom` |
+| Descriptors | `pipe`, `pipe2` (`O_CLOEXEC`, `O_NONBLOCK`), `dup`, `dup2`, `dup3`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`), `O_CLOEXEC` in `open`. `fstat` of a pipe says `S_IFIFO`, of the console `S_IFCHR`; `lseek` on them gives `ESPIPE` |
+| Processes | `posix_spawn` and `posix_spawnp` (file actions `addclose`, `adddup2`, `addopen`), `waitpid`, `wait`, `wait3`, `wait4` (the resource usage is zero), `popen`, `pclose`. See "Processes" below |
+| Terminal | `isatty` is true for a descriptor that refers to the console (0, 1 and 2 unless a parent replaced them); `TIOCGWINSZ` reports 80 x 25 |
 | TLS | `__thread` variables work in the main thread (musl sets the FS base through system call 380) |
 | Signals | `signal` and `sigaction` accept handlers and never call them; `raise` and `kill` on oneself end the process with status 128 + signal |
 
@@ -136,13 +139,18 @@ The exit status of `main` is the exit status of the process.
 
 These return -1 with `errno` = `ENOSYS` (or do nothing, where noted):
 
-- `fork`, `vfork`, `exec*`, `system`, `popen`, `wait*`, `posix_spawn`: the kernel has no process
-  creation for ring 3 programs.
+- `fork`, `vfork`, `execve` and the `exec*` family, `fexecve`, `waitid`: there is no fork, and
+  a process cannot replace its own image. Start a program with `posix_spawn` instead (below).
+- `system` and `popen` call `posix_spawn("/bin/sh", "-c", ...)`. The shell `plum` runs in the
+  kernel; no `/bin/sh` program exists in ring 3 yet, so both fail: `popen` returns NULL with
+  `errno` = `ENOENT`, `system` returns -1 with `errno` = `ENOENT` (`system(NULL)` returns 1).
+  They work as soon as a program called `/bin/sh` is installed. Lua's `os.execute` and
+  `io.popen` need them and fail the same way.
 - Threads: `pthread_create` fails with `EAGAIN`. Locks work in one thread. `futex` is a stub.
 - Signals are not delivered. `sigprocmask`, `sigaltstack` and `alarm`-style timers do nothing.
 - Sockets: not mapped yet. The kernel has them ([System call ABI](../syscall-abi.md), "Sockets");
   `socket`, `connect` and so on return `ENOSYS`.
-- `dup`, `dup2`, `pipe`, `poll`, `select`, `epoll`, `ftruncate`, `truncate`, `symlink`, `readlink`,
+- `poll`, `select`, `epoll`, `ftruncate`, `truncate`, `symlink`, `readlink`,
   `link`, `fchdir`, `statvfs`, `mknod`, timers (`setitimer`, `timer_create`), `clock_settime`,
   scheduling calls, message queues, pseudo terminals. `chmod`, `chown`, `utimensat` and `fsync`
   are accepted and have no effect.
@@ -168,12 +176,47 @@ Differences from Unix that programs notice:
 - Files written to the RAM layer reach the disk with a delay; `fsync` does nothing.
 - Paths are at most 255 characters.
 
+## Processes
+
+A program starts another one with `posix_spawn`. The kernel loads the ELF file and gives the
+child exactly the descriptors that `posix_spawn` lists: all descriptors of the caller without
+`FD_CLOEXEC`, changed by the file actions in the order they were added (`addclose`, `adddup2`,
+`addopen`). The child gets the arguments and the environment that were passed, no signal state,
+and starts in `/` (the working directory is not passed). The spawn attributes are accepted and
+ignored. `posix_spawnp` looks for the file in `$PATH` (default `/usr/bin:/bin`).
+
+Mind the usual rule for pipes: make them with `pipe2(fds, O_CLOEXEC)` and let `adddup2` put the
+child's ends on 0 and 1 (it clears the flag). With plain `pipe` the child inherits the other
+ends too and never sees the end of its input.
+
+```c
+int in[2], out[2];
+pipe2(in, O_CLOEXEC); pipe2(out, O_CLOEXEC);
+posix_spawn_file_actions_t fa;
+posix_spawn_file_actions_init(&fa);
+posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+pid_t pid;
+posix_spawn(&pid, "/usr/bin/c-cat", &fa, NULL, (char *[]){ "c-cat", NULL }, environ);
+close(in[0]); close(out[1]);              /* the child has its own copies */
+write(in[1], "hello\n", 6); close(in[1]); /* end of input for the child */
+/* read(out[0], ...) until 0, then: */
+int status; waitpid(pid, &status, 0);     /* WEXITSTATUS(status) */
+```
+
+`waitpid` collects children started by this process (`pid` -1 or 0 means any child). It returns
+-1 with `ECHILD` when there is none. A child that the kernel ended (a fault) shows as
+`WIFSIGNALED` with signal 9. There are no signals and no `SIGPIPE`: a write to a pipe with no
+reader returns -1 with `EPIPE`. A complete example is `apps/c-examples/pipe_spawn.c`
+(package `c-examples`, program `c-pipe`).
+
 ## System calls added for the library
 
 | Number | Name | What |
 |---|---|---|
 | 380 | `set_fs_base(addr)` | Sets the thread pointer (FS base) of the process; the kernel restores it on every switch |
 | 381 | `clock_real_ns()` | Wall clock, nanoseconds since 1970-01-01 UTC |
+| 400 to 406 | `pipe`, `dup`, `dup3`, `fcntl`, `spawn`, `wait`, `getppid` | Pipes, descriptors and processes: [System call ABI](../syscall-abi.md), "Processes and descriptors" |
 
 The loader also passes `AT_PHDR`, `AT_PHENT` and `AT_PHNUM` in the auxiliary vector now, so
 that the library finds the TLS segment. Details: [System call ABI](../syscall-abi.md).
@@ -189,7 +232,8 @@ that the library finds the TLS segment. Details: [System call ABI](../syscall-ab
 ```
 
 Run it in WSL after `scripts/build-libc.sh`. The standard library works except `os.execute` and
-`io.popen` (no processes) and `require` of C modules (no `dlopen`).
+`io.popen` (they start `/bin/sh`, which does not exist in ring 3 yet) and `require` of C modules
+(no `dlopen`).
 
 ## Files
 

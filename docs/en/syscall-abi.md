@@ -24,6 +24,8 @@ in `user/liboos/src/ipc.rs` (IPC), `user/liboos/src/mem.rs` (memory regions) and
 | -13 | PeerClosed | the other side is gone (channel closed, Reply dropped) |
 | -14 | TableFull | the process handle table is full (256) |
 | -15 | Timeout | the wait timed out |
+| -16 | WouldBlock | a non-blocking pipe call could not proceed |
+| -17 | NoChild | `wait`: the caller has no such child |
 
 ## Handles and rights
 
@@ -93,15 +95,94 @@ unchanged:
 | 0 | exit | code |
 | 1 | write | fd, buf*, len → bytes written |
 | 2 | read | fd, buf*, len → bytes read, 0 at end of input |
-| 3 | open | path*, path_len, flags (0 read, 1 write: create or empty, 2 read+write: create, keep; +4 append) → fd ≥ 3 |
+| 3 | open | path*, path_len, flags (0 read, 1 write: create or empty, 2 read+write: create, keep; +4 append; +8 close-on-exec) → lowest free fd |
 | 4 | close | fd → 0 |
-| 5 | seek | fd, offset, whence (0 set, 1 current, 2 end) → new offset |
+| 5 | seek | fd, offset, whence (0 set, 1 current, 2 end) → new offset; NotSupported for the console and pipes |
 
-fd 0, 1 and 2 exist in every process and cannot be closed. Descriptors are private to the
-process and are closed when it exits; at most 64 per process. `read(0)` on the console blocks
-for a typed line (echo, Backspace, Ctrl+D = end of input; Ctrl+C makes the shell kill the
-program). A closed or unknown descriptor returns -1. The filesystem calls need the FsRead and
-FsWrite capabilities.
+Every process has a table of at most 64 descriptors. A descriptor points to an open-file
+object; `dup`, `dup3`, `fcntl(F_DUPFD)` and `spawn` make more descriptors that point to the
+same object, so they share the file offset (and, for a pipe, the same end). The object goes
+away when the last descriptor to it is closed, and a process's descriptors are closed when it
+exits. A process that the kernel starts without a descriptor map has the console on 0 (stdin),
+1 (stdout) and 2 (stderr); they can be closed and replaced like any other. `read` on the
+console blocks for a typed line (echo, Backspace, Ctrl+D = end of input; Ctrl+C makes the
+shell kill the program). `open` returns the lowest free number, so after `close(0)` a new file
+becomes fd 0. A closed or unknown descriptor gives BadHandle (-11; it was -1 before). Reading
+a write end, writing a read end or the console's stdin, and so on, give BadHandle too. The
+file calls need the FsRead and FsWrite capabilities; pipes need none.
+
+## Processes and descriptors (stage 0 item 5, stage 3 item 14)
+
+There is no `fork`. A process starts another with `spawn`: the kernel loads an ELF file from
+the VFS and gives the child exactly the descriptors the caller lists, and nothing else.
+Implementation: `core/proc.rs` (parent and child, wait), `core/pipe.rs`, `core/fd.rs`,
+`core/syscall/process.rs`. Safe wrappers: `user/liboos/src/process.rs`; the C library builds
+`posix_spawn`, `popen`, `pipe`, `dup2` and `waitpid` on them.
+
+| No. | Call | Arguments → result |
+|---|---|---|
+| 400 | pipe | fds_out* (two u32: read end, write end), flags (1 close-on-exec, 2 non-blocking) → 0 |
+| 401 | dup | fd → lowest free descriptor for the same open file (close-on-exec off) |
+| 402 | dup3 | old, new, flags (1 close-on-exec) → new. `new` is closed first if it is open. `old == new` is InvalidArgument (the C library's `dup2` handles it) |
+| 403 | fcntl | fd, cmd, arg → value. 0 F_DUPFD (arg = lowest number), 1030 F_DUPFD_CLOEXEC, 1 F_GETFD (1 = close-on-exec), 2 F_SETFD, 3 F_GETFL (access mode 0/1/2, plus 04000 if non-blocking), 4 F_SETFL (only 04000 counts), 1024 what the descriptor is: 1 console, 2 file, 3 pipe read end, 4 pipe write end |
+| 404 | spawn | req* → pid of the child. Needs the Spawn (or System) and FsRead capabilities |
+| 405 | wait | pid, status*, flags → pid of the child collected. `pid` -1 or 0: any child. flags 1 = WNOHANG (returns 0 if no child has finished). `status*` (0 = not wanted) gets an i32 |
+| 406 | getppid | → pid of the parent, 0 if none |
+
+New error codes: -16 WouldBlock (non-blocking read or write of an empty or full pipe; the
+C library maps it to EAGAIN), -17 NoChild (`wait`: the caller has no such child; ECHILD).
+
+### Pipes
+
+A pipe holds 16 KiB. `read` returns what is there (at most the length asked for) and sleeps
+while the pipe is empty and some write end is open; it returns 0 (end of input) when it is
+empty and every write end is closed, including the write ends of a process that has just
+died. `write` copies all the bytes, sleeping while the pipe is full; when every read end is
+closed it returns PeerClosed (-13; EPIPE), or the number of bytes already written. There are
+no signals, so no SIGPIPE. A process that is killed while it sleeps in a pipe call releases its
+descriptors like any other. Rule of thumb: close the ends you do not use, in every process
+that holds them, or the other side never sees the end of input.
+
+### spawn
+
+The request is twelve u64 fields (in this order):
+
+| Field | Meaning |
+|---|---|
+| path_ptr, path_len | absolute path of an ELF file (at most 256 bytes) |
+| argv_ptr, argv_len, argc | `argc` strings, each ended by a NUL byte, one after another (at most 16 KiB, 512 strings). They become argv; the program name is argv[0] and is not added |
+| envp_ptr, envp_len, envc | the same for the environment ("NAME=value"; at most 32 KiB) |
+| fdmap_ptr, fdmap_count | `count` pairs of i32 (descriptor in the child, descriptor in the caller), at most 64. The child gets these and nothing else; close-on-exec flags of the caller do not matter and the child's copies have the flag off |
+| flags | bit 0: also pass every descriptor of the caller that is not close-on-exec, under the same number (the map entries win) |
+| caps | capabilities of the child as a bit mask: 1 Serial, 2 FsRead, 4 FsWrite, 8 Framebuf, 16 Net, 32 Spawn, 64 Device, 128 System. The child gets those of the mask the caller holds (a caller with System can give any). 0 = the caller's own, without Device and System. Serial is always there |
+
+The child has no handles and starts in a new address space with the stack set up as for a
+program the kernel starts: argc, argv, envp, auxv. Errors: NotFound (no such file),
+InvalidArgument (not a static x86-64 ELF, or a bad request), BadHandle (a descriptor in the
+map is not open), PermissionDenied, OutOfMemory (also: no free task slot), TableFull (the
+process table, 256 children and uncollected zombies, is full), BadAddress.
+
+### wait
+
+`wait` collects a child that was started with `spawn` by the calling process. The status is
+the one POSIX programs expect: `(exit code & 0xFF) << 8` when the child called `exit`, and
+the signal number (9) in the low bits when the kernel ended it (a fault, `proc_signal`,
+`kill`). `exit(-1)` is reported as exit code 255. Without `WNOHANG` the call sleeps until a
+child has finished. A child that nobody collects stays as a small entry (a zombie) until the
+parent exits.
+
+When a process exits, its children get a new parent: `seed` once it runs (it is the
+"subreaper"), or nobody. A child without a parent is forgotten when it exits and cannot be
+waited for. Processes that the kernel itself starts (boot tests, the shell's programs,
+drivers) have no parent entry; use `process_wait` on a Process handle or the old `waitpid`
+(32) for those.
+
+### Not done
+
+`execve` (replace the image of the current process): not implemented. The kernel call 404
+covers what `fork` plus `exec` is used for. There are no signals; `proc_signal` (300) kills.
+The child's working directory is not inherited (the kernel has none; the C library keeps one
+per process and the child starts in "/").
 
 ## Shared memory (stage 2, item 12)
 

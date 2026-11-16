@@ -175,8 +175,14 @@ and read the screenshot and the log.
 
 Every boot runs ring 3 checks and prints `[  OK  ] Ring 3 self-test: N checks passed`:
 a process round trip, two tasks with blocking calls, user pointer validation, AVX state, an ELF
-program and a check that no frames leaked after the processes exit. More groups are opt-in,
-by kernel parameter:
+program and a check that no frames leaked after the processes exit. The process model has its
+own always-on check, `process model (pipes, spawn, wait, seed)`: `user/proctest` runs fourteen
+steps (pipes and end of input, a write with no reader, `dup`/`dup2`/`dup3`/`fcntl`, a shared file
+offset, `spawn` with an exact descriptor map, inheritance and close-on-exec, arguments and
+environment, 100 KB through a pipe to a child, exit codes and signals, killing a child that
+sleeps in a pipe read, orphans, 120 spawn/exit cycles, and `seed` restarting a service). Afterwards
+the kernel checks that no frames, kernel objects, pipes or process-table entries are left
+(`[PROC]` line on the serial port). More groups are opt-in, by kernel parameter:
 
 | Parameter | Runs |
 |---|---|

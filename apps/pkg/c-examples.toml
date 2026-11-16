@@ -1,7 +1,7 @@
 name = "c-examples"
 version = "0.1.0"
 gui = "tui"
-description = "C programs built with the musl port: hello, cat, malloc stress, printf with floats, qsort, string and time functions, opendir listing"
+description = "C programs built with the musl port: hello, cat, malloc stress, printf with floats, qsort, string and time functions, opendir listing, pipes and processes"
 arch = "x86_64"
 depends = []
 
@@ -32,3 +32,7 @@ dest = "/usr/bin/c-strtime"
 [[files]]
 src = "../c-examples/out/c-ls"
 dest = "/usr/bin/c-ls"
+
+[[files]]
+src = "../c-examples/out/c-pipe"
+dest = "/usr/bin/c-pipe"

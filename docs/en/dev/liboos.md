@@ -97,10 +97,11 @@ pub fn uptime_ticks() -> u64;
 - `uptime_ticks` counts 100 Hz ticks since boot (10 ms resolution). For finer time use
   `screen::clock_ns`.
 
-Not available: environment variables (the kernel passes an empty `envp`), a working directory,
-starting other programs (no `spawn`, `exec`, `fork`; `sys::nr::WAITPID` exists but has no
-wrapper and nothing to wait for), threads, signals. A program started from the shell gets the
-capabilities Serial, FsRead, FsWrite and Framebuf. It has no Net, so there are no sockets.
+`args.env()` lists the environment strings ("NAME=value") the parent passed and
+`args.getenv("NAME")` looks one up. Starting other programs is in "Processes and pipes" below.
+
+Not available: a working directory, `exec`/`fork`, threads, signals. A program started from the
+shell gets the capabilities Serial, FsRead, FsWrite, Framebuf, Net and Spawn.
 
 ## Console output and input
 
@@ -581,6 +582,55 @@ pub struct Resource(pub Handle);       // DMA authority for MemoryRegion::create
 An MMIO range arrives as a `MemoryRegion` handle of kind `MmioRegion` and is mapped uncached with
 the same `map` call. `user/uartdrv` is a complete ring 3 driver for COM2 and the best example.
 
+## Processes and pipes (`process`)
+
+`liboos::process` wraps system calls 400 to 406
+([System call ABI](../syscall-abi.md), "Processes and descriptors"). Errors are the kernel's
+negative codes (`sys::err`, including `WOULD_BLOCK` and `NO_CHILD`).
+
+```rust
+pub struct Fd;                                  // owned descriptor, closed on drop
+impl Fd {
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize>;      // Ok(0) = end of input
+    pub fn write(&self, buf: &[u8]) -> Result<usize>;
+    pub fn write_all(&self, buf: &[u8]) -> Result<()>;
+    pub fn read_to_end(&self) -> Result<Vec<u8>>;
+    pub fn try_clone(&self) -> Result<Fd>;                    // dup
+    pub fn set_cloexec(&self, on: bool) -> Result<()>;
+    pub fn set_nonblocking(&self, on: bool) -> Result<()>;
+    pub fn kind(&self) -> Result<i64>;                        // 1 console, 2 file, 3/4 pipe end
+}
+pub fn open(path: &str, flags: u64) -> Result<Fd>;
+pub fn pipe() -> Result<(Fd, Fd)>;                            // (read end, write end)
+pub fn dup2(old: i32, new: i32) -> Result<i32>;
+pub fn dup3(old: i32, new: i32, cloexec: bool) -> Result<i32>;
+pub fn getppid() -> u32;
+
+pub fn spawn(path: &str, args: &[&str]) -> Result<u32>;       // console on 0, 1, 2
+pub fn spawn_with(o: &SpawnOptions) -> Result<u32>;           // explicit descriptor map, env, caps
+pub fn wait(pid: Option<u32>, nohang: bool) -> Result<Option<(u32, Status)>>;
+pub fn wait_pid(pid: u32) -> Result<Status>;
+pub struct Status;  // code() -> Option<i32>, signal() -> Option<i32>, success()
+
+pub struct Command;  // new(path), arg, env, stdin, stdout, stderr, fd, clear_fds, caps, spawn
+pub struct Child;    // pid; wait(), try_wait()
+```
+
+```rust
+let (r, w) = process::pipe()?;
+let child = process::Command::new("/usr/bin/c-cat").stdin(&r).spawn()?; // 1 and 2: the console
+drop(r);                  // only the child reads
+w.write_all(b"hello\n")?;
+drop(w);                  // end of input
+let status = child.wait()?;
+```
+
+- `Command` gives the child its descriptors by reference: `stdin(&fd)` makes the child's 0 a
+  copy of `fd`. By default the child has the caller's 0, 1 and 2; `clear_fds` removes them.
+- Close the ends you do not use. The other side sees end of input only when every write end,
+  in every process, is closed. `Fd` closes on drop, so `drop(w)` is the way.
+- `spawn` needs the Spawn capability, which programs started from the shell have.
+
 ## Raw system calls (`sys`)
 
 `sys::syscall0` to `sys::syscall3` issue `SYSCALL` with up to three arguments, `sys::nr` has
@@ -592,10 +642,10 @@ capabilities for most of them. To add a call, see [Kernel hacking](kernel-hackin
 
 ## What does not exist yet
 
-- Environment variables and a working directory.
+- A working directory.
 - Directory listing, `stat`, `mkdir`, `unlink`, `rename` from ring 3.
 - Sockets and any network access.
-- `spawn`, `exec`, `wait` for other programs; threads; signals.
+- `exec` and `fork`; threads; signals.
 - Wall-clock time and time zones.
 - `std`, `eprintln!`, floating point math functions such as `sin` and `sqrt` (arithmetic on
   `f32` and `f64` works, with SSE2; write the functions or use a `no_std` crate such as `libm`).

@@ -42,6 +42,13 @@ extern "C" {
 #define OOS_SYS_SOCK_OPEN     340
 #define OOS_SYS_CLOCK_UNIX    352
 #define OOS_SYS_GETRANDOM     353
+#define OOS_SYS_PIPE          400
+#define OOS_SYS_DUP           401
+#define OOS_SYS_DUP3          402
+#define OOS_SYS_FCNTL         403
+#define OOS_SYS_SPAWN         404
+#define OOS_SYS_WAIT          405
+#define OOS_SYS_GETPPID       406
 #define OOS_SYS_SET_FS_BASE   380
 #define OOS_SYS_CLOCK_REAL_NS 381
 
@@ -61,6 +68,19 @@ extern "C" {
 #define OOS_E_PEER_CLOSED      13
 #define OOS_E_TABLE_FULL       14
 #define OOS_E_TIMEOUT          15
+#define OOS_E_WOULD_BLOCK      16
+#define OOS_E_NO_CHILD         17
+
+/* fcntl command of the kernel (not in POSIX): what a descriptor is.
+ * 1 console, 2 file, 3 pipe read end, 4 pipe write end; negative = not open. */
+#define OOS_F_KIND             1024
+#define OOS_KIND_CONSOLE       1
+#define OOS_KIND_FILE          2
+#define OOS_KIND_PIPE_R        3
+#define OOS_KIND_PIPE_W        4
+
+/* open() flag of the kernel call: close-on-exec on the new descriptor */
+#define OOS_OPEN_CLOEXEC       8
 
 /* ---- the instruction ---- */
 static inline long oos_syscall0(long n)
@@ -132,6 +152,8 @@ static inline long oos_ret(long r, int fallback)
 	case OOS_E_PEER_CLOSED: errno = EPIPE; break;
 	case OOS_E_TABLE_FULL: errno = EMFILE; break;
 	case OOS_E_TIMEOUT: errno = ETIMEDOUT; break;
+	case OOS_E_WOULD_BLOCK: errno = EAGAIN; break;
+	case OOS_E_NO_CHILD: errno = ECHILD; break;
 	default: errno = fallback; break;
 	}
 	return -1;

@@ -86,6 +86,9 @@ pub struct Info {
     pub state: u8,
     pub local: Addr,
     pub remote: Addr,
+    /// TCP: bytes queued but not yet acknowledged by the peer. Wait for 0 before closing
+    /// when the data must arrive: `sock_close` gives what is left only 3 s.
+    pub unacked: u32,
 }
 
 /// One entry of a [`poll`] set.
@@ -204,6 +207,7 @@ impl Socket {
             state: rec[1],
             local: Addr::new([rec[4], rec[5], rec[6], rec[7]], u16::from_le_bytes([rec[8], rec[9]])),
             remote: Addr::new([rec[12], rec[13], rec[14], rec[15]], u16::from_le_bytes([rec[10], rec[11]])),
+            unacked: u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]),
         })
     }
 }

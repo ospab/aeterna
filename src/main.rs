@@ -375,6 +375,7 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     } else {
         ring3_self_test();
         start_devmgr();
+        start_seed();
         boot_log!(Status::Ok, "Console", "ready");
         framebuffer::draw_char('\n', COLOR_WHITE, COLOR_BG);
         // System update: the console is up, so tell the loader this kernel started well.
@@ -422,6 +423,96 @@ fn start_devmgr() {
             Err(e) => serial_line!("[DEVMGR] cannot start: {}", e.as_str()),
         }
     }
+}
+
+/// Start seed (user/seed), the first service process: it reads /etc/seed.conf, starts the
+/// services listed there and restarts the ones marked `restart`. It adopts orphans. Started
+/// after the boot self-tests. Without seed in the image the system boots as before.
+fn start_seed() {
+    #[cfg(user_seed)]
+    {
+        use ospab_os::core::scheduler::Capability;
+        static SEED: &[u8] = include_bytes!(env!("OOS_USER_SEED"));
+        if ospab_os::arch::x86_64::boot::cmdline_get("seed") == "off" {
+            serial_line!("[SEED] disabled by seed=off");
+            return;
+        }
+        for d in ["/usr", "/usr/sbin", "/etc"] {
+            if !ospab_os::fs::exists(d) {
+                ospab_os::fs::mkdir(d);
+            }
+        }
+        ospab_os::fs::write_file("/usr/sbin/seed", SEED);
+        if !ospab_os::fs::exists("/etc/seed.conf") {
+            ospab_os::fs::write_file(
+                "/etc/seed.conf",
+                b"# Services started by seed at boot (docs/en/architecture.md, \"Processes\").\n\
+# name  policy  path  [arguments...]      policy: once | restart | restart:N\n",
+            );
+        }
+        let caps = alloc::vec![
+            Capability::Serial, Capability::FsRead, Capability::FsWrite,
+            Capability::Spawn, Capability::Framebuf, Capability::Net,
+        ];
+        match ospab_os::core::elf::spawn("seed", SEED, &["/usr/sbin/seed"], caps) {
+            Ok(pid) => {
+                // It adopts the children of processes that exit.
+                ospab_os::core::proc::set_subreaper(pid);
+                serial_line!("[SEED] started, pid {}", pid);
+            }
+            Err(e) => serial_line!("[SEED] warning: cannot start seed: {}", e.as_str()),
+        }
+    }
+    #[cfg(not(user_seed))]
+    serial_line!("[SEED] warning: seed is not in the boot image; booting without it");
+}
+
+/// Boot test of the process model (user/proctest): runs the program, then checks that no
+/// frames, kernel objects, pipes or process-table entries were left behind. Returns whether
+/// everything passed. Prints the details to serial as [PROC].
+#[cfg(user_proctest)]
+fn proc_self_test() -> bool {
+    use ospab_os::core::scheduler::{self, Capability};
+    static PROCTEST: &[u8] = include_bytes!(env!("OOS_USER_PROCTEST"));
+    static SEED: &[u8] = include_bytes!(env!("OOS_USER_SEED"));
+    if !ospab_os::fs::exists("/tmp") {
+        ospab_os::fs::mkdir("/tmp");
+    }
+    ospab_os::fs::write_file("/tmp/proctest", PROCTEST);
+    ospab_os::fs::write_file("/tmp/seed", SEED);
+    let settle = || {
+        for _ in 0..20 {
+            scheduler::sys_yield();
+        }
+    };
+    settle();
+    let frames0 = ospab_os::mm::physical::frames_free();
+    let objs0 = ospab_os::core::object::live_objects();
+    let pipes0 = ospab_os::core::pipe::live_pipes();
+    let procs0 = ospab_os::core::proc::entries();
+    let caps = alloc::vec![
+        Capability::Serial, Capability::FsRead, Capability::FsWrite,
+        Capability::Spawn, Capability::Framebuf,
+    ];
+    let code = match ospab_os::core::elf::spawn("proctest", PROCTEST, &["/tmp/proctest"], caps) {
+        Ok(pid) => scheduler::wait_pid_timeout(pid, 3000),
+        Err(e) => {
+            serial_line!("[PROC] cannot start proctest: {}", e.as_str());
+            return false;
+        }
+    };
+    settle();
+    ospab_os::fs::remove("/tmp/proctest");
+    ospab_os::fs::remove("/tmp/seed");
+    let frames_lost = frames0 as i64 - ospab_os::mm::physical::frames_free() as i64;
+    let objs = ospab_os::core::object::live_objects() as i64 - objs0 as i64;
+    let pipes = ospab_os::core::pipe::live_pipes() as i64 - pipes0 as i64;
+    let procs = ospab_os::core::proc::entries() as i64 - procs0 as i64;
+    serial_line!(
+        "[PROC] proctest exit {:?}; left over: {} frames, {} objects, {} pipes, {} process entries",
+        code, frames_lost, objs, pipes, procs
+    );
+    code == Some(0) && frames_lost == 0 && objs == 0 && pipes == 0 && procs == 0
 }
 
 /// Run the boot-time ring-3 programs and check their exit codes and that every
@@ -494,6 +585,10 @@ fn ring3_self_test() {
             }
         }
     }
+
+    // Process model: pipes, dup, spawn, wait, inheritance, seed (user/proctest).
+    #[cfg(user_proctest)]
+    check("process model (pipes, spawn, wait, seed)", proc_self_test());
 
     // IPC: an echo server and a client, both ELF programs built with liboos. The client
     // checks messages, notifications, handle transfer both ways, rights and error codes,

@@ -392,6 +392,7 @@ pub fn spawn_user_task(
     tcb.capabilities = capabilities;
     tcb.kstack_phys = kstack_phys;
     tcb.kstack_top = kstack_top;
+    tcb.fds = crate::core::fd::FdTable::with_console();
 
     let r = SCHED.lock().insert(tcb);
     match r {
@@ -605,7 +606,10 @@ fn take_dead_task() -> Option<TaskControlBlock> {
 /// OBJ and HEAP). Safe because the task is off the table and was not the running one: its
 /// kernel stack and address space are not in use.
 fn teardown(t: TaskControlBlock) {
-    let TaskControlBlock { pid, kstack_phys, cr3, own_cr3, handles, ipc_wait, .. } = t;
+    let TaskControlBlock { pid, kstack_phys, cr3, own_cr3, handles, ipc_wait, fds, .. } = t;
+    // Close the descriptors first (pipe ends wake their peers), then tell the process table.
+    drop(fds);
+    crate::core::proc::task_reaped(pid);
     if kstack_phys != 0 {
         crate::mm::physical::free_frames(kstack_phys, KSTACK_FRAMES);
     }
@@ -1026,5 +1030,51 @@ pub fn name_from_snapshot(s: &TaskSnapshot) -> &str {
         "task"
     } else {
         core::str::from_utf8(&s.name[..len]).unwrap_or("task")
+    }
+}
+
+// ─── Process model additions (core/proc.rs, core/fd.rs) ──────────────────────────────
+
+/// Like [`spawn_user_task`], and the new task starts with the descriptor table `fds`
+/// (installed before the task becomes visible to the timer interrupt).
+pub fn spawn_user_task_fds(
+    name: &str,
+    priority: Priority,
+    cr3: u64,
+    entry: u64,
+    user_stack: u64,
+    capabilities: alloc::vec::Vec<Capability>,
+    fds: crate::core::fd::FdTable,
+) -> Option<TaskId> {
+    use crate::arch::x86_64::gdt_simple;
+    if !is_initialized() {
+        return None;
+    }
+    let kstack_phys = crate::mm::physical::alloc_frames(KSTACK_FRAMES)?;
+    let hhdm = crate::arch::x86_64::boot::hhdm_offset().unwrap_or(0);
+    let kstack_top = kstack_phys + hhdm + KSTACK_FRAMES * crate::mm::physical::FRAME_SIZE;
+
+    let mut tcb = new_tcb(name, priority);
+    tcb.frame[16] = entry;
+    tcb.frame[17] = gdt_simple::USER_CS as u64;
+    tcb.frame[18] = 0x202; // RFLAGS (IF=1)
+    tcb.frame[19] = user_stack;
+    tcb.frame[20] = gdt_simple::USER_DS as u64;
+    tcb.cr3 = cr3;
+    tcb.stack_pointer = user_stack;
+    tcb.instruction_pointer = entry;
+    tcb.has_frame = true;
+    tcb.capabilities = capabilities;
+    tcb.kstack_phys = kstack_phys;
+    tcb.kstack_top = kstack_top;
+    tcb.fds = fds;
+
+    let r = SCHED.lock().insert(tcb);
+    match r {
+        Ok(pid) => Some(pid),
+        Err(_) => {
+            crate::mm::physical::free_frames(kstack_phys, KSTACK_FRAMES);
+            None
+        }
     }
 }
