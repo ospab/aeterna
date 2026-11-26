@@ -6,7 +6,9 @@
 не ответил, адрес становится link-local `169.254.1.1`, а лог загрузки показывает предупреждение.
 
 Протоколы: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS (с `/etc/resolv.conf`, по умолчанию
-Cloudflare и Google), NTP и клиент TLS 1.3, которым пользуются `curl`, `tomato` и `ostp`.
+Cloudflare и Google), NTP и клиент TLS 1.2, которым пользуются `curl`, `tomato`, `surf` и
+загрузка подписок `ostp`. Программы получают сокеты через системные вызовы 340–354
+([Системные вызовы](syscall-abi.md)).
 
 ```
 # ip addr          адреса (lo и eth0), запасной адрес без DHCP помечен

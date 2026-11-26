@@ -15,9 +15,10 @@ All primitives are in `core/sync.rs`.
 | `IrqCounter` | A counter or index shared with interrupt handlers. A plain relaxed atomic. |
 | `irq_save` / `irq_restore` / `without_interrupts` | A bare interrupt-off section, no data attached. |
 
-`static mut` is not used for shared state in `core/`, `mm/` and `vfs/`. What remains
-(driver register blocks, NIC rings, the TCP table) is touched only from one context, or
-under the `NET_BUSY` rule described below.
+`static mut` is not gone yet (ROADMAP item 6). Examples are the object tables in
+`core/object.rs` (reached under the OBJ lock), driver register blocks, NIC rings and the TCP
+table. They are touched only from one context, under a lock, or under the `NET_BUSY` rule
+described below. All of this assumes one CPU.
 
 ### Rules
 
@@ -136,33 +137,35 @@ the parent if it sleeps in `wait`.
 
 `core/object.rs`. Each process has a handle table of up to 256 entries. A handle is
 `(generation << 16) | (slot + 1)`, carries rights and refers to an object: Process, Thread,
-Channel, Notification, Reply, MemoryRegion, MmioRegion, Interrupt, IoPortRange or Resource.
+Channel, Notification, Reply, MemoryRegion, MmioRegion, Interrupt, IoPortRange, Resource or
+PciDevice.
 An object lives while a handle or an in-flight message refers to it. Process exit closes all
 its handles. Details and numbers: [System call ABI](syscall-abi.md).
 
 ## File descriptors
 
-`core/fd.rs`. Every task has its own table in its control block.
+`core/fd.rs`. Every task has its own table of at most 64 slots in its control block.
 
-- fd 0, 1, 2 are stdin, stdout and stderr. They always exist, are not stored in the table and
-  cannot be closed. The system call layer routes them to the console (or to the shell's pipe
-  or redirect).
-- fd 3 and up are VFS files. An entry holds the absolute path, the offset and the access mode.
-  The table holds at most 64 descriptors including the three standard ones.
-- `open`, `read`, `write`, `seek` and `close` in `vfs/mod.rs` look up the descriptor of the
-  calling task with `with_current_fds`, copy what they need, and do the file I/O after the
-  scheduler lock is released.
-- A new process starts with an empty table. A kernel thread has a table as well; DOOM uses
-  its own and closes leftovers with `close_all_vfs_fds`.
+- A slot points to a shared open-file object: stdin, stdout or stderr of the console, an open
+  VFS file, or one end of a pipe. The close-on-exec flag belongs to the slot.
+- A process started by the kernel without a descriptor map has the console in slots 0, 1 and 2.
+  They can be closed and replaced like any other. `spawn` (404) gives a child only the
+  descriptors the caller names.
+- A file object holds the absolute path, the offset and the access mode. `dup` and `spawn`
+  share the object, so they share the offset. Two separate `open` calls have separate offsets.
+- The system call layer looks up the object and calls `file_read`, `file_write` and
+  `file_seek` in `vfs/mod.rs`. The file I/O runs after the scheduler lock is released.
+- The `sys_*` functions in `vfs/mod.rs` are the in-kernel API for kernel threads (console,
+  DOOM). They use slots 3 and up; DOOM closes leftovers with `close_all_vfs_fds`.
 
-A descriptor does not survive its process: when the task is reaped, its table is dropped. The
-offset is per descriptor, so two processes reading the same file do not disturb each other.
+A table does not survive its process: when the task is reaped, it is dropped, and the last
+reference closes the object.
 
 ## Console input for ring-3 programs
 
-`read(0, ...)` in a program started by the shell goes through `syscall_read`:
+A `read` on the console stdin object goes through `console_read` in `core/syscall/mod.rs`:
 
-1. If the shell's stdin is a pipe or a here-string, the data comes from there. An exhausted
+1. If the shell's stdin is piped or redirected, the data comes from there. An exhausted
    source returns 0 (end of input).
 2. Otherwise `core/stdin.rs` runs a line discipline over the keyboard. The call sleeps
    (yielding the CPU) until a line is complete, then returns up to `len` bytes of it. The rest
@@ -189,7 +192,8 @@ returns to the program. The stdin state belongs to one pid and is cleared when a
 reads, so leftover input of a killed program is not given to the next one.
 
 When no ring-3 program is in the foreground, the shell reads the keyboard itself with its own
-line editor (history, completion, Ctrl+A/E/K/W). The two paths do not share state.
+line editor (history, completion, Ctrl+A/E/K/W). The two paths do not share state. The shell
+does not wait for a program started with `&` and does not kill it on Ctrl+C.
 
 ## Boot tests
 

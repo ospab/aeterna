@@ -111,6 +111,34 @@ becomes fd 0. A closed or unknown descriptor gives BadHandle (-11; it was -1 bef
 a write end, writing a read end or the console's stdin, and so on, give BadHandle too. The
 file calls need the FsRead and FsWrite capabilities; pipes need none.
 
+## Paths, tasks, memory and system information
+
+Implementation: `core/syscall/mod.rs`. A path is a pointer and a length (at most 256 bytes).
+
+| No. | Call | Arguments → result |
+|---|---|---|
+| 6 | mkdir | path*, length → 0 (needs FsWrite) |
+| 7 | remove | path*, length → 0, NotFound if it cannot be removed (needs FsWrite) |
+| 8 | rename | from*, from length, to*, to length → 0 (needs FsWrite) |
+| 9 | stat | path*, length, out* → 0; 16 bytes: size (u64), 1 for a directory else 0 (u8), 7 zero bytes (needs FsRead) |
+| 20 | yield | → 0 |
+| 22 | getpid | → pid |
+| 23 | spawn (legacy) | name*, length, priority → pid of a task with no code. Needs Spawn or System. Use 404 to start programs |
+| 24 | preempt_control | disable (0 or 1) → 0; switches preemption off or on for the caller. No capability is checked |
+| 32 | waitpid (legacy) | pid → 0 after the task has finished; the exit status is not returned. Use 405 |
+| 40 | mmap | hint (ignored), size, flags (ignored) → address of new zeroed, writable pages |
+| 41 | munmap | address (page aligned), size → 0 |
+| 50 | sysinfo | what → value: 0 total memory, 1 usable memory (bytes), 2 number of tasks |
+| 51 | uptime | → 100 Hz ticks since boot |
+| 52 | get_tasks | → number of tasks |
+| 70 | cap_delegate | pid, capability (31 FsRead, 32 FsWrite, 37 Net, 38 System, 39 Device) → 0. The caller must hold the capability, and only a caller with System can grant it |
+| 80 | med_assign | id → 0; stores a number in the task. Needs System or MemHuge. Nothing reads it for scheduling (not tested) |
+| 110 | dev_detach | device (0 RTL8139, 1 NVMe) → 0; the in-kernel driver lets go. Needs Device |
+
+The numbers 60 to 62, 100, 120 to 122 and 130 (raw port I/O, `irq_wait`, `vfs_register`, shared
+memory by physical address, `dma_alloc`) are removed. Hardware is reached through handles
+(240 to 254).
+
 ## Processes and descriptors (stage 0 item 5, stage 3 item 14)
 
 There is no `fork`. A process starts another with `spawn`: the kernel loads an ELF file from
@@ -261,6 +289,8 @@ needs the Framebuf capability (the shell gives it to every program it starts).
 | 262 | screen_flush | → 0; the caller must own the screen |
 | 263 | kbd_mode | raw (0 or 1) → 0 |
 | 264 | kbd_event | → event, 0 if the queue is empty |
+| 265 | mouse_poll | packet* → 1 if a packet was written, 0 if there is no event; the caller must own the screen. The packet is 24 bytes: `dx`, `dy` (i32), `abs_x`, `abs_y` (u32), `buttons`, `is_absolute` (u8), `scroll` (i8), padding |
+| 266 | screen_flush_rect | x \| y << 32, w \| h << 32 → 0; as screen_flush, for one rectangle |
 | 270 | clock_ns | → monotonic nanoseconds since boot |
 | 310 | screen_wait_vblank | → 0 after the start of a vertical blank, -7 if not supported |
 
@@ -359,7 +389,7 @@ New Resource kind `PCI` (2): list and claim PCI functions. Only the kernel creat
 | No. | Call | Arguments → result |
 |---|---|---|
 | 290 | pci_enum | resource (PCI, READ), index, out* → 0; fills a 168-byte `PciInfo` (bdf, ids, class, IRQ line and pin, owner 0 free / 1 kernel / 2 ring 3, MSI and MSI-X capability offsets, 6 BARs: base, size, flags 1 present, 2 I/O, 4 64-bit, 8 prefetchable). NotFound past the last function |
-| 291 | pci_claim | resource (PCI, WRITE), bdf (bus<<8 \| dev<<3 \| func), flags → PciDevice handle. Flag 1: take the function from an in-kernel driver (it must support release, today the e1000). Busy if owned; NotSupported if the kernel driver cannot let go |
+| 291 | pci_claim | resource (PCI, WRITE), bdf (bus<<8 \| dev<<3 \| func), flags → PciDevice handle. Flag 1: take the function from an in-kernel driver (it must support release, today the e1000 and the RTL8139). Busy if owned; NotSupported if the kernel driver cannot let go |
 | 292 | pci_open | device (WRITE), kind, index → handle. Kind 0: memory BAR `index` as MmioRegion (the BAR must be page aligned, not in RAM); 1: I/O BAR as IoPortRange; 2: the legacy interrupt line as Interrupt (Busy if an in-kernel driver of another function shares the line) |
 | 293 | pci_cfg_read | device (READ), offset, size (1, 2, 4) → value |
 | 294 | pci_cfg_write | device (WRITE), offset, size, value → 0. Refused (PermissionDenied) for offsets 0..3, the BARs (0x10..0x27) and the ROM base and capability pointer (0x30..0x34) |
@@ -429,6 +459,26 @@ not wait on the network.
 Example: `apps/ostp` (the OSTP client: a UDP or TCP carrier to the server, a SOCKS5 and HTTP
 CONNECT proxy on 127.0.0.1:1088 and a control socket on UDP 127.0.0.1:1089, all in one sock_poll
 loop).
+
+## Kernel HTTP client (280)
+
+Implementation: `core/syscall/ostp.rs`; wrappers `http_get` and `http_fetch` in
+`user/liboos/src/ostp.rs`. Needs Net or System. The number is historical: it used to control an
+OSTP client inside the kernel. That client is removed.
+
+| No. | Call | Arguments → result |
+|---|---|---|
+| 280 | op 6, http_get | request* (url pointer u64, url length u32, output pointer u64, maximum u32) → body bytes, at most 512 KiB |
+| 280 | op 9, http_fetch | request* (the same four fields, then a pointer to the reply record) → body bytes, at most 1 MiB. The record holds status (u32), truncated (u32), content type length, URL length (u32), content type (64 bytes), final URL (512 bytes) |
+
+The first argument is the operation, the second the request. Other operations give
+InvalidArgument. The client follows `/etc/proxy.conf` ([Networking](networking.md)).
+
+## Kernel self-tests (360)
+
+`selftest` (id, argument) → 0 pass, 1 fail, -1 unknown id. Ids: 1 memory, 2 scheduler, 3 network,
+4 audio, 5 benchmark (argument: iterations), 6 network diagnostics. The output goes to the
+console. It is used by the `testbox` package. No capability is checked.
 
 ## C library support (380 to 399)
 

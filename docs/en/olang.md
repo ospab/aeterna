@@ -38,9 +38,9 @@ from stdin, `null` at end of input).
   get (W^X). Only the interpreter exists. The `build` / `check` commands and bundling a script into
   an executable are not ported either.
 - No networking yet: `listen`, `accept`, `read`, `write`, `close`, `TcpListener::bind` stay in the
-  language but fail with the runtime error "networking is not available to programs yet". Ring-3
-  sockets arrive with the network server. `Command::run` fails the same way (no way to start a
-  program from a program yet).
+  language but fail with the runtime error "networking is not available to programs yet". The
+  system has socket calls now, but `ol` does not use them yet. `Command::run` fails the same way:
+  `ol` does not use `spawn` yet.
 - Synchronous: no tokio. `spawn("f", args)` runs `f` to completion in place instead of on a green
   thread.
 - `time()` returns milliseconds since boot (the original returns Unix time).
@@ -49,8 +49,8 @@ from stdin, `null` at end of input).
   was lost; here it takes effect.
 - Division by zero is a runtime error instead of a crash; integer overflow wraps.
 - Calls nest as deep as the interpreter stack allows (2 MiB, about 500+ levels of simple
-  recursion); beyond that you get a runtime error. The program heap is 4 MiB (liboos), so large
-  arrays or strings run out of memory quickly.
+  recursion); beyond that you get a runtime error. The program heap starts at 4 MiB and grows
+  on demand ([liboos](dev/liboos.md), "The heap").
 - Struct fields print in alphabetical order (BTreeMap instead of HashMap).
 - Files go through the VFS syscalls: `File::write_to_string` writes with open mode 1; stdin is
   read one byte at a time, so the REPL line editor only supports Backspace.

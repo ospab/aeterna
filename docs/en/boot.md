@@ -116,6 +116,7 @@ Boot the live ISO in UEFI mode for it, or choose "Erase entire disk".
 | ISO9660 tree | `/boot/bios.img`, `/boot/KERNEL`, `/boot/ospab.cfg`, `/EFI/BOOT/BOOTX64.EFI`, `/EFI/OSPAB/OSPABLDR.EFI`, `/boot/boot.cat` |
 | El Torito, BIOS | `/boot/bios.img`, no emulation, 4 sectors (stage 1 plus padding), boot info table |
 | El Torito, UEFI | GPT partition 2 (no second copy of the image) |
+| `/packages/p1.tmt` ... | packages for the installer, in the ISO9660 tree and in the EFI image; loaded as modules `pkg1` ... ([Building](building.md), "Packages on the ISO") |
 
 `/boot/bios.img` is stage 1 (offset 0, padded to 2048 bytes) followed by stage 2 (offset `0x800`).
 All three ways to start work:
@@ -270,8 +271,11 @@ The `win` entry above shows on UEFI only.
 The installed menu has no Live or Installer entry. The live ISO adds Live and Installer
 (`mode=live`, `mode=installer`) and loads three modules for the installer: the kernel, the UEFI
 loader (`/EFI/OSPAB/OSPABLDR.EFI`) and the BIOS image (`/boot/bios.img`).
-Kernel parameters: `debug=1`, `persist=ro`, `selftest=ipc|mem|all`, `session=desktop`, `mode=`.
-`selftest=mem` needs a second serial port (COM2).
+Kernel parameters: `debug=1`, `persist=ro`, `selftest=ipc|mem|sched|all` (a comma-separated
+list), `session=desktop`, `mode=`, `devmgr=off` (no device manager), `seed=off` (no `seed`),
+`amdgpu.off=1` and `amdgpu.flip=1` ([Hardware](hardware.md)). The loader itself adds
+`update_try=1` and `update_fallback=1` (below). `selftest=mem` needs a second serial port
+(COM2).
 
 ## Updating the system
 
@@ -311,7 +315,7 @@ INT 13h:
 
 1. `pending=1`, `tries>0`: when an `ospab` entry that boots `kernel=` is started, `tries` is
    decreased and written back before the jump, and `update_try=1` is added to the kernel command line.
-2. The kernel reaches the point where the console is ready (the `Console ready` line) and, because
+2. The kernel reaches the point where the console is ready (the `Console: ready` line) and, because
    of `update_try=1`, writes `pending=0 tries=0`. The update is confirmed.
 3. `pending=1`, `tries=0`: the kernel did not confirm in 2 boots. The loader writes
    `pending=0 failed=1`, replaces `kernel=` with `old=` in every entry (and in its modules), adds

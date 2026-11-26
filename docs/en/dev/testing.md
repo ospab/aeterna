@@ -191,7 +191,7 @@ the kernel checks that no frames, kernel objects, pipes or process-table entries
 | `selftest=sched` | lock rules and tasks with their own descriptor tables (`core/selftest.rs`) |
 | `selftest=all` | all of them; groups can be combined: `selftest=ipc,mem` |
 
-Tests of the running system are in the `testbox` package (`tomato -S testbox`), not in the
+Tests of the running system are in the `testbox` package (`tomato install testbox`), not in the
 shell. It is a ring 3 program:
 
 ```

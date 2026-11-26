@@ -10,7 +10,8 @@ English and Russian.
 A disk made by **Mode 1** boots on both BIOS and UEFI machines. **Mode 2** (alongside) needs UEFI:
 it is refused when the live system runs on BIOS, because it would have to replace the boot code in the
 MBR of the other systems. Both modes work from a live system started on UEFI. **Mode 3** (upgrade)
-works on both.
+works on both. For **Mode 4** the firmware modes depend on the layout you make
+([Mode 4](#mode-4-custom-partitioning-advanced)).
 
 ## Options
 

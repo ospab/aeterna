@@ -15,6 +15,28 @@
 The default repository is `https://tmt.ospab.org/x86_64/`. Add `repo=<url>` lines to
 `/etc/tomato.conf` to use another one (plain `http://` is allowed for local testing).
 
+## Packages in the source tree
+
+Versions are the ones in `apps/pkg/`. This list does not say what is uploaded to the repository.
+
+| Package | Version | Contents |
+|---|---|---|
+| `desktop` | 0.1.2 | the desktop and its applications ([GUI](gui.md)) |
+| `surf` | 0.3.0 | web browser ([Surf](surf.md)) |
+| `sysmon` | 0.2.0 | system monitor ([sysmon](sysmon.md)) |
+| `tomato-gui` | 0.1.0 | graphical package store |
+| `ostp` | 0.2.0 | OSTP client and proxy ([Networking](networking.md)) |
+| `testbox` | 0.2.0 | tests and benchmark ([Testing](dev/testing.md)) |
+| `drv-e1000`, `drv-rtl8139` | 0.1.0 | ring-3 network drivers ([Drivers](dev/drivers.md)) |
+| `lua` | 5.4.7 | Lua interpreter, built with the C library |
+| `c-examples` | 0.1.0 | C example programs ([C programs](dev/c-programs.md)) |
+| `olang` | 0.1.0 | the `ol` interpreter ([olang](olang.md)) |
+| `drift` | 0.2.0 | game ([drift](drift.md)) |
+| `beeb` | 0.1.2 | BBC Micro emulator ([beeb](beeb.md)) |
+| `gfxtest`, `tone` | 0.1.0 | screen and sound tests |
+| `hello-tmt`, `cowsay`, `calc`, `hello-gui` | 0.1.0 | sample programs; `ospab-apps` 0.1.0 installs the first three |
+| `ospab-base` | kernel version and build number | the system itself (below) |
+
 ## How packages are checked
 
 - The index is signed with Ed25519. The public key is compiled into the system

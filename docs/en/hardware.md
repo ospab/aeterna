@@ -30,14 +30,14 @@ mode, and `display list` shows just that one.
 |---|---|
 | Modes | any WxH from 640x480 up to the device limit and its video memory (32 bpp needs `W*H*4` bytes); the width is rounded down to a multiple of 8 (the adapter shears rows otherwise: 1366 becomes 1360) |
 | Presets | 1024x768, 1280x720 (`hd`), 1280x800, 1280x1024, 1366x768, 1600x900, 1920x1080 (`fullhd`), 2560x1440 (`2k`), 3840x2160 (`4k`); only those that fit are listed |
-| Switch | `display set fullhd` or Settings > Display. The framebuffer address, size and pitch are reprogrammed, the console is redrawn and the desktop lays out again |
+| Switch | `display set fullhd`. The framebuffer address, size and pitch are reprogrammed and the console is redrawn |
 | Saved | `/etc/display.conf` (`mode=`, `auto=`, `scale=`), applied after the console starts |
 | Console font | 8x16, scaled by an integer: automatically 2x from 2560 px wide (`display scale 1\|2\|auto`) |
 
 Autofit makes the guest follow the VMware window, as VMware Tools does. The kernel opens the
 GuestRPC channels over the backdoor (port 0x5658, command 0x1E). On an RPCI channel it tells the
 host `tools.capability.resolution_set 1`, and on a TCLO channel it answers `Resolution_Set <w> <h>`
-with `OK `. The channels are polled from the console idle loop and the desktop loop, at most every
+with `OK `. The channels are polled from the console idle loop, at most every
 100 ms. Autofit is on by default under VMware. `display set` turns it off and `display auto` turns
 it back on. It needs the VMware option View > Autofit Guest and does nothing outside VMware.
 Without VMware Tools the host may not send `Resolution_Set` at all. `display set` still works
@@ -56,7 +56,7 @@ one whose frame counter runs, and `screen_wait_vblank` (syscall 310) waits for t
 vblank on it. Nothing is written to the GPU.
 
 Untested: everything above on real hardware. Page flip (`amdgpu.flip=1` on the kernel command
-line, off by default; set `amdgpu.flip=1`) only checks the surface layout and prepares a second buffer behind the
+line, off by default) only checks the surface layout and prepares a second buffer behind the
 framebuffer in VRAM; nothing calls it yet, so it has no visible effect.
 
 Other AMD GPUs are only named in the boot log. Virtual machines have no AMD GPU and the code

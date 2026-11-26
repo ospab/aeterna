@@ -1,8 +1,8 @@
 # Writing a GUI application
 
 An app depends on one crate, `oos-ui`, and uses its module `oos_ui::app`. It never touches the
-window manager. The same code runs inside the kernel desktop today and as a ring-3 process
-later (see [gui.md](gui.md)).
+window manager. Today an application runs inside the `desktop` process (ring 3). Later it can
+be a process of its own with the same code (see [gui.md](gui.md)).
 
 The template is `apps/hello-gui`. Copy it.
 
@@ -28,7 +28,7 @@ required-features = ["ring3"]
 
 [features]
 default = ["ring3"]
-ring3 = ["dep:liboos"]        # the kernel desktop uses the library only
+ring3 = ["dep:liboos"]        # the desktop uses the library only
 
 [dependencies]
 oos-ui = { path = "../../gui" }
@@ -221,8 +221,8 @@ accent, no gradients. Use `TextRole` for text instead of picking fonts.
 
 ## System services: `Platform`
 
-`cx.platform()` gives file and launcher access. The host implements it (the kernel VFS now,
-liboos system calls in ring 3). Every method has a safe default (`None` / `false`).
+`cx.platform()` gives file and launcher access. The host implements it (the desktop uses
+liboos system calls, `Ring3Platform`). Every method has a safe default (`None` / `false`).
 
 | Method | Purpose |
 |---|---|
@@ -234,11 +234,11 @@ liboos system calls in ring 3). Every method has a safe default (`None` / `false
 
 ## Run it
 
-In the kernel desktop (built-in apps): add the app crate as a dependency in the root `Cargo.toml`
-(`default-features = false`), add a case to `AppKind` in `src/userspace/axon/desktop/mod.rs`,
-and rebuild. Hello GUI is already in the launcher.
+Inside the desktop: add the app crate as a dependency in `apps/desktop/Cargo.toml`
+(`default-features = false`), add a case to `AppKind` in `apps/desktop/src/main.rs`, and
+rebuild the `desktop` package. Hello GUI is already in the launcher.
 
-As a ring-3 package:
+As a separate package:
 
 ```
 bash apps/build.sh                 # builds apps/target/x86_64-unknown-oos/release/myapp
@@ -259,9 +259,10 @@ dest = "/usr/bin/myapp"
 ```
 
 `apps/build.sh` packs it into `apps/dist/myapp.tmt`; install it with `tomato install dist/myapp.tmt`.
-Limit today: a ring-3 GUI program runs against an in-process session (it renders into memory)
-because the compositor has no IPC front end yet. The app code is the same; only the host changes.
-See [gui.md](gui.md#moving-the-compositor-to-ring-3).
+Limit today: a separate GUI program cannot open a window in the desktop, because the
+compositor has no IPC front end yet. `hello-gui` runs an in-process session and renders into
+memory. The app code is the same; only the host changes. See
+[gui.md](gui.md#one-process-per-application).
 
 ## Checklist
 

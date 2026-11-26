@@ -5,6 +5,154 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+Entries after March 2026 are grouped by commit date. Since build 193 the version is 1.1.N, where
+N is the build number minus 192 ([Building](docs/en/building.md)).
+
+## 2026-11-17
+
+### Added
+
+- Process model: a file descriptor table per process, pipes, `dup`, `dup3`, `fcntl`, `spawn` with
+  a descriptor map, `wait`, `getppid` (system calls 400 to 406).
+- `seed`, the first ring-3 service process: `/etc/seed.conf`, restart policies, orphan adoption.
+  Kernel parameter `seed=off`.
+- Boot self-test of the process model (`user/proctest`).
+- liboos `process` module. C library: `pipe`, `dup`, `posix_spawn`, `waitpid`, `popen`.
+  `system` and `popen` need `/bin/sh`, which does not exist yet.
+
+## 2026-11-15
+
+### Added
+
+- Installer mode 4: custom partitioning editor.
+- C library based on musl 1.2.5, `scripts/oos-cc`, C examples and a Lua 5.4.7 package.
+- Socket system calls for ring 3 (340 to 354) and the `drv-rtl8139` driver package.
+- AMD DCN 2.1 driver with a vblank wait (not tested on real hardware).
+- surf 0.3.0 features: PNG images, Russian and English, profiles.
+- sysmon data module and new `/proc` fields.
+- `ostp` 0.2.0: an OSTP client on ring-3 sockets with a SOCKS5 and HTTP CONNECT proxy.
+
+### Changed
+
+- The C library calls the kernel directly. The Linux system call layer is removed.
+- Shell: new commands and `&` for package programs (see [Shell](docs/en/shell.md)).
+- `kill` may signal pid 0. pid 1 stays protected.
+
+### Removed
+
+- The OSTP client inside the kernel (`net/ostp`) and the `ostp-core` kernel dependency. System
+  call 280 keeps only the operations `http_get` (6) and `http_fetch` (9).
+
+## 2026-11-14
+
+- surf 0.2.0: own engine (`apps/surf-engine`) with a text and a desktop front end. It replaces a
+  mock-up.
+
+## 2026-11-04
+
+### Added
+
+- `desktop` package: frame pacing at 60 Hz, dirty-rectangle updates (system call 266), keyboard
+  navigation and window placement on the endless desk (0.1.1, 0.1.2).
+- Packages `sysmon`, `testbox` and `tomato-gui`, and a first AMD GPU driver (a baseline from work
+  with another assistant; parts of it were rewritten later).
+
+### Removed
+
+- The kernel splash screen. The desktop opens no windows at start.
+
+## 2026-11-03
+
+### Changed
+
+- The desktop and `oos-ui` moved out of the kernel into a package. The built-in demo is removed.
+- The built-in shell command `ostp` is replaced by a package. A progress bar in `tomato`.
+
+## 2026-11-01
+
+### Added
+
+- Installer version 2: a user account, language, time zone, network, packages, upgrade of an
+  existing installation.
+- System updates with the `ospab-base` package and a boot counter with rollback (the rollback was
+  not tested end to end at the time of the commit).
+- AeternaFS v2 as the persistent layer of `/`; `df`, `mount`, `mkfs`, `fsck`, `snap`.
+- I/O APIC and MSI/MSI-X; drivers in ring 3 as packages (`devmgr`, `libdriver`, `drv-e1000`),
+  system calls 254 and 290 to 299.
+- `oosfs`: VMware disks, MBR, installed partitions, an interactive shell.
+- Developer guide in English and Russian.
+
+### Changed
+
+- The version is 1.1.N and grows with every numbered ISO. GNU nightly on Windows.
+
+### Fixed
+
+- `open` modes: 1 creates or empties, 2 keeps the contents.
+
+## 2026-10-31
+
+- AeternaFS v2, a copy-on-write filesystem (`fs/aeternafs`), and the host tool `oosfs`.
+
+## 2026-10-29
+
+### Added
+
+- ospab-boot for BIOS and an own hybrid ISO. Limine is removed.
+- Ring 3: framebuffer, raw keyboard, clock and sound system calls.
+- Packages `beeb`, `drift`, `olang`, `gfxtest`, `tone`.
+- Display modes at run time, console scale, VMware autofit.
+- `tomato` commands in the style of apt. The repository keeps one version per package.
+
+### Changed
+
+- Lock discipline in the kernel, a file descriptor table per process, console input for ring-3
+  programs.
+- Pasted line breaks act as Enter.
+
+### Fixed
+
+- BIOS loader halting on VMware; sound on ES1371 and HDA.
+
+## 2026-10-11 to 2026-10-13
+
+- A UEFI ISO with ospab-boot and no Limine.
+- No more silent hangs on hardware without PIT interrupts.
+- The roadmap states the purpose of the system: no root, sandbox by default, zero-copy.
+
+## 2026-10-10
+
+### Added
+
+- Kernel objects, handles, synchronous IPC and notifications; shared memory and hardware handles.
+- GUI toolkit `oos-ui` and a desktop session.
+- ospab-boot menu, memory test, installation with ospab-boot and alongside other systems.
+- NVMe and virtio-blk, USB (xHCI, HID).
+- Signed package repository, programs from packages, the SDK in `apps/`.
+- OSTP client inside the kernel (removed on 2026-11-15).
+- Clipboard paste, serial console input, build number in `uname`.
+- Documentation in English and Russian.
+
+## 2026-10-09
+
+### Changed
+
+- The AI-era modules are removed. The license is AGPL-3.0-only.
+- Foundation for a microkernel: freeing frame allocator, per-task kernel stacks, SMEP and SMAP,
+  checked user pointers, an ELF loader and the first ring-3 program.
+- Own UEFI loader, system clock from the ospab epoch, ACPI power-off, the shell rewritten.
+
+## 2026-06-22
+
+- First clean round trip to ring 3 through the scheduler.
+
+## 2026-03-08 to 2026-03-14
+
+- TLS 1.2 client with AES-128-GCM and P-256, `curl` rewritten, `nslookup`, `/etc/resolv.conf`.
+- HDA audio, network and VFS work.
+
+---
+
 ## [1.1.0] - 2026-03-07 - TCP stack and network fixes
 
 ### Added

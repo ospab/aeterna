@@ -45,11 +45,20 @@ One command per job; variants are options. There is no `ifconfig` (use `ip a`), 
 work as spellings of `shutdown` but are not listed. Tests and benchmarks are not shell
 commands: they are in the `testbox` package ([Testing](dev/testing.md)).
 
+`kill [-SIGNAL] <pid>` refuses pid 1. pid 0 is allowed: it is the boot and idle task, which
+also runs the console, so killing it stops the console. `seed status` shows the state of the
+kernel subsystems; it does not control the services of the ring-3 `seed`
+([Architecture](architecture.md), "Processes").
+
+`/etc/seed.conf` lists the services that `seed` starts at boot, one per line:
+`name policy path [arguments...]`, with the policy `once`, `restart` or `restart:N`. The kernel
+parameter `seed=off` skips `seed`.
+
 `help` lists the user commands in groups; `help <command>` explains one command.
 
 ## Programs from packages
 
-A command that is not built in is looked up as a path or in `$PATH` (default `/usr/bin:/bin`).
+A command that is not built in is looked up as a path or in `$PATH` (default `/bin:/sbin:/usr/bin`).
 ELF files start as ring-3 processes: their output goes to the screen or into a pipe, `$?` holds
 the exit code, and Ctrl+C asks the kernel to stop them. See [Packages](packages.md).
 
@@ -68,8 +77,9 @@ the exit code, and Ctrl+C asks the kernel to stop them. See [Packages](packages.
 ## Clipboard and serial console
 
 In VMware, Ctrl+V pastes the Windows clipboard into the console. Copy and paste must be allowed
-in the VM's Guest Isolation settings. Line breaks in pasted text become spaces, so a pasted link
-cannot run a command on its own.
+in the VM's Guest Isolation settings. A line break in pasted text acts as Enter, so a paste of
+several lines runs them one by one. The trailing line break is dropped: a pasted single line
+stays in the editor until you press Enter.
 
 ```
 # clip                          print the host clipboard

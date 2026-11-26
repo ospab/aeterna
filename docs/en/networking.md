@@ -6,7 +6,9 @@ At boot the first supported network card is brought up and configured by DHCP. I
 the address falls back to link-local `169.254.1.1` and the boot log shows a warning.
 
 Protocols: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS (with `/etc/resolv.conf`, Cloudflare
-and Google as defaults), NTP, and a TLS 1.3 client used by `curl`, `tomato` and `ostp`.
+and Google as defaults), NTP, and a TLS 1.2 client used by `curl`, `tomato`, `surf` and
+`ostp` subscription downloads. Programs get sockets through system calls 340 to 354
+([System call ABI](syscall-abi.md)).
 
 ```
 # ip addr          addresses (lo and eth0), the DHCP fallback is flagged

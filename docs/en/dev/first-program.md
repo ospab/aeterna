@@ -148,7 +148,9 @@ dest = "/usr/bin/wordcount"
   publish.
 
 Anything else in the manifest is rejected: `tmt` knows only `name`, `version`, `description`,
-`arch` (`any`, `x86_64`, `aarch64`), `depends`, `kind` and `[[files]]` with `src` and `dest`.
+`arch` (`any`, `x86_64`, `aarch64`), `depends`, `kind`, `gui` (whether the package has a
+graphical version, for example `"both"`), `[[files]]` with `src` and `dest`, and the
+[`[driver]` table](drivers.md).
 
 ## 4. Pack
 
@@ -207,7 +209,7 @@ VMware NAT it is the PC's address on the NAT network (VMnet8). Your firewall mus
 0
 ```
 
-(`curl -o FILE URL` works although the `curl` usage text does not list `-o`.)
+(`curl -o FILE URL` writes the body to a file, up to 512 KiB.)
 
 `tomato install` treats a target that ends in `.tmt` or contains `/` as a local file. It checks the
 checksum stored in the file. It does not check a signature: a local file is trusted because you

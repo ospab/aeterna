@@ -16,7 +16,8 @@ system as it is now and marks what is still to move. The plan is in [ROADMAP.md]
    the rest of the kernel uses (`types.rs`).
 3. Kernel start (`src/main.rs`), in this order: CPU tables, interrupts, timers and the clock;
    memory (frames, heap, paging); ACPI; PCI; scheduler and system calls; filesystem; storage and
-   persistence; USB, GPU, audio, NVMe; network; shell; ring-3 self-test; console.
+   persistence; USB, GPU, audio, NVMe; network; shell. Then, unless the command line says
+   `mode=installer`: ring-3 self-test, `devmgr`, `seed`, console.
 
 ## Address space
 
@@ -49,7 +50,8 @@ passes.
 
 ## Kernel objects, handles and IPC
 
-The objects are Process, Thread, Channel, Notification and Reply. Each process has a handle table.
+The objects are Process, Thread, Channel, Notification, Reply, MemoryRegion, MmioRegion,
+Interrupt, IoPortRange, Resource and PciDevice. Each process has a handle table.
 A handle carries rights (read, write, duplicate, transfer) and a generation, so stale handles are
 refused.
 
@@ -61,8 +63,9 @@ refused.
 Numbers and registers are in [System call ABI](syscall-abi.md). The safe Rust API is in
 `user/liboos/src/ipc.rs`.
 
-Next on the roadmap: shared memory objects, and interrupts, I/O ports and device memory as
-handles. With those, drivers and the GUI compositor can run as ring-3 servers.
+Shared memory, interrupts, I/O ports and device memory are handles too. `devmgr` claims PCI
+functions and starts driver packages in ring 3 with handles for their own device only
+([Drivers in ring 3](dev/drivers.md)). There is no GUI compositor server yet.
 
 ## Processes
 
@@ -94,9 +97,11 @@ numbers are in [System call ABI](syscall-abi.md); the code is `core/proc.rs`, `c
 
 ## What still runs in ring 0
 
-The shell and coreutils, all drivers, the network stack, the filesystem and the console run inside
-the kernel today. Programs installed from packages run in ring 3 as separate processes, and they
-can start other programs themselves (`spawn`).
+The shell and coreutils, `grape`, `tomato`, DOOM, the network stack, the filesystem, the console
+and most drivers run inside the kernel today. Ring 3 has `seed`, `devmgr`, the e1000 and
+RTL8139 driver packages (the in-kernel drivers are used when no package is installed) and the
+programs from packages, which can start other programs themselves (`spawn`). Only one CPU is
+used: the ACPI MADT is read for interrupt routing, the other processors are not started.
 
 ## Filesystem and persistence
 
