@@ -866,12 +866,26 @@ pub struct MadtNmi {
     pub gsi: u32,
 }
 
+/// One enabled (or online-capable) processor from the MADT.
+#[derive(Clone, Copy)]
+pub struct MadtCpu {
+    pub acpi_id: u32,
+    pub apic_id: u32,
+    /// Listed through a x2APIC entry (the kernel only drives xAPIC and skips these above 254).
+    pub x2apic: bool,
+}
+
+pub const MADT_MAX_CPUS: usize = 16;
+
 pub struct Madt {
     pub lapic_addr: u64,
     /// Bit 0: the machine also has dual 8259 PICs.
     pub flags: u32,
     pub cpu_count: u32,
     pub boot_apic_id: u8,
+    /// The first `cpu_listed` enabled processors, in MADT order.
+    pub cpu_listed: usize,
+    pub cpus: [MadtCpu; MADT_MAX_CPUS],
     pub ioapic_count: usize,
     pub ioapics: [MadtIoApic; MADT_MAX_IOAPICS],
     pub override_count: usize,
@@ -885,6 +899,8 @@ static mut MADT: Madt = Madt {
     flags: 0,
     cpu_count: 0,
     boot_apic_id: 0,
+    cpu_listed: 0,
+    cpus: [MadtCpu { acpi_id: 0, apic_id: 0, x2apic: false }; MADT_MAX_CPUS],
     ioapic_count: 0,
     ioapics: [MadtIoApic { id: 0, addr: 0, gsi_base: 0 }; MADT_MAX_IOAPICS],
     override_count: 0,
@@ -956,6 +972,10 @@ fn parse_madt() {
                         m.boot_apic_id = rd8(t, off + 3);
                     }
                     m.cpu_count += 1;
+                    if m.cpu_listed < MADT_MAX_CPUS {
+                        m.cpus[m.cpu_listed] = MadtCpu { acpi_id: rd8(t, off + 2) as u32, apic_id: rd8(t, off + 3) as u32, x2apic: false };
+                        m.cpu_listed += 1;
+                    }
                 }
             }
             1 if el >= 12 => {
@@ -1009,6 +1029,10 @@ fn parse_madt() {
                 let flags = rd32(t, off + 8);
                 if flags & 3 != 0 {
                     m.cpu_count += 1;
+                    if m.cpu_listed < MADT_MAX_CPUS {
+                        m.cpus[m.cpu_listed] = MadtCpu { acpi_id: rd32(t, off + 12), apic_id: rd32(t, off + 4), x2apic: true };
+                        m.cpu_listed += 1;
+                    }
                 }
             }
             _ => {}

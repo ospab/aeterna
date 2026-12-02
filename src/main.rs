@@ -211,6 +211,21 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     boot_log!(if nx { Status::Ok } else { Status::Warn }, "Memory protection",
         "NX {}, SMEP {}, SMAP {}", on(nx), on(smep), on(smap));
 
+    // Application processors (smp=off / nosmp keeps one CPU)
+    boot_step("CPUs");
+    {
+        use ospab_os::arch::x86_64::smp;
+        let online = smp::init();
+        let listed = smp::listed();
+        if smp::disabled_by_cmdline() {
+            boot_log!(Status::Info, "CPUs", "1 online (smp=off)");
+        } else if online >= listed.max(1) {
+            boot_log!(Status::Ok, "CPUs", "{} online", online);
+        } else {
+            boot_log!(Status::Warn, "CPUs", "{} of {} online", online, listed);
+        }
+    }
+
     // ══════════════════════════════════════════════
     // Phase 3.2: Virtual Filesystem + RamFS + CowFS
     // ══════════════════════════════════════════════
@@ -458,6 +473,22 @@ fn ring3_self_test() {
         Some((a, b)) => check("avx (XSAVE)", wait_pid(a) == Some(a as i64) && wait_pid(b) == Some(b as i64)),
         None => serial_line!("[RING3] avx (XSAVE): skipped (no AVX)"),
     }
+    // SMP (more than one CPU online): busy tasks spread over the CPUs, spawn/exit across CPUs,
+    // TLB shootdown IPIs. Skipped with one CPU (smp=off, or a single-CPU machine).
+    match ospab_os::core::selftest::smp_busy() {
+        Some((ok, _cpus)) => check("smp: busy tasks ran on 2+ CPUs", ok),
+        None => serial_line!("[RING3] smp: skipped (one CPU online)"),
+    }
+    if let Some(ok) = ospab_os::core::selftest::smp_spawn_stress() {
+        check("smp: spawn/exit stress", ok);
+    }
+    if let Some(ok) = ospab_os::core::selftest::smp_tlb() {
+        check("smp: TLB shootdown", ok);
+    }
+    if let Some((ok, _moved)) = ospab_os::core::selftest::smp_migrate() {
+        check("smp: legacy calls run on the boot CPU", ok);
+    }
+    ospab_os::core::selftest::smp_report();
     // First real program: an ELF built with liboos (user/hello), exits 0
     #[cfg(user_hello)]
     {

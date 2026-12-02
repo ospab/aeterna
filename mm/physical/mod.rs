@@ -296,6 +296,53 @@ pub fn init() {
     serial("\r\n");
 }
 
+/// Low frames already handed out by `reserve_low_frames`.
+static LOW_TAKEN: crate::core::sync::IrqSpinLock<[(u64, u64); 4]> =
+    crate::core::sync::IrqSpinLock::new("PMM.low", crate::core::sync::rank::PMM, [(0, 0); 4]);
+
+/// Reserve `count` contiguous zeroed frames below 1 MiB for real-mode code (the AP start-up
+/// trampoline). The normal allocator never hands out memory below 1 MiB; this picks a spot
+/// inside a usable or loader-reclaimable region of the boot memory map (the BIOS loader marks
+/// its own low memory so: it is dead once the kernel runs), in 0x10000..0x9F000 (above the
+/// real-mode vectors, below the BIOS data area), highest address first. Never freed.
+pub fn reserve_low_frames(count: u64) -> Option<u64> {
+    const LOW_FIRST: u64 = 0x10000;
+    const LOW_END: u64 = 0x9F000;
+    let hhdm = crate::arch::x86_64::boot::hhdm_offset().unwrap_or(0);
+    let mut taken = LOW_TAKEN.lock();
+    let mut best: Option<u64> = None;
+    for r in crate::arch::x86_64::boot::memory_map()? {
+        if r.typ != crate::arch::x86_64::boot::MEMMAP_USABLE
+            && r.typ != crate::arch::x86_64::boot::MEMMAP_BOOTLOADER_RECLAIMABLE
+        {
+            continue;
+        }
+        let lo = r.base.max(LOW_FIRST);
+        let hi = (r.base + r.length).min(LOW_END);
+        if hi < lo + count * FRAME_SIZE {
+            continue;
+        }
+        let mut cand = (hi / FRAME_SIZE - count) * FRAME_SIZE;
+        while cand >= lo {
+            let end = cand + count * FRAME_SIZE;
+            if !taken.iter().any(|&(b, e)| e != 0 && cand < e && end > b) {
+                if best.map_or(true, |b| cand > b) {
+                    best = Some(cand);
+                }
+                break;
+            }
+            cand -= FRAME_SIZE;
+        }
+    }
+    let base = best?;
+    if let Some(slot) = taken.iter_mut().find(|s| s.1 == 0) {
+        *slot = (base, base + count * FRAME_SIZE);
+    }
+    // SAFETY: usable RAM below 1 MiB, mapped by the HHDM, owned by the caller now.
+    unsafe { core::ptr::write_bytes((base + hhdm) as *mut u8, 0, (count * FRAME_SIZE) as usize) };
+    Some(base)
+}
+
 /// Allocate a single zeroed 4 KiB frame. Returns its physical address.
 pub fn alloc_frame() -> Option<u64> {
     with_bitmap(|bm| {

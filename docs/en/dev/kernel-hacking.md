@@ -114,6 +114,13 @@ Numbers in use:
 | 260 to 264, 270 | screen, raw keyboard, clock |
 | 271 to 275 | audio |
 
+Which CPU runs the call: a ring-3 task runs on any CPU, but the legacy subsystems (VFS, console,
+network, drivers, framebuffer, keyboard, audio) are safe only on the boot CPU. `needs_boot_cpu` in
+`core/syscall/mod.rs` lists the numbers that run on any CPU (process control, memory, time, kernel
+objects, IPC). Every other number moves the calling task to the boot CPU first. A new call
+belongs in the first list only if it takes nothing but `SCHED`, `OBJ`, `PMM` and `VMM` locks and
+touches no `static mut`. See [Kernel internals](../kernel.md#smp).
+
 Steps:
 
 1. **Pick a number.** Continue a family (276 for audio or clock, for example), or start a new
@@ -228,6 +235,12 @@ In short: `IrqSpinLock` for data shared with interrupt handlers, `Mutex` for lon
 task context, no I/O, waiting or `park` while a spinlock is held, locks in increasing rank
 order, HEAP last. If you add a lock, choose its rank by what it calls while held, and add the
 row to the table in `docs/en/kernel.md`. New code should not use `static mut` for shared state.
+There are several CPUs now: a lock-free "interrupts off" section protects only against the
+current CPU. Code that is not behind a lock must run on the boot CPU only (kernel threads and
+the boot task already do), or use a lock or atomics. Per-CPU data goes in `PerCpu`
+(`arch/x86_64/percpu.rs`), read through `percpu::this()`; never keep that reference across a point
+where the task can sleep or be preempted with interrupts on, because the task may resume on
+another CPU.
 
 ## Where to look when something breaks
 
@@ -238,5 +251,7 @@ row to the table in `docs/en/kernel.md`. New code should not use `static mut` fo
 - `dmesg` in the shell shows the kernel event log.
 - Boot with the loader entry "ospab.os (debug)": `debug=1` puts detail lines on the screen,
   `selftest=ipc` runs the IPC tests, `persist=ro` stops the saved layer being written.
-  Parameters: `debug=1`, `persist=ro`, `selftest=ipc|mem|sched|all`, `session=desktop`, `mode=`.
+  Parameters: `debug=1`, `persist=ro`, `selftest=ipc|mem|sched|all`, `session=desktop`, `mode=`,
+  `smp=off` (also `nosmp`) or `smp=N` to limit the number of CPUs. If a crash only happens with
+  several CPUs, try `smp=off` first.
 - `testmode` shows the panic and fault screens without crashing.

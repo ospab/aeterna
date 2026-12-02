@@ -249,20 +249,8 @@ const MSR_STAR: u32 = 0xC0000081;
 const MSR_LSTAR: u32 = 0xC0000082;
 /// IA32_FMASK MSR — RFLAGS mask during SYSCALL
 const MSR_FMASK: u32 = 0xC0000084;
-/// IA32_KERNEL_GS_BASE MSR — Base address of KERNEL_GS segment
-const MSR_GS_BASE: u32 = 0xC0000101;
-const MSR_KERNEL_GS_BASE: u32 = 0xC0000102;
-
-#[repr(C)]
-struct PerCpu {
-    kernel_stack: u64,
-    user_rsp: u64,
-}
-
-static mut PER_CPU: PerCpu = PerCpu {
-    kernel_stack: 0,
-    user_rsp: 0,
-};
+// The syscall entry reads gs:[0] (kernel stack) and gs:[8] (user RSP scratch) of the per-CPU
+// block (arch/x86_64/percpu.rs); GS.base is set per CPU there.
 
 static mut SYSCALL_STACK: [u8; 16384] = [0; 16384];
 
@@ -298,6 +286,22 @@ unsafe fn wrmsr(msr: u32, value: u64) {
 /// Note: we set up the MSRs even though we don't have ring-3 yet,
 /// so the infrastructure is ready when userspace arrives.
 pub fn init_syscall_msr() {
+    program_syscall_msrs();
+    // Boot CPU: until the first ring-3 task is switched in, SYSCALL uses this stack.
+    crate::arch::x86_64::percpu::this().kernel_stack.store(
+        unsafe { (core::ptr::addr_of!(SYSCALL_STACK) as u64) + 16384 },
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    crate::arch::x86_64::serial::write_str("[SYSCALL] MSR configured (LSTAR, STAR, FMASK, KERN_GS)\r\n");
+}
+
+/// SYSCALL/SYSRET MSRs of an application processor (its GS base is set by `percpu::init_cpu`).
+pub fn init_syscall_msr_ap() {
+    program_syscall_msrs();
+}
+
+/// Program EFER.SCE, STAR, LSTAR and FMASK on the executing CPU.
+fn program_syscall_msrs() {
     unsafe {
         // 1. Enable SCE (System Call Extensions) bit in EFER
         let efer = rdmsr(MSR_EFER);
@@ -318,15 +322,11 @@ pub fn init_syscall_msr() {
         // 4. FMASK: clear IF (bit 9) on SYSCALL entry (disable interrupts)
         wrmsr(MSR_FMASK, 0x200); // mask IF
 
-        // 5. GS convention: while in the kernel, GS.base = PER_CPU and KERNEL_GS_BASE
-        //    holds the user value. Every entry from ring 3 (SYSCALL and the interrupt
-        //    stubs) does swapgs, and every return to ring 3 swaps back.
-        PER_CPU.kernel_stack = (SYSCALL_STACK.as_ptr() as u64) + 16384;
-        wrmsr(MSR_GS_BASE, core::ptr::addr_of!(PER_CPU) as u64);
-        wrmsr(MSR_KERNEL_GS_BASE, 0);
+        // GS convention: while in the kernel, GS.base = this CPU's per-CPU block and
+        // KERNEL_GS_BASE holds the user value. Every entry from ring 3 (SYSCALL and the
+        // interrupt stubs) does swapgs, and every return to ring 3 swaps back
+        // (set up by percpu::init_cpu).
     }
-
-    crate::arch::x86_64::serial::write_str("[SYSCALL] MSR configured (LSTAR, STAR, FMASK, KERN_GS)\r\n");
 }
 
 /// Minimal SYSCALL entry stub.
@@ -385,12 +385,30 @@ pub unsafe extern "C" fn syscall_entry_stub() {
 
 /// Point the SYSCALL entry at the kernel stack of the task being switched in.
 pub fn set_kernel_stack(top: u64) {
-    // SAFETY: single CPU; called from the scheduler with interrupts disabled.
-    unsafe { PER_CPU.kernel_stack = top };
+    // Called from the scheduler with interrupts disabled: the executing CPU's block.
+    crate::arch::x86_64::percpu::this().kernel_stack.store(top, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Does this syscall reach a subsystem that is only safe on the boot CPU? Those are the legacy
+/// ones (VFS and file descriptors, console and serial, framebuffer, keyboard, audio, drivers,
+/// PCI, IRQ routing, the network stack): they use global state that relies on running on one CPU
+/// with the interrupt handlers (all routed to the boot CPU). Everything else is safe on any CPU:
+/// process control, memory (mmap/munmap), time, kernel objects and IPC (handles, channels,
+/// notifications, regions), which take SCHED / OBJ / PMM / VMM only.
+fn needs_boot_cpu(num: u64) -> bool {
+    !matches!(num,
+        0 | 20 | 22 | 24 | 32 | 40 | 41 | 50 | 51 | 52 | 70 | 80 | 270
+        | 200..=245)
 }
 
 #[no_mangle]
 extern "C" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    // A CPU that switched tasks releases the old one (see core/scheduler).
+    crate::core::scheduler::syscall_entry_hook();
+    // Legacy subsystems run on the boot CPU only: move the task there, for good.
+    if needs_boot_cpu(num) && crate::arch::x86_64::percpu::online_count() > 1 {
+        crate::core::scheduler::migrate_to_bsp();
+    }
     let args = SyscallArgs {
         number: num,
         arg1:   a1,
@@ -748,6 +766,10 @@ fn unmap_user_pages(cr3: u64, base: u64, pages: u64) -> u64 {
     use crate::mm::{physical, r#virtual as vmm};
     let current = vmm::read_cr3() & !0xFFF == cr3 & !0xFFF;
     let mut freed = 0;
+    // Frames are freed only after every CPU that may have the address space loaded has flushed
+    // its TLB (shootdown): a stale entry must not let a task write into a reused frame.
+    let mut owned: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let batched = owned.try_reserve(pages.min(1 << 16) as usize).is_ok();
     for i in 0..pages {
         let va = base + i * physical::FRAME_SIZE;
         if let Some((phys, flags)) = vmm::unmap_page_entry(cr3, va) {
@@ -757,10 +779,19 @@ fn unmap_user_pages(cr3: u64, base: u64, pages: u64) -> u64 {
             // Only frames the process owns go back to the allocator; shared ones
             // (e.g. kernel text mapped for tests) are just unmapped.
             if flags & vmm::FLAG_OWNED != 0 {
-                physical::free_frame(phys);
+                if batched && owned.len() < owned.capacity() {
+                    owned.push(phys);
+                } else {
+                    vmm::tlb_shootdown(cr3);
+                    physical::free_frame(phys);
+                }
                 freed += 1;
             }
         }
+    }
+    vmm::tlb_shootdown(cr3);
+    for phys in owned {
+        physical::free_frame(phys);
     }
     freed
 }

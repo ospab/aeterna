@@ -65,6 +65,9 @@ fn panic(info: &PanicInfo) -> ! {
         }
     }
 
+    // The other CPUs stop, so their output does not mix with the report.
+    crate::arch::x86_64::smp::stop_other_cpus();
+
     // === Serial output (always works, even without framebuffer) ===
     serial::write_str("\r\n\r\n========================================\r\n");
     serial::write_str(" KERNEL PANIC - AETERNA\r\n");

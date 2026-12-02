@@ -19,6 +19,8 @@ pub mod mem;
 pub mod tsc;
 pub mod apic;
 pub mod irq;
+pub mod percpu;
+pub mod smp;
 pub mod ring;
 pub mod io;
 pub use boot::*;

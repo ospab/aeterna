@@ -6,8 +6,19 @@ Preemptive Task Scheduler for AETERNA microkernel.
 Locking: the task table is behind the IRQ-safe spinlock SCHED (lock order and rules:
 docs/en/kernel.md). Nothing under SCHED may take OBJ or sleep. The reaper runs without
 SCHED: a dead task's control block is removed under the lock, then torn down.
+
+SMP: one global run queue (the task table) under SCHED. Every CPU has a slot of its own for its
+idle task (slot == CPU number, slots 0..IDLE_SLOTS); slot 0 is the boot task that also runs the
+console. A task runs on one CPU at a time: `on_cpu` is set when a CPU switches to it and cleared
+by that CPU at its NEXT scheduler entry (`prev_slot`), because until the interrupt that switched
+away has returned, the CPU is still on the old task's kernel stack. `affinity` pins a task to one
+CPU: kernel threads and the boot task to the boot CPU (the legacy subsystems are not SMP-safe),
+ring-3 tasks run anywhere until they make a syscall that reaches a legacy subsystem
+(`migrate_to_bsp`, see core/syscall). Details: docs/en/kernel.md ("SMP").
 */
+use crate::arch::x86_64::percpu::{self, MAX_CPUS, NO_SLOT};
 use crate::core::sync::IrqSpinLock;
+use core::sync::atomic::Ordering;
 
 /// Task state
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,8 +61,16 @@ pub enum Capability {
 
 pub type TaskId = u32;
 
-const MAX_TASKS: usize = 64;
+/// Slots 0..IDLE_SLOTS belong to the idle tasks of the CPUs (slot n = CPU n); ordinary tasks
+/// use the slots above.
+const IDLE_SLOTS: usize = MAX_CPUS;
+const MAX_TASKS: usize = IDLE_SLOTS + 64;
 const FRAME_WORDS: usize = 21; // r15..rax, err, rip, cs, rflags, rsp, ss
+
+/// `affinity`: the task may run on any CPU.
+pub const ANY_CPU: u8 = 0xFF;
+/// `on_cpu`: no CPU is running (or still leaving) this task.
+const NO_CPU: u8 = 0xFF;
 
 /// Kernel stack given to every ring-3 task (syscalls and interrupts from ring 3 run on it).
 const KSTACK_FRAMES: u64 = 4; // 16 KiB
@@ -117,6 +136,15 @@ pub struct TaskControlBlock {
     pub fds: crate::core::fd::FdTable,
     /// The address space was created for this task (not the kernel's): free it on reaping.
     pub own_cr3: bool,
+    /// CPU the task is restricted to (`ANY_CPU` = none).
+    pub affinity: u8,
+    /// The task was created with interrupts off by a CPU that still has to finish setting it up
+    /// (handles): it is pinned to that CPU until its first dispatch, then `affinity` is lifted.
+    pub pin_until_run: bool,
+    /// CPU that is running the task, or is still leaving its kernel stack (`NO_CPU` = none).
+    pub on_cpu: u8,
+    /// CPU the task ran on last (for ps / statistics).
+    pub last_cpu: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -133,10 +161,10 @@ pub struct TaskSnapshot {
 
 static EMPTY_NAME: [u8; 24] = [0; 24];
 
-/// Everything the scheduler owns, behind one lock.
+/// Everything the scheduler owns, behind one lock. The slot each CPU is running is
+/// `percpu::this().cur_slot` (written under this lock).
 struct SchedState {
     tasks: [Option<TaskControlBlock>; MAX_TASKS],
-    current: usize,
     next_pid: TaskId,
     /// Exit codes of recently finished tasks, so `wait_pid` can report them after the
     /// TCB has been reaped. Small ring; oldest entries are overwritten.
@@ -148,16 +176,21 @@ const EXIT_LOG_LEN: usize = 32;
 
 static SCHED: IrqSpinLock<SchedState> = IrqSpinLock::new("SCHED", crate::core::sync::rank::SCHED, SchedState {
     tasks: [const { None }; MAX_TASKS],
-    current: 0,
     next_pid: 1,
     exit_log: [(0, 0); EXIT_LOG_LEN],
     exit_log_next: 0,
 });
 static SCHEDULER_INITIALIZED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Slot the executing CPU is running. Stable while SCHED is held (interrupts are off).
+#[inline]
+fn cur_slot() -> usize {
+    percpu::this().cur_slot.load(Ordering::Relaxed)
+}
+
 impl SchedState {
     fn cur(&mut self) -> Option<&mut TaskControlBlock> {
-        let c = self.current;
+        let c = cur_slot();
         self.tasks[c].as_mut()
     }
 
@@ -173,7 +206,7 @@ impl SchedState {
 
     /// Put `tcb` in a free slot (never slot 0) and give it a pid. On failure hands it back.
     fn insert(&mut self, mut tcb: TaskControlBlock) -> Result<TaskId, TaskControlBlock> {
-        for i in 1..MAX_TASKS {
+        for i in IDLE_SLOTS..MAX_TASKS {
             if self.tasks[i].is_none() {
                 let pid = self.next_pid;
                 self.next_pid = self.next_pid.wrapping_add(1).max(1);
@@ -239,6 +272,10 @@ fn new_tcb(name: &str, priority: Priority) -> TaskControlBlock {
         io_bitmap: alloc::vec::Vec::new(),
         fds: crate::core::fd::FdTable::new(),
         own_cr3: false,
+        affinity: ANY_CPU,
+        pin_until_run: false,
+        on_cpu: NO_CPU,
+        last_cpu: 0,
     }
 }
 
@@ -247,14 +284,41 @@ pub fn init() {
     idle.state = TaskState::Running;
     idle.cr3 = current_cr3();
     idle.capabilities = alloc::vec![Capability::Serial, Capability::System];
+    // The boot task also runs the console and every legacy kernel subsystem: boot CPU only.
+    idle.affinity = 0;
+    idle.on_cpu = 0;
     {
         let mut s = SCHED.lock();
         s.tasks[0] = Some(idle);
-        s.current = 0;
+        percpu::cpu(0).cur_slot.store(0, Ordering::Relaxed);
+        percpu::cpu(0).cur_cr3.store(current_cr3() & ADDR_MASK, Ordering::Relaxed);
         s.next_pid = 1;
     }
     SCHEDULER_INITIALIZED.store(true, core::sync::atomic::Ordering::Release);
     crate::arch::x86_64::serial::write_str("[SCHED] TCB scheduler initialized\r\n");
+}
+
+/// Physical-address bits of a CR3 value.
+const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// Create the idle task of application processor `cpu` (slot `cpu`) and make the executing
+/// CPU run it. Called by the AP itself, with interrupts off, once its GDT/GS/APIC are set up.
+/// The AP's boot stack becomes the idle task's stack; its context is saved on the first tick.
+pub fn register_ap_idle(cpu: usize, kernel_cr3: u64) {
+    let mut idle = new_tcb("idle", Priority::Idle);
+    idle.state = TaskState::Running;
+    idle.cr3 = kernel_cr3;
+    idle.capabilities = alloc::vec![Capability::Serial, Capability::System];
+    idle.affinity = cpu as u8;
+    idle.on_cpu = cpu as u8;
+    idle.last_cpu = cpu as u8;
+    let mut s = SCHED.lock();
+    s.tasks[cpu] = Some(idle);
+    let p = percpu::cpu(cpu);
+    p.cur_slot.store(cpu, Ordering::Relaxed);
+    p.prev_slot.store(NO_SLOT, Ordering::Relaxed);
+    p.cur_cr3.store(kernel_cr3 & ADDR_MASK, Ordering::Relaxed);
+    p.idle.store(true, Ordering::Relaxed);
 }
 
 pub fn is_initialized() -> bool {
@@ -300,6 +364,8 @@ pub fn spawn_named(
     tcb.instruction_pointer = entry_point;
     tcb.has_frame = entry_point != 0 && stack_pointer != 0;
     tcb.capabilities.push(Capability::Serial);
+    // Kernel threads call into the legacy subsystems: they stay on the boot CPU.
+    tcb.affinity = 0;
 
     let own = if crate::mm::r#virtual::is_initialized() {
         crate::mm::r#virtual::create_address_space()
@@ -323,14 +389,37 @@ pub fn spawn_named(
             tcb.capabilities.push(requested);
         }
     }
-    match s.insert(tcb) {
-        Ok(pid) => Some(pid),
+    let r = s.insert(tcb);
+    drop(s);
+    match r {
+        Ok(pid) => {
+            kick_for_new_task(0);
+            Some(pid)
+        }
         Err(tcb) => {
-            drop(s);
             if tcb.own_cr3 {
                 crate::mm::r#virtual::destroy_address_space(tcb.cr3);
             }
             None
+        }
+    }
+}
+
+/// A task became runnable: wake an idle CPU that may run it. `affinity` is the task's CPU
+/// restriction (`ANY_CPU` = any idle CPU, otherwise only that CPU, and only if it is idle).
+fn kick_for_new_task(affinity: u8) {
+    if percpu::online_count() < 2 {
+        return;
+    }
+    let me = percpu::cpu_id();
+    if affinity == ANY_CPU {
+        if let Some(c) = percpu::find_idle_cpu(me) {
+            crate::arch::x86_64::smp::kick(c);
+        }
+    } else {
+        let c = affinity as usize;
+        if c != me && percpu::cpu(c).online.load(Ordering::Relaxed) && percpu::cpu(c).idle.load(Ordering::Relaxed) {
+            crate::arch::x86_64::smp::kick(c);
         }
     }
 }
@@ -377,10 +466,37 @@ pub fn spawn_user_task(
     tcb.capabilities = capabilities;
     tcb.kstack_phys = kstack_phys;
     tcb.kstack_top = kstack_top;
+    // A caller that spawns with interrupts off is still setting the task up (handles): no other
+    // CPU may start it yet. Pin it to this CPU until it is dispatched for the first time; this
+    // CPU cannot run the scheduler before it enables interrupts again.
+    let setup_pending = !crate::core::sync::irq_enabled();
+    if setup_pending {
+        tcb.affinity = percpu::cpu_id() as u8;
+        tcb.pin_until_run = true;
+    }
 
-    let r = SCHED.lock().insert(tcb);
+    let mut r = SCHED.lock().insert(tcb);
+    // Table full: dead tasks are reaped lazily (boot CPU, one tick at a time). Reap here and
+    // retry, so a burst of short-lived tasks does not fail to spawn.
+    for attempt in 0..100 {
+        match r {
+            Err(t) if percpu::cpu_id() == 0 => {
+                reap_dead();
+                if attempt > 0 && crate::core::sync::irq_enabled() && !crate::core::sync::locks_held() {
+                    sys_yield();
+                }
+                r = SCHED.lock().insert(t);
+            }
+            _ => break,
+        }
+    }
     match r {
-        Ok(pid) => Some(pid),
+        Ok(pid) => {
+            if !setup_pending {
+                kick_for_new_task(ANY_CPU);
+            }
+            Some(pid)
+        }
         Err(_) => {
             crate::mm::physical::free_frames(kstack_phys, KSTACK_FRAMES);
             None
@@ -437,7 +553,7 @@ pub fn exit_code(pid: TaskId) -> Option<i64> {
 
 pub fn exit_current(code: u64) {
     let mut s = SCHED.lock();
-    let c = s.current;
+    let c = cur_slot();
     if let Some(t) = s.tasks[c].as_mut() {
         let (pid, was_dead) = (t.pid, t.state == TaskState::Dead);
         t.state = TaskState::Dead;
@@ -484,7 +600,54 @@ pub fn current_pid() -> TaskId {
 }
 
 pub fn task_count() -> usize {
-    SCHED.lock().tasks.iter().filter(|t| t.as_ref().map_or(false, |x| x.state != TaskState::Dead)).count()
+    // The idle tasks of the application processors (slots 1..IDLE_SLOTS) are not listed.
+    SCHED.lock().tasks.iter().enumerate()
+        .filter(|(i, t)| (*i == 0 || *i >= IDLE_SLOTS) && t.as_ref().map_or(false, |x| x.state != TaskState::Dead))
+        .count()
+}
+
+/// CPU a task is running on or ran on last, if the task exists.
+pub fn task_cpu(pid: TaskId) -> Option<usize> {
+    SCHED.lock().tasks.iter().flatten().find(|t| t.pid == pid).map(|t| t.last_cpu as usize)
+}
+
+/// CPU restriction of a task (`ANY_CPU` = none), if the task exists.
+pub fn task_affinity(pid: TaskId) -> Option<u8> {
+    SCHED.lock().tasks.iter().flatten().find(|t| t.pid == pid).map(|t| t.affinity)
+}
+
+/// Pin the running task to the boot CPU and, if it is on another CPU, move it there: block
+/// (like `sys_yield`) until the boot CPU runs it. Called before a syscall that reaches a
+/// subsystem that is only safe on the boot CPU. Returns with interrupts as they were.
+pub fn migrate_to_bsp() {
+    if percpu::cpu_id() == 0 {
+        // Already there: just remember the restriction (a later switch must not move it).
+        if let Some(t) = SCHED.lock().cur() {
+            t.affinity = 0;
+        }
+        return;
+    }
+    {
+        let mut s = SCHED.lock();
+        if let Some(t) = s.cur() {
+            t.affinity = 0;
+            if t.state == TaskState::Running {
+                t.state = TaskState::Ready;
+            }
+        }
+    }
+    // The next tick (or IPI) on this CPU switches the task out; the boot CPU resumes it right
+    // after the HLT. Kick the boot CPU if it is idle.
+    kick_for_new_task(0);
+    let was_enabled = crate::core::sync::irq_enabled();
+    while percpu::cpu_id() != 0 {
+        // SAFETY: waits for an interrupt; no lock is held (syscall entry).
+        unsafe { core::arch::asm!("sti; hlt", options(nostack)) };
+    }
+    if !was_enabled {
+        // SAFETY: restores the interrupt state of the syscall path.
+        unsafe { core::arch::asm!("cli", options(nostack)) };
+    }
 }
 
 pub fn thread_count() -> usize {
@@ -548,9 +711,9 @@ pub fn signal_pid(pid: TaskId, signal: u32) -> bool {
 /// Remove one dead task (not the running one, never the idle task) from the table.
 fn take_dead_task() -> Option<TaskControlBlock> {
     let mut s = SCHED.try_lock()?;
-    let cur = s.current;
-    for idx in 1..MAX_TASKS {
-        if idx != cur && s.tasks[idx].as_ref().map_or(false, |t| t.state == TaskState::Dead) {
+    // `on_cpu` is clear only once no CPU runs the task or is still leaving its kernel stack.
+    for idx in IDLE_SLOTS..MAX_TASKS {
+        if s.tasks[idx].as_ref().map_or(false, |t| t.state == TaskState::Dead && t.on_cpu == NO_CPU) {
             return s.tasks[idx].take();
         }
     }
@@ -578,7 +741,7 @@ fn teardown(t: TaskControlBlock) {
 
 /// Reap up to a few dead tasks. Called at the start of every preemption pass.
 fn reap_dead() {
-    for _ in 0..4 {
+    for _ in 0..16 {
         match take_dead_task() {
             Some(t) => teardown(t),
             None => break,
@@ -586,14 +749,24 @@ fn reap_dead() {
     }
 }
 
-fn next_ready_slot(s: &SchedState) -> Option<usize> {
+/// May CPU `cpu` run this task now: not dead, not running or still being left on another CPU,
+/// and not restricted to a different CPU.
+#[inline]
+fn runnable_on(task: &TaskControlBlock, cpu: usize) -> bool {
+    task.state != TaskState::Dead
+        && (task.affinity == ANY_CPU || task.affinity as usize == cpu)
+        && (task.on_cpu == NO_CPU || task.on_cpu as usize == cpu)
+}
+
+fn next_ready_slot(s: &SchedState, cpu: usize) -> Option<usize> {
     let mut best: Option<usize> = None;
     let mut best_prio = Priority::Idle;
+    let current = percpu::cpu(cpu).cur_slot.load(Ordering::Relaxed);
 
     for offset in 1..=MAX_TASKS {
-        let idx = (s.current + offset) % MAX_TASKS;
+        let idx = (current + offset) % MAX_TASKS;
         if let Some(ref task) = s.tasks[idx] {
-            if task.state == TaskState::Dead {
+            if !runnable_on(task, cpu) {
                 continue;
             }
 
@@ -621,7 +794,7 @@ fn next_ready_slot(s: &SchedState) -> Option<usize> {
 
 pub fn schedule_next() -> Option<usize> {
     let s = SCHED.lock();
-    next_ready_slot(&s)
+    next_ready_slot(&s, percpu::cpu_id())
 }
 
 pub fn tick() {
@@ -630,6 +803,30 @@ pub fn tick() {
     }
     if let Some(c) = SCHED.lock().cur() {
         c.cpu_ticks = c.cpu_ticks.saturating_add(1);
+    }
+}
+
+/// Clear `on_cpu` of the task this CPU switched away from at its previous scheduler entry.
+/// Safe now: that interrupt has returned, the CPU is off the old kernel stack.
+fn release_prev(s: &mut SchedState, cpu: usize) {
+    let p = percpu::cpu(cpu);
+    let prev = p.prev_slot.swap(NO_SLOT, Ordering::Relaxed);
+    if prev != NO_SLOT {
+        if let Some(t) = s.tasks[prev].as_mut() {
+            if t.on_cpu as usize == cpu {
+                t.on_cpu = NO_CPU;
+            }
+        }
+    }
+}
+
+/// Called on syscall entry: a CPU that switched tasks releases the old one without waiting for
+/// its next tick, so a task that blocked or yielded can be picked up by other CPUs sooner.
+#[inline]
+pub fn syscall_entry_hook() {
+    if percpu::this().prev_slot.load(Ordering::Relaxed) != NO_SLOT && is_initialized() {
+        let mut s = SCHED.lock();
+        release_prev(&mut s, percpu::cpu_id());
     }
 }
 
@@ -686,11 +883,19 @@ pub fn park(deadline: u64) {
 
 /// Make a Waiting task runnable again.
 pub fn wake(pid: TaskId) {
-    if let Some(t) = SCHED.lock().find(pid) {
-        if t.state == TaskState::Waiting {
-            t.state = TaskState::Ready;
-            t.wake_at = 0;
+    let mut kick = None;
+    {
+        let mut s = SCHED.lock();
+        if let Some(t) = s.find(pid) {
+            if t.state == TaskState::Waiting {
+                t.state = TaskState::Ready;
+                t.wake_at = 0;
+                kick = Some(t.affinity);
+            }
         }
+    }
+    if let Some(aff) = kick {
+        kick_for_new_task(aff);
     }
 }
 
@@ -782,33 +987,65 @@ pub fn wait_pid_timeout(pid: TaskId, ticks: u64) -> Option<i64> {
 /// XSAVE/FXSAVE image the ISR stub will restore on return, or is null when the stub does not
 /// save FPU state (the exception path), in which case the next task's state is loaded here.
 pub fn on_timer_irq(saved_state: *mut u8, fx_area: *mut u8) {
+    pass(saved_state, fx_area, true);
+}
+
+/// Reschedule IPI: another CPU made a task runnable. Same pass as a timer tick, without the
+/// tick accounting.
+pub fn on_ipi(saved_state: *mut u8, fx_area: *mut u8) {
+    pass(saved_state, fx_area, false);
+}
+
+fn pass(saved_state: *mut u8, fx_area: *mut u8, tick: bool) {
     if !is_initialized() {
         return;
     }
+    let me = percpu::this();
+    let cpu = me.cpu_id.load(Ordering::Relaxed) as usize;
 
     // Dead tasks are torn down before the table lock is taken (teardown takes other locks).
-    reap_dead();
+    // Only the boot CPU reaps: teardown calls into the legacy subsystems (screen, keyboard,
+    // audio) that must not run on the other CPUs.
+    if cpu == 0 {
+        reap_dead();
+    }
 
-    // A holder of SCHED always has interrupts off, so this only fails when a kernel fault
-    // path comes here with the lock held: skip the pass instead of deadlocking.
-    let mut guard = match SCHED.try_lock() {
-        Some(g) => g,
-        None => return,
-    };
+    // A CPU that already holds SCHED (a kernel fault path) must not wait for it; other CPUs
+    // hold it only briefly, so wait.
+    if me.held.load(Ordering::Relaxed) & (1u64 << crate::core::sync::rank::SCHED) != 0 {
+        return;
+    }
+    let mut guard = SCHED.lock();
     let s = &mut *guard;
 
-    wake_expired(s);
-    let cur_slot = s.current;
+    release_prev(s, cpu);
+    if tick {
+        wake_expired(s);
+        me.ticks.fetch_add(1, Ordering::Relaxed);
+    }
+    let cur_slot = me.cur_slot.load(Ordering::Relaxed);
+    if tick {
+        if cur_slot < IDLE_SLOTS {
+            me.idle_ticks.fetch_add(1, Ordering::Relaxed);
+        } else {
+            me.busy_ticks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if let Some(cur) = s.tasks[cur_slot].as_mut() {
-        cur.cpu_ticks = cur.cpu_ticks.saturating_add(1);
+        if tick {
+            cur.cpu_ticks = cur.cpu_ticks.saturating_add(1);
+        }
 
         // Jitter Elimination: Compute tasks are not preempted by timer
         // unless they've exceeded their massive quantum (1000 ticks)
         let is_compute = cur.priority == Priority::Compute;
-        let quantum_exceeded = (cur.cpu_ticks % 1000) == 0;
+        let quantum_exceeded = tick && (cur.cpu_ticks % 1000) == 0;
         let force_preempt = !is_compute || quantum_exceeded;
+        // A task that has to leave this CPU (killed, or pinned to another CPU) is always switched.
+        let must_leave = cur.state == TaskState::Dead
+            || !(cur.affinity == ANY_CPU || cur.affinity as usize == cpu);
 
-        if !force_preempt || cur.preemption_disabled {
+        if !must_leave && (!force_preempt || cur.preemption_disabled) {
             // Skip context switch: just return and continue execution
             return;
         }
@@ -831,7 +1068,7 @@ pub fn on_timer_irq(saved_state: *mut u8, fx_area: *mut u8) {
         }
     }
 
-    let next_slot = match next_ready_slot(s) {
+    let next_slot = match next_ready_slot(s, cpu) {
         Some(n) => n,
         None => {
             if let Some(cur) = s.tasks[cur_slot].as_mut() {
@@ -849,12 +1086,23 @@ pub fn on_timer_irq(saved_state: *mut u8, fx_area: *mut u8) {
     }
 
     let from_user = s.tasks[cur_slot].as_ref().map_or(false, |t| t.kstack_phys != 0);
-    s.current = next_slot;
+    me.cur_slot.store(next_slot, Ordering::Relaxed);
+    // The old task stays `on_cpu` until this CPU's next scheduler entry (see the header).
+    me.prev_slot.store(cur_slot, Ordering::Relaxed);
+    me.switches.fetch_add(1, Ordering::Relaxed);
+    me.idle.store(next_slot < IDLE_SLOTS, Ordering::Relaxed);
     if let Some(next) = s.tasks[next_slot].as_mut() {
         if from_user && next.kstack_phys != 0 {
             USER_TO_USER_SWITCHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         next.state = TaskState::Running;
+        next.on_cpu = cpu as u8;
+        next.last_cpu = cpu as u8;
+        if next.pin_until_run {
+            // First dispatch: the creator has finished setting the task up.
+            next.pin_until_run = false;
+            next.affinity = ANY_CPU;
+        }
 
         if next.cr3 != 0 && next.cr3 != current_cr3() {
             // Refresh kernel upper-half entries in the target PML4 so that any dynamic
@@ -863,6 +1111,9 @@ pub fn on_timer_irq(saved_state: *mut u8, fx_area: *mut u8) {
             if crate::mm::r#virtual::is_initialized() {
                 crate::mm::r#virtual::sync_kernel_mappings(next.cr3);
             }
+            // Published before the switch: a TLB shootdown that finds this CPU on the old
+            // root only sends a flush too many, one that finds the new root gets its flush.
+            me.cur_cr3.store(next.cr3 & ADDR_MASK, Ordering::SeqCst);
             write_cr3(next.cr3);
         }
 
@@ -943,7 +1194,11 @@ pub fn set_med_id(med_id: u64) {
 pub fn get_tasks(out: &mut [TaskSnapshot]) -> usize {
     let s = SCHED.lock();
     let mut n = 0usize;
-    for task in s.tasks.iter().flatten() {
+    for (slot, task) in s.tasks.iter().enumerate() {
+        let task = match task {
+            Some(t) if slot == 0 || slot >= IDLE_SLOTS => t,
+            _ => continue, // empty slot, or the idle task of an application processor
+        };
         if n >= out.len() {
             break;
         }
