@@ -435,7 +435,7 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
         );
         println!("Debug: next, squares mid-screen (left to right; the last one shows where it stopped):");
         println!("Debug:   row 1 (32 px) loader: 1 orange start, 2 yellow memory map, 3 green boot services left,");
-        println!("Debug:     4 cyan serial ok, 5 blue map converted, 6 white jump next; small red = failed exit tries");
+        println!("Debug:     4 cyan console off, 5 blue map converted, 6 white jump next; small red = failed exit tries");
         println!("Debug:   row 2 (40 px) magenta = jump, white = kernel page tables on");
         println!("Debug:   row 3 (60 px) kernel steps 1-7; red squares + bit rows below = CPU exception");
     }
@@ -464,6 +464,11 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
     // 32x32 square in a row 160 px above the middle of the screen. Failed exit attempts add
     // small red squares below the row.
     loader_mark(&fb, 1, 0x00FF8000);
+    // `loader.exit=cli`: interrupts off before ExitBootServices (some firmware has timer
+    // handlers that race with its own exit teardown).
+    if cmdline.split_whitespace().any(|t| t == "loader.exit=cli") {
+        unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    }
     let mut tries = 0;
     loop {
         let gs = get_map(&mut map);

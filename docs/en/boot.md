@@ -421,6 +421,11 @@ command line, CR0, CR4, EFER, the PAT, the framebuffer address and pitch, and th
 type that covers the framebuffer. In the kernel, `debug=1` copies the serial detail lines to
 the screen once the kernel console is up.
 
+The live menu has two fallback entries for machines that hang early. "safe" passes
+`serial=off smp=off`: the kernel does not touch COM1 and runs on one CPU. "safe + interrupts
+off at exit" also passes `loader.exit=cli`: the UEFI loader disables interrupts before
+ExitBootServices. The UEFI loader itself accesses COM1 only with `serial = yes` in the config.
+
 ## Status and limits
 
 - UEFI and BIOS front-ends exist; both boot from CD, from USB and from an installed disk. The BIOS

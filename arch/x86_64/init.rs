@@ -166,7 +166,10 @@ pub fn init() {
     enable_sse();
 
     boot::postcode::mark(boot::postcode::SERIAL);
-    serial::init();
+    // `serial=off`: no COM1 port access at all (machines where probing a missing UART hangs).
+    if boot::cmdline_get("serial") != "off" {
+        serial::init();
+    }
     serial::write_str("[BOOT] Serial COM1 ready\r\n");
 
     // Screen first (see init_framebuffer); then every step is visible before it runs.

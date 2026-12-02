@@ -48,7 +48,11 @@ impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         unsafe {
             if !BOOT_SERVICES_ACTIVE {
-                serial_write(s);
+                // After the exit COM1 is the only output, and only with `serial = yes`: no
+                // port access at all otherwise.
+                if SERIAL_MIRROR {
+                    serial_write(s);
+                }
                 return Ok(());
             }
             if SERIAL_MIRROR {
