@@ -103,18 +103,31 @@ impl ProcFsInstance {
         }
     }
 
-    /// `cpu <busy> <idle>` in 100 Hz timer ticks, `ticks <total>`, `processes <n>`.
-    /// Idle = ticks spent in the boot/idle task; busy = every other task.
+    /// `cpu <busy> <idle>` in 100 Hz timer ticks summed over all CPUs, `ticks <total>`,
+    /// `processes <n>`, then one `cpuN <busy> <idle> <switches> <ipis> <tlb_flushes>` line per
+    /// online CPU (busy/idle in 100 Hz ticks of that CPU). Idle = ticks spent in the idle
+    /// task of the CPU (on CPU 0 the boot task that runs the console); busy = every other task.
     fn gen_stat(&self) -> Vec<u8> {
+        use core::sync::atomic::Ordering::Relaxed;
         let (busy, idle) = crate::core::scheduler::cpu_ticks_total();
-        format!(
-            "cpu {} {}\nticks {}\nhz {}\nprocesses {}\n",
-            busy, idle,
+        let mut s = format!(
+            "cpu {} {}\nticks {}\nhz {}\nprocesses {}\ncpus {}\n",
+            busy / 10, idle / 10,
             crate::arch::x86_64::idt::timer_ticks(),
             TIMER_HZ,
-            crate::core::scheduler::task_count()
-        )
-        .into_bytes()
+            crate::core::scheduler::task_count(),
+            crate::arch::x86_64::percpu::online_count()
+        );
+        for n in 0..crate::arch::x86_64::percpu::MAX_CPUS {
+            let p = crate::arch::x86_64::percpu::cpu(n);
+            if !p.online.load(Relaxed) {
+                continue;
+            }
+            s.push_str(&format!("cpu{} {} {} {} {} {}\n", n,
+                p.busy_ticks.load(Relaxed) / 10, p.idle_ticks.load(Relaxed) / 10,
+                p.switches.load(Relaxed), p.ipis.load(Relaxed), p.tlb_flushes.load(Relaxed)));
+        }
+        s.into_bytes()
     }
 
     /// One line per live task: PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME.
@@ -222,19 +235,28 @@ impl ProcFsInstance {
 
         let mhz = crate::arch::x86_64::tsc::mhz();
         let mut s = String::new();
-        s.push_str("processor\t: 0\n");
-        s.push_str(&format!("vendor_id\t: {}\n", vendor));
-        s.push_str(&format!("cpu family\t: {}\n", family));
-        s.push_str(&format!("model\t\t: {}\n", model));
-        s.push_str(&format!("model name\t: {}\n", if brand.is_empty() { "unknown" } else { brand }));
-        s.push_str(&format!("stepping\t: {}\n", stepping));
-        if mhz > 0 {
-            s.push_str(&format!("cpu MHz\t\t: {} (TSC, calibrated at boot)\n", mhz));
-        } else {
-            s.push_str("cpu MHz\t\t: unknown (TSC not calibrated)\n");
+        // One block per online CPU (the model data is the boot CPU's, read once).
+        for n in 0..crate::arch::x86_64::percpu::MAX_CPUS {
+            let p = crate::arch::x86_64::percpu::cpu(n);
+            if !p.online.load(core::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+            s.push_str(&format!("processor\t: {}\n", n));
+            s.push_str(&format!("apic id\t\t: {}\n", p.apic_id.load(core::sync::atomic::Ordering::Relaxed)));
+            s.push_str(&format!("vendor_id\t: {}\n", vendor));
+            s.push_str(&format!("cpu family\t: {}\n", family));
+            s.push_str(&format!("model\t\t: {}\n", model));
+            s.push_str(&format!("model name\t: {}\n", if brand.is_empty() { "unknown" } else { brand }));
+            s.push_str(&format!("stepping\t: {}\n", stepping));
+            if mhz > 0 {
+                s.push_str(&format!("cpu MHz\t\t: {} (TSC, calibrated at boot)\n", mhz));
+            } else {
+                s.push_str("cpu MHz\t\t: unknown (TSC not calibrated)\n");
+            }
+            s.push_str(&format!("flags\t\t: {}\n", flags));
+            s.push('\n');
         }
-        s.push_str(&format!("flags\t\t: {}\n", flags));
-        s.push_str("cpus online\t: 1 (only the boot CPU runs; SMP is not implemented)\n");
+        s.push_str(&format!("cpus online\t: {}\n", crate::arch::x86_64::percpu::online_count()));
         s.into_bytes()
     }
 
@@ -288,7 +310,7 @@ impl ProcFsInstance {
         let count = crate::core::scheduler::get_tasks(&mut snapshots);
 
         let mut s = String::new();
-        s.push_str("PID   PRIO  STATE    CPU_TICKS   NAME\n");
+        s.push_str("PID   PRIO  STATE    CPU_TICKS   CPU  NAME\n");
         for t in &snapshots[..count] {
             let state = match t.state {
                 crate::core::scheduler::TaskState::Ready   => "ready",
@@ -304,8 +326,9 @@ impl ProcFsInstance {
                 crate::core::scheduler::Priority::Compute  => "comp",
             };
             let name = name_from_snapshot(t);
-            s.push_str(&format!("{:<5} {:<5} {:<8} {:<11} {}\n",
-                t.pid, prio, state, t.cpu_ticks, name));
+            let cpu = crate::core::scheduler::task_cpu(t.pid).unwrap_or(0);
+            s.push_str(&format!("{:<5} {:<5} {:<8} {:<11} {:<4} {}\n",
+                t.pid, prio, state, t.cpu_ticks, cpu, name));
         }
         s.into_bytes()
     }

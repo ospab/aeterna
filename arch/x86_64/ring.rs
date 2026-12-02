@@ -181,6 +181,99 @@ pub unsafe extern "C" fn ring3_avx_entry() -> ! {
     );
 }
 
+/// How long a busy task spins, in timer ticks (100 Hz).
+const BUSY_TICKS: u64 = 15;
+
+/// Ring-3 busy task for the SMP self-test: spins for `BUSY_TICKS` of uptime without any syscall
+/// that would pin it to the boot CPU (only getpid/uptime/exit), and on every round asks CPUID
+/// which local APIC it runs on (leaf 1, EBX[31:24]). Exits with the set of APIC ids it saw as
+/// a bit mask (bit n = APIC id n, ids below 63).
+#[unsafe(naked)]
+pub unsafe extern "C" fn ring3_busy_entry() -> ! {
+    core::arch::naked_asm!(
+        "xor r13, r13",         // mask of APIC ids seen
+        "mov rax, 51",          // uptime
+        "syscall",
+        "lea r15, [rax + {ticks}]",
+        "3:",
+        "mov rcx, 20000",
+        "4:",
+        "pause",
+        "dec rcx",
+        "jnz 4b",
+        "mov eax, 1",
+        "xor ecx, ecx",
+        "cpuid",
+        "shr ebx, 24",          // initial APIC id of the CPU running this instruction
+        "cmp ebx, 62",
+        "ja 5f",
+        "bts r13, rbx",
+        "5:",
+        "mov rax, 51",
+        "syscall",
+        "cmp rax, r15",
+        "jb 3b",
+        "mov rdi, r13",         // exit(mask)
+        "mov rax, 0",
+        "syscall",
+        "ud2",
+        ticks = const BUSY_TICKS,
+    );
+}
+
+/// Ring-3 program for the "legacy calls run on the boot CPU" check: notes the APIC id it starts
+/// on (CPUID), calls write(1, ...) (a call that reaches a legacy subsystem, so the kernel moves
+/// the task to the boot CPU), asks CPUID again, and exits with
+/// `1 << 24 | end_apic_id << 8 | start_apic_id` (APIC ids below 256), or `STRESS_FAIL_CODE`
+/// if the write failed.
+#[unsafe(naked)]
+pub unsafe extern "C" fn ring3_migrate_entry() -> ! {
+    core::arch::naked_asm!(
+        "mov eax, 1",
+        "xor ecx, ecx",
+        "cpuid",
+        "shr ebx, 24",
+        "mov r12d, ebx",                // start APIC id
+        "mov dword ptr [rsp - 8], 0x0a67696d", // "mig\n"
+        "mov rdi, 1",
+        "lea rsi, [rsp - 8]",
+        "mov rdx, 4",
+        "mov rax, 1",
+        "syscall",                      // write: runs on the boot CPU
+        "cmp rax, 4",
+        "jne 9f",
+        "mov eax, 1",
+        "xor ecx, ecx",
+        "cpuid",
+        "shr ebx, 24",                  // APIC id after the call
+        "and ebx, 0xff",
+        "shl ebx, 8",
+        "and r12d, 0xff",
+        "or ebx, r12d",
+        "or ebx, 0x1000000",
+        "mov edi, ebx",
+        "mov rax, 0",
+        "syscall",
+        "ud2",
+        "9:",
+        "mov rdi, {fail}",
+        "mov rax, 0",
+        "syscall",
+        "ud2",
+        fail = const STRESS_FAIL_CODE,
+    );
+}
+
+/// Spawn the boot-CPU migration test task (see `ring3_migrate_entry`).
+pub fn launch_ring3_migrate_test() -> Option<u32> {
+    launch_embedded("ring3-migrate", ring3_migrate_entry as *const () as u64)
+}
+
+/// Spawn one SMP busy task (see `ring3_busy_entry`).
+pub fn launch_ring3_busy_test() -> Option<u32> {
+    launch_embedded("ring3-busy", ring3_busy_entry as *const () as u64)
+}
+
 /// Spawn two AVX tasks back to back (see `ring3_avx_entry`). None when the CPU has no AVX/XSAVE.
 pub fn launch_ring3_avx_test() -> Option<(u32, u32)> {
     if !crate::arch::x86_64::init::xsave_enabled() {

@@ -15,7 +15,8 @@ system as it is now and marks what is still to move. The plan is in [ROADMAP.md]
    `OSPABOOT` in RSI. The kernel boots only this way. `arch/x86_64/boot/` turns it into the types
    the rest of the kernel uses (`types.rs`).
 3. Kernel start (`src/main.rs`), in this order: CPU tables, interrupts, timers and the clock;
-   memory (frames, heap, paging); ACPI; PCI; scheduler and system calls; filesystem; storage and
+   memory (frames, heap, paging); ACPI; PCI; scheduler and system calls; the other CPUs;
+   filesystem; storage and
    persistence; USB, GPU, audio, NVMe; network; shell. Then, unless the command line says
    `mode=installer`: ring-3 self-test, `devmgr`, `seed`, console.
 
@@ -47,6 +48,14 @@ The scheduler is preemptive and runs off the PIT (100 Hz) and the local APIC tim
 its own kernel stack and FPU/SIMD area. The context switch uses XSAVE when available (with AVX
 state) and FXSAVE otherwise. A blocking call parks the task until it is woken or its deadline
 passes.
+
+All CPUs of the machine run tasks (SMP). The boot CPU starts the others with INIT and SIPI; each
+has its own GDT/TSS, per-CPU block (reached through GS) and local APIC timer, and its own idle
+task. There is one run queue under one lock. Kernel threads, the boot task (which runs the
+console) and the legacy subsystems stay on the boot CPU, and so do all interrupts. A ring-3 task
+that makes a system call into a legacy subsystem moves to the boot CPU; tasks that compute and use
+IPC and shared memory run on any CPU. `smp=off` on the kernel command line keeps one CPU. Details:
+[Kernel internals](kernel.md#smp).
 
 ## Kernel objects, handles and IPC
 

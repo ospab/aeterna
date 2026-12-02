@@ -75,13 +75,33 @@ pub fn write_byte(b: u8) {
     PRESENT.store(false, Ordering::Relaxed);
 }
 
+/// Held by the CPU that is writing a message (several CPUs print: AP start-up, scheduler).
+/// A plain flag outside the lock ranking: printing must work under any other lock, and in a
+/// panic. It is given up after a bounded wait so a stopped CPU cannot block the panic report.
+static TX_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Write a whole string with interrupts held off, so a message is never split by
-/// output from an interrupt handler or a task that preempts the writer.
+/// output from an interrupt handler, a task that preempts the writer, or another CPU.
 pub fn write_str(s: &str) {
+    write_bytes(s.as_bytes());
+}
+
+/// `write_str` for raw bytes (output of ring-3 programs).
+pub fn write_bytes(bytes: &[u8]) {
+    use core::sync::atomic::Ordering;
     crate::core::sync::without_interrupts(|| {
-        for b in s.bytes() {
+        let mut spins = 0u32;
+        while TX_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+            spins += 1;
+            if spins > 20_000_000 {
+                break; // holder stopped or stuck: print anyway
+            }
+        }
+        for &b in bytes {
             write_byte(b);
         }
+        TX_LOCK.store(false, Ordering::Release);
     });
 }
 

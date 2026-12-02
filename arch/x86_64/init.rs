@@ -186,6 +186,9 @@ pub fn init() {
 
     step("CPU: GDT and TSS");
     gdt_simple::init();
+    // Per-CPU block of the boot CPU: GS.base (the GDT reload above reset it). The APIC id is
+    // filled in once the local APIC is up (smp::init).
+    super::percpu::init_cpu(0, 0);
     serial::write_str("[CPU] GDT + TSS loaded\r\n");
 
     step("CPU: IDT");

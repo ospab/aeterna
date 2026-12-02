@@ -88,8 +88,11 @@ pub struct GdtPointer {
     pub base: u64,
 }
 
+use super::percpu::MAX_CPUS;
+
 pub const GDT_ENTRIES: usize = 7;
-static mut GDT: [GdtEntry; GDT_ENTRIES] = [
+/// One GDT per CPU (each has its own TSS descriptor; a TSS can be loaded on one CPU only).
+const GDT_INIT: [GdtEntry; GDT_ENTRIES] = [
     GdtEntry::new(), // 0: Null
     GdtEntry::new(), // 1: Kernel Code
     GdtEntry::new(), // 2: Kernel Data
@@ -98,6 +101,7 @@ static mut GDT: [GdtEntry; GDT_ENTRIES] = [
     GdtEntry::new(), // 5: TSS (low)
     GdtEntry::new(), // 6: TSS (high)
 ];
+static mut GDT: [[GdtEntry; GDT_ENTRIES]; MAX_CPUS] = [GDT_INIT; MAX_CPUS];
 
 /// Kernel code segment selector (GDT index 1)
 pub const KERNEL_CS: u16 = 0x08;
@@ -128,7 +132,7 @@ struct TssBlock {
     iopb: [u8; IOPB_BYTES + 1],
 }
 
-static mut TSS: TssBlock = TssBlock {
+const TSS_INIT: TssBlock = TssBlock {
     tss: TaskStateSegment {
         _reserved1: 0,
         rsp: [0; 3],
@@ -140,14 +144,22 @@ static mut TSS: TssBlock = TssBlock {
     },
     iopb: [0xFF; IOPB_BYTES + 1],
 };
-/// Task whose bitmap is in `TSS.iopb` (pids are never reused), and how many leading
+/// One TSS (with its I/O bitmap) per CPU; each CPU touches only its own.
+static mut TSS: [TssBlock; MAX_CPUS] = [TSS_INIT; MAX_CPUS];
+/// Task whose bitmap is in `TSS[cpu].iopb` (pids are never reused), and how many leading
 /// bytes it set (everything after them is 0xFF).
-static mut IOPB_PID: u32 = 0;
-static mut IOPB_LEN: usize = 0;
+static mut IOPB_PID: [u32; MAX_CPUS] = [0; MAX_CPUS];
+static mut IOPB_LEN: [usize; MAX_CPUS] = [0; MAX_CPUS];
 static mut RING0_STACK: [u8; 16384] = [0; 16384];
 
-unsafe fn install_tss_descriptor() {
-    let tss_base = core::ptr::addr_of!(TSS) as u64;
+#[inline]
+fn tss_of(cpu: usize) -> &'static mut TssBlock {
+    // SAFETY: each CPU only ever touches the block of its own index (cpu < MAX_CPUS).
+    unsafe { &mut (*core::ptr::addr_of_mut!(TSS))[cpu] }
+}
+
+unsafe fn install_tss_descriptor(cpu: usize) {
+    let tss_base = tss_of(cpu) as *const TssBlock as u64;
     let tss_limit = (core::mem::size_of::<TssBlock>() - 1) as u64;
 
     let low: u64 =
@@ -158,68 +170,82 @@ unsafe fn install_tss_descriptor() {
         | (((tss_base >> 24) & 0xFF) << 56);
     let high: u64 = tss_base >> 32;
 
-    let gdt64 = core::ptr::addr_of_mut!(GDT) as *mut u64;
+    let gdt64 = core::ptr::addr_of_mut!(GDT[cpu]) as *mut u64;
     *gdt64.add(5) = low;
     *gdt64.add(6) = high;
 }
 
+/// Set the ring-0 stack the CPU switches to on a ring 3 -> ring 0 interrupt (this CPU's TSS).
 pub fn set_tss_rsp0(rsp0: u64) {
-    unsafe {
-        TSS.tss.rsp[0] = rsp0;
-    }
+    let t = tss_of(super::percpu::cpu_id());
+    t.tss.rsp[0] = rsp0;
 }
 
 /// Make `bm` (hardware layout, bit set = denied; empty = no ports at all) the I/O
 /// permission bitmap for ring 3. Copies only when another task's bitmap is loaded or
 /// `force` is set. Called with interrupts disabled.
 pub fn load_io_bitmap(pid: u32, bm: &[u8], force: bool) {
+    let cpu = super::percpu::cpu_id();
     unsafe {
-        let t = &mut *core::ptr::addr_of_mut!(TSS);
+        let t = tss_of(cpu);
         if bm.is_empty() {
             t.tss.iopb_offset = IOPB_OFF;
             return;
         }
-        if force || IOPB_PID != pid {
+        if force || IOPB_PID[cpu] != pid {
             let n = bm.len().min(IOPB_BYTES);
             t.iopb[..n].copy_from_slice(&bm[..n]);
-            if IOPB_LEN > n {
-                t.iopb[n..IOPB_LEN].fill(0xFF);
+            if IOPB_LEN[cpu] > n {
+                t.iopb[n..IOPB_LEN[cpu]].fill(0xFF);
             }
-            IOPB_LEN = n;
-            IOPB_PID = pid;
+            IOPB_LEN[cpu] = n;
+            IOPB_PID[cpu] = pid;
         }
         t.tss.iopb_offset = IOPB_ON;
     }
 }
 
+/// GDT and TSS of the boot CPU.
 pub fn init() {
+    let rsp0 = unsafe { (core::ptr::addr_of!(RING0_STACK) as u64) + 16384 };
+    load_for_cpu(0, rsp0);
+}
+
+/// GDT and TSS of an application processor; `rsp0` is its initial kernel stack top.
+pub fn init_ap(cpu: usize, rsp0: u64) {
+    load_for_cpu(cpu, rsp0);
+}
+
+/// Build the GDT and TSS of `cpu`, load them on the executing CPU and reload every segment
+/// register. Resets GS.base: `percpu::init_cpu` must run afterwards.
+fn load_for_cpu(cpu: usize, rsp0: u64) {
     unsafe {
+        let gdt = &mut (*core::ptr::addr_of_mut!(GDT))[cpu];
         // 1: Kernel Code
-        GDT[1].set_code_segment();
-        GDT[1].limit_low = 0xFFFF;
-        
+        gdt[1].set_code_segment();
+        gdt[1].limit_low = 0xFFFF;
+
         // 2: Kernel Data
-        GDT[2].set_data_segment();
-        GDT[2].limit_low = 0xFFFF;
+        gdt[2].set_data_segment();
+        gdt[2].limit_low = 0xFFFF;
 
         // 3: User Data (Ring 3)
-        GDT[3].set_user_data_segment();
-        GDT[3].limit_low = 0xFFFF;
+        gdt[3].set_user_data_segment();
+        gdt[3].limit_low = 0xFFFF;
 
         // 4: User Code (Ring 3)
-        GDT[4].set_user_code_segment();
-        GDT[4].limit_low = 0xFFFF;
+        gdt[4].set_user_code_segment();
+        gdt[4].limit_low = 0xFFFF;
 
         // Install TSS descriptor entries (5 and 6)
-        install_tss_descriptor();
+        install_tss_descriptor(cpu);
 
         // Default ring0 stack for CPL3 -> CPL0 transitions
-        let rsp0 = (core::ptr::addr_of!(RING0_STACK) as u64) + RING0_STACK.len() as u64;
-        TSS.tss.rsp[0] = rsp0;
+        tss_of(cpu).tss.rsp[0] = rsp0;
 
         let gdt_ptr = GdtPointer {
             limit: (core::mem::size_of::<[GdtEntry; GDT_ENTRIES]>() - 1) as u16,
-            base: core::ptr::addr_of!(GDT) as u64,
+            base: core::ptr::addr_of!(GDT[cpu]) as u64,
         };
 
         asm!("lgdt [{}]", in(reg) &gdt_ptr, options(readonly, nostack));

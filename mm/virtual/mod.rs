@@ -252,6 +252,18 @@ pub fn init() {
     crate::arch::x86_64::serial::write_str("\r\n");
 }
 
+/// Physical address of the kernel's own PML4 (the boot CPU's, shared by every CPU's idle task).
+pub fn kernel_pml4() -> u64 {
+    KERNEL_PML4_PHYS.load(Ordering::Relaxed)
+}
+
+/// After user mappings of the address space `pml4_phys` were removed or changed: make every
+/// other CPU that has it loaded flush its TLB, and wait until they did. Call before the frames
+/// the mappings pointed to are reused. The local TLB is the caller's business (`invlpg`).
+pub fn tlb_shootdown(pml4_phys: u64) {
+    crate::arch::x86_64::smp::tlb_shootdown(pml4_phys & ADDR_MASK);
+}
+
 /// Check if VMM is initialized
 pub fn is_initialized() -> bool {
     VMM_INIT.load(Ordering::Relaxed)

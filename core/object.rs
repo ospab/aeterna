@@ -240,8 +240,8 @@ struct MsiIrq {
 
 /// Vectors owned by an MsiIrq object (bit n = vector n): lock-free pre-check for the IRQ path.
 static MSI_OWNED: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
-/// Vector -> owning object + 1. Only touched under the OBJ lock.
-static mut MSI_OWNER: [u32; 256] = [0; 256];
+/// Vector -> owning object + 1. Written under the OBJ lock; atomics so no `static mut` is left.
+static MSI_OWNER: [core::sync::atomic::AtomicU32; 256] = [const { core::sync::atomic::AtomicU32::new(0) }; 256];
 
 enum Kind {
     MsiIrq(MsiIrq),
@@ -421,8 +421,7 @@ fn take_object(id: ObjId, work: &mut Vec<(ObjId, u32)>) {
         },
         Kind::PciDev(bdf) => crate::core::pcidev::user_released(bdf),
         Kind::MsiIrq(m) => {
-            // SAFETY: OBJ lock held.
-            unsafe { (*core::ptr::addr_of_mut!(MSI_OWNER))[m.vector as usize] = 0 };
+            MSI_OWNER[m.vector as usize].store(0, Ordering::Relaxed);
             MSI_OWNED[(m.vector >> 6) as usize].fetch_and(!(1u64 << (m.vector & 63)), Ordering::Relaxed);
             crate::arch::x86_64::irq::free_msi_vector(m.vector);
             if let Some((n, _)) = m.target {
@@ -1137,6 +1136,9 @@ pub fn mem_unmap(addr: u64) -> Res<()> {
                 vmm::invlpg(va);
             }
         }
+        // Other CPUs that run this address space must drop their cached translations before
+        // the frames can be reused (`unref` below).
+        vmm::tlb_shootdown(cr3);
     }
     if !matches!(mem_of(m.obj).backing, Backing::Device(_)) {
         scheduler::sub_memory_usage(scheduler::current_pid(), m.pages * PAGE);
@@ -1211,8 +1213,7 @@ fn msi_fire(vector: u8, _ctx: usize) {
         return;
     }
     let _g = OBJ.lock();
-    // SAFETY: OBJ lock held.
-    let owner = unsafe { (*core::ptr::addr_of!(MSI_OWNER))[vector as usize] };
+    let owner = MSI_OWNER[vector as usize].load(Ordering::Relaxed);
     if owner == 0 {
         return;
     }
@@ -1258,8 +1259,7 @@ pub fn irq_alloc_msi(dev: Handle, count: u32) -> Res<alloc::vec::Vec<Handle>> {
             .and_then(|oid| install_current(oid, READ | WRITE | DUP | TRANSFER).map(|h| (oid, h)));
         match made {
             Ok((oid, h)) => {
-                // SAFETY: OBJ lock held.
-                unsafe { (*core::ptr::addr_of_mut!(MSI_OWNER))[vector as usize] = oid + 1 };
+                MSI_OWNER[vector as usize].store(oid + 1, Ordering::Relaxed);
                 MSI_OWNED[(vector >> 6) as usize].fetch_or(1u64 << (vector & 63), Ordering::Relaxed);
                 crate::arch::x86_64::irq::register(vector, "ring-3 driver", msi_fire, 0);
                 hs.push(h);
