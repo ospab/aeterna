@@ -1151,6 +1151,7 @@ fn parse_url(s: &str) -> Result<(bool, alloc::string::String, u16, alloc::string
     use alloc::string::String;
     let (tls, rest) = if let Some(r) = s.strip_prefix("https://") { (true, r) }
         else if let Some(r) = s.strip_prefix("http://") { (false, r) }
+        else if !s.contains("://") { (false, s) } // bare host: http
         else { return Err(format!("unsupported URL (need http:// or https://): {}", s)); };
     let dflt = if tls { 443u16 } else { 80u16 };
     let (hp, p) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "/") };

@@ -8,7 +8,7 @@ ospab.os разрабатывается и тестируется в VMware Work
 | Прошивка | UEFI (x86-64) и BIOS, обе через ospab-boot | ISO и установленный диск грузятся в обоих режимах; «установить рядом» требует UEFI |
 | Процессор | x86-64; использует SSE2, XSAVE/AVX, NX, SMEP/SMAP, RDRAND, если они есть | одно ядро (SMP пока нет) |
 | Диски | ATA PIO (IDE), AHCI (SATA), NVMe, virtio-blk | первый NVMe-контроллер, namespace 1; секторы 512 байт и 4 КБ |
-| Сеть | семейство Intel e1000, RTL8139, RTL8169/8111, virtio-net, AMD PCnet (vlance в VMware), VMware vmxnet3 | только IPv4 |
+| Сеть | семейство Intel e1000, RTL8139, RTL8169/8111, virtio-net, AMD PCnet (vlance в VMware), VMware vmxnet3; USB RNDIS, CDC-NCM, CDC-ECM (USB-модем телефона, [Сеть](networking.md#usb-модем-tethering)) | только IPv4; Wi-Fi нет |
 | Звук | Intel HDA, AC97, Ensoniq ES1371/ES1373/CT5880, ES1370 | 16 бит стерео, DMA с опросом |
 | Ввод | клавиатура и мышь PS/2, USB-клавиатура и мышь через xHCI (включая хабы), абсолютная мышь VMware | нет EHCI/UHCI и горячего подключения |
 | Видео | фреймбуфер UEFI GOP и BIOS VBE 2.0 (32 бита, линейный), VMware SVGA II | программная отрисовка |

@@ -884,6 +884,7 @@ const HELP: &[HelpSection] = &[
         ("traceroute <h>",   "route to a host"),
         ("netstat",          "sockets"),
         ("ntpdate [srv]",    "set clock via SNTP"),
+        ("help net",         "internet via a phone (USB tethering)"),
     ]},
     HelpSection { title: "Apps", cmds: &[
         ("grape [file]",     "text editor"),
@@ -901,6 +902,17 @@ const HELP: &[HelpSection] = &[
 
 const HELP_NAME_W: usize = 19;
 
+/// First lines of `help`: a few commands to try, with what they show.
+const HELP_START: &[(&str, &str)] = &[
+    ("tutor",            "guided tour of the system, 5 minutes"),
+    ("ls /bin",          "programs you can run; 'type <cmd>' says what a command is"),
+    ("ip a",             "network state; no card? 'help net' (internet via a phone)"),
+    ("curl example.com", "fetch a web page (also: ping, nslookup)"),
+    ("grape notes.txt",  "edit a file; Ctrl+O save, Ctrl+X exit"),
+    ("tomato -Q",        "installed packages; tomato -S <pkg> installs one"),
+    ("sync",             "save the RAM filesystem to disk (also done automatically)"),
+];
+
 fn cmd_help(args: &str) {
     let topic = args.trim();
     if !topic.is_empty() {
@@ -913,8 +925,15 @@ fn cmd_help(args: &str) {
     let col_w = if two_col { cols / 2 } else { cols };
     let desc_w = col_w.saturating_sub(HELP_NAME_W + 3).max(10);
 
+    framebuffer::draw_string("Start here", FG_OK, BG);
+    dim_print("  (help <cmd> for details and examples; long output pauses at --More--)\n");
+    for &(n, d) in HELP_START {
+        help_cell(n, d, desc_w.max(40));
+        puts("\n");
+    }
+    puts("\n");
     framebuffer::draw_string("Commands", FG_OK, BG);
-    dim_print("  (help <cmd> for details; long output pauses at --More--)\n");
+    puts("\n");
 
     let mut i = 0;
     while i < HELP.len() {
@@ -997,6 +1016,63 @@ fn help_detail(topic: &str) {
         ]),
         "ip" => help_line("ip [a|addr | l|link | r|route]", &[
             "a: addresses. link: MAC, state, packet counters. r: routes.",
+            "The driver line names the network card, e.g. 'USB RNDIS' for a phone.",
+        ]),
+        "net" | "network" | "tethering" | "usb" | "internet" => help_line("Internet via a phone (USB tethering)", &[
+            "Wi-Fi cards are not supported yet. An Android phone can share its",
+            "mobile data or Wi-Fi over the USB cable:",
+            "  1. connect the phone with a USB cable (a data cable, not charge-only);",
+            "  2. on the phone: Settings > Network > Hotspot & tethering > USB tethering;",
+            "  3. wait a few seconds: '[net] USB RNDIS: 192.168.x.x' appears",
+            "     (if you were typing, it may be overwritten: 'ip a' shows the state).",
+            "Then check with: ping 8.8.8.8, curl example.com.",
+            "Supported: RNDIS (most Android phones), CDC-NCM (Pixel and newer phones),",
+            "CDC-ECM (USB Ethernet adapters). Unplugging switches the network off;",
+            "plugging in again repeats DHCP. 'dmesg' and the serial log show details.",
+        ]),
+        "curl" => help_line("curl [-IiLvs] [-o file] [-H hdr] [-X method] [-d data] <url>", &[
+            "HTTP and HTTPS. A bare host means http://, e.g. curl example.com.",
+            "-I headers only, -L follow redirects, -o save the body to a file.",
+            "Example: curl https://example.com -o /tmp/page.html",
+        ]),
+        "nslookup" => help_line("nslookup <name>", &[
+            "Resolve a name with the DNS server from DHCP. Example: nslookup ospab.net",
+        ]),
+        "ls" => help_line("ls [-l] [-a] [path]", &[
+            "List a directory. -l: size and type, -a: hidden files.",
+            "Examples: ls /, ls -l /bin, ls /etc/*.conf",
+        ]),
+        "grep" => help_line("grep [-E -F -i -v -n -c -l -o -w -x -r -q] <pattern> [file...]", &[
+            "Print lines that match a regular expression.",
+            "-i ignore case, -v non-matching lines, -n line numbers, -r recurse.",
+            "Examples: dmesg | grep USB, ls /bin | grep net, grep -ri net /etc",
+        ]),
+        "find" => help_line("find [dir] [-name pattern] [-type f|d]", &[
+            "Walk a directory tree. Example: find / -name '*.conf'",
+        ]),
+        "kill" => help_line("kill [-SIGNAL] <pid>", &[
+            "Stop a task by PID (see ps). pid 1 is refused; pid 0 is the console itself.",
+        ]),
+        "display" => help_line("display [list | set <mode> | auto [off] | scale 1|2|auto]", &[
+            "Screen mode and console font size. 'display set fullhd' and 'display auto'",
+            "need the VMware SVGA adapter; on other machines only the boot mode exists.",
+        ]),
+        "mount" => help_line("mount [device dir]", &[
+            "Without arguments: mounted volumes. Example: mount /dev/nvme0n1p3 /mnt",
+            "Device names: /dev/nvme0n1pN /dev/sdaN /dev/vdaN /dev/hdaN (see fdisk -l).",
+        ]),
+        "fdisk" => help_line("fdisk -l", &[
+            "Partition tables of all disks (GPT and MBR). Read-only.",
+        ]),
+        "install" => help_line("install", &[
+            "Install the system to a disk (GPT, EFI partition, AeternaFS).",
+            "Full-screen installer; also started by the 'installer' boot menu entry.",
+        ]),
+        "type" | "which" => help_line("type <cmd>", &[
+            "Say whether a name is a builtin, an alias, a function or a program in $PATH.",
+        ]),
+        "history" => help_line("history", &[
+            "Previous commands. Up/Down walk through them.",
         ]),
         "ps" => help_line("ps [aux]", &[
             "Scheduler tasks: PID, ticks, state, name. aux adds priority and memory.",

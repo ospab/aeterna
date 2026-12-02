@@ -7,7 +7,7 @@ ospab.os is developed and tested in VMware Workstation and QEMU. Real hardware i
 | Firmware | UEFI (x86-64) and legacy BIOS, both through ospab-boot | the ISO and an installed disk boot on both; "install alongside" needs UEFI |
 | CPU | x86-64; uses SSE2, XSAVE/AVX, NX, SMEP/SMAP, RDRAND when present | one core (no SMP yet) |
 | Disks | ATA PIO (IDE), AHCI (SATA), NVMe, virtio-blk | first NVMe controller, namespace 1; 512-byte and 4K sectors |
-| Network | Intel e1000 family, RTL8139, RTL8169/8111, virtio-net, AMD PCnet (VMware vlance), VMware vmxnet3 | IPv4 only |
+| Network | Intel e1000 family, RTL8139, RTL8169/8111, virtio-net, AMD PCnet (VMware vlance), VMware vmxnet3; USB RNDIS, CDC-NCM, CDC-ECM (phone tethering, [Networking](networking.md#usb-tethering)) | IPv4 only; no Wi-Fi |
 | Audio | Intel HDA, AC97, Ensoniq ES1371/ES1373/CT5880, ES1370 | 16-bit stereo, polled DMA |
 | Input | PS/2 keyboard and mouse, USB keyboard and mouse through xHCI (incl. hubs), VMware absolute mouse | no EHCI/UHCI, no hot-plug |
 | Video | UEFI GOP and BIOS VBE 2.0 (32-bit linear) framebuffer, VMware SVGA II | software rendering |

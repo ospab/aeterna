@@ -560,6 +560,11 @@ pub fn set_console_stdout(on: bool) {
     CONSOLE_STDOUT.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// True while the kernel console (plum) owns the screen.
+pub fn console_stdout() -> bool {
+    CONSOLE_STDOUT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The open-file object behind descriptor `fd` of the calling process.
 /// Borrowed, see `fs::OfdRef`: safe to keep across a sleep.
 fn current_ofd(fd: u64) -> Option<crate::fs::OfdRef> {

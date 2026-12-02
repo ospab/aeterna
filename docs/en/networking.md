@@ -24,6 +24,36 @@ and Google as defaults), NTP, and a TLS 1.2 client used by `curl`, `tomato`, `su
 
 Supported cards are listed in [Hardware](hardware.md).
 
+## USB tethering
+
+A phone can share its mobile data or Wi-Fi over the USB cable. This is the way to get a network
+on a laptop whose only network card is Wi-Fi (not supported).
+
+1. Connect the phone with a data cable (a charge-only cable does not work).
+2. On an Android phone: Settings > Network > Hotspot & tethering > USB tethering.
+3. The phone reconnects with a network function. After a few seconds the console prints
+   `[net] USB RNDIS: 192.168.x.x` (or `USB CDC-NCM`), and `ip a` shows the address.
+
+The driver is part of the xHCI driver (`src/xhci/usbnet.rs`). It supports:
+
+| Protocol | Interface class | Typical device |
+|---|---|---|
+| RNDIS | E0/01/03, 02/02/FF, EF/04/01 | most Android phones |
+| CDC-NCM | 02/0D | Pixel and other newer Android phones, USB Ethernet adapters |
+| CDC-ECM | 02/06 | Linux USB gadgets, USB Ethernet adapters |
+
+Notes:
+
+- Only a USB network adapter on an xHCI controller is used, one at a time.
+- A device plugged in after boot is set up only on a root port of the controller, not behind
+  a hub. Devices behind hubs are found at boot.
+- The adapter is used when no other network card has a working link. Unplugging it switches
+  the network off; plugging it in again repeats DHCP.
+- Unsupported USB devices are listed on the serial log as
+  `[XHCI] slot N: interface I class CC/SS/PP (not driven)`; send that line in a bug report.
+- QEMU: `-device qemu-xhci,id=x -netdev user,id=n0 -device usb-net,netdev=n0,bus=x.0` (RNDIS).
+  `device_add` / `device_del` in the monitor test plugging and unplugging.
+
 ## OSTP
 
 [OSTP](https://github.com/ospab/ostp) is the ospab stealth transport. The client is the package
