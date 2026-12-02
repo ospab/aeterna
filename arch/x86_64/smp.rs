@@ -415,6 +415,8 @@ extern "C" fn ap_main(cpu: u64) -> ! {
     // Leave the temporary identity map for the kernel's page tables.
     // SAFETY: the kernel PML4 maps this code and the stack (HHDM).
     unsafe { asm!("mov cr3, {}", in(reg) crate::mm::r#virtual::kernel_pml4(), options(nostack)) };
+    // Same PAT as the boot CPU (framebuffer write-combining, boot/postcode.rs).
+    super::boot::postcode::set_pat();
 
     let top = AP_STACK_TOP[cpu].load(Ordering::Relaxed);
     gdt_simple::init_ap(cpu, top);

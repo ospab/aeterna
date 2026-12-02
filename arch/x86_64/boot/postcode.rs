@@ -39,6 +39,7 @@ const TOP: u64 = 12;
 /// `info_phys + hhdm` must point at a valid BootInfo from ospab-boot.
 pub unsafe fn setup(info_phys: u64, hhdm: u64) {
     let info = &*((info_phys + hhdm) as *const super::ospab_proto::BootInfo);
+    set_pat();
     let fb = &info.framebuffer;
     if fb.phys_addr == 0 || fb.bpp != 32 || fb.width < 200 || fb.height < 40 {
         return;
@@ -46,6 +47,73 @@ pub unsafe fn setup(info_phys: u64, hhdm: u64) {
     PITCH.store(fb.pitch, Ordering::Relaxed);
     WIDTH.store(fb.width, Ordering::Relaxed);
     FB.store(fb.phys_addr + hhdm, Ordering::Relaxed);
+    map_write_combining(fb.phys_addr + hhdm, fb.pitch * fb.height, hhdm);
+}
+
+/// PAT with entry 1 = write-combining (WC) instead of write-through; the other entries keep
+/// their power-on values (0 WB, 2 UC-, 3 UC, 4-7 the same again). A page with only PWT set
+/// selects entry 1. Every CPU must load the same value (smp.rs calls this on each AP).
+pub const PAT_VALUE: u64 = 0x0007_0406_0007_0106;
+
+/// Load `PAT_VALUE` into IA32_PAT on this CPU.
+pub fn set_pat() {
+    // SAFETY: IA32_PAT (0x277) exists on every x86-64 CPU; only entry 1 changes, and no
+    // mapping uses PWT alone before `map_write_combining`.
+    unsafe {
+        core::arch::asm!("wrmsr", in("ecx") 0x277u32, in("eax") PAT_VALUE as u32,
+                         in("edx") (PAT_VALUE >> 32) as u32, options(nomem, nostack));
+    }
+}
+
+/// Make the HHDM view of the framebuffer write-combining.
+///
+/// The loader maps it like RAM (write-back). On machines whose MTRRs do not mark the
+/// framebuffer uncached, every pixel the kernel writes then stays in the CPU cache and the
+/// screen never changes. Linux maps the EFI framebuffer WC for the same reason.
+///
+/// # Safety
+/// Called on the boot CPU before other CPUs run; `virt` is the HHDM address of the framebuffer.
+unsafe fn map_write_combining(virt: u64, len: u64, hhdm: u64) {
+    const P: u64 = 1;
+    const PWT: u64 = 1 << 3;
+    const PCD: u64 = 1 << 4;
+    const PS: u64 = 1 << 7;
+    const PAT_LARGE: u64 = 1 << 12;
+    const PAT_4K: u64 = 1 << 7;
+    const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+    let cr3: u64;
+    core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+    // Page tables are reached through the HHDM.
+    let table = |phys: u64| (phys & ADDR) + hhdm;
+
+    let mut v = virt & !0xFFF;
+    let end = virt + len;
+    while v < end {
+        let pml4e = (table(cr3) as *mut u64).add(((v >> 39) & 0x1FF) as usize);
+        if *pml4e & P == 0 { v += 1 << 39; continue; }
+        let pdpte = (table(*pml4e) as *mut u64).add(((v >> 30) & 0x1FF) as usize);
+        if *pdpte & P == 0 { v = (v | ((1 << 30) - 1)) + 1; continue; }
+        if *pdpte & PS != 0 {
+            *pdpte = (*pdpte & !(PCD | PAT_LARGE)) | PWT;
+            v = (v | ((1 << 30) - 1)) + 1;
+            continue;
+        }
+        let pde = (table(*pdpte) as *mut u64).add(((v >> 21) & 0x1FF) as usize);
+        if *pde & P == 0 { v = (v | ((1 << 21) - 1)) + 1; continue; }
+        if *pde & PS != 0 {
+            *pde = (*pde & !(PCD | PAT_LARGE)) | PWT;
+            v = (v | ((1 << 21) - 1)) + 1;
+            continue;
+        }
+        let pte = (table(*pde) as *mut u64).add(((v >> 12) & 0x1FF) as usize);
+        if *pte & P != 0 {
+            *pte = (*pte & !(PCD | PAT_4K)) | PWT;
+        }
+        v += 0x1000;
+    }
+    // Write back what the old write-back mapping cached, then drop the old TLB entries.
+    core::arch::asm!("wbinvd", options(nostack));
+    core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack));
 }
 
 /// Draw square `step` (1-based). Colours cycle so neighbouring squares are easy to count.
@@ -66,5 +134,10 @@ pub fn mark(step: u32) {
             // SAFETY: inside the framebuffer the loader reported (checked width, height >= 40).
             unsafe { core::ptr::write_volatile((base + y * pitch + x * 4) as *mut u32, color) };
         }
+        // Push the row out even if the mapping is still write-back.
+        // SAFETY: clflush of a mapped framebuffer line.
+        unsafe { core::arch::asm!("clflush [{}]", in(reg) base + y * pitch + x0 * 4, options(nostack)) };
     }
+    // SAFETY: orders the writes (write-combining buffers drain).
+    unsafe { core::arch::asm!("mfence", options(nostack)) };
 }
