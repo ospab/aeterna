@@ -16,6 +16,7 @@ extern crate alloc;
 
 #[macro_use]
 mod console;
+mod diag;
 mod efi;
 mod fs;
 mod memtest_ui;
@@ -58,6 +59,12 @@ use paging::{PageTables, NX, W};
 use proto::*;
 
 const LOADER_NAME: &str = "ospab-boot 0.2 (UEFI)";
+/// Which build this is: ISO name, git commit (+dirty), build time UTC. Set by build.sh, so a
+/// wrongly written USB stick shows up before anything boots.
+const BUILD_ID: &str = match option_env!("OSPAB_BUILD_ID") {
+    Some(s) => s,
+    None => "dev build",
+};
 const CONFIG_PATH: &str = "/boot/ospab.cfg";
 const DEFAULT_KERNEL: &str = "/boot/KERNEL";
 const LOADER_ON_MEDIA: &str = "/EFI/OSPAB/OSPABLDR.EFI";
@@ -319,6 +326,8 @@ fn fail(msg: &str) -> ! {
 /// Boot the kernel of an `ospab` entry. Does not return.
 fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::Entry, cmdline: &str) -> ! {
     println!("Booting '{}' from {} volume", entry.title, vol.kind());
+    println!("Build: {}", BUILD_ID);
+    let debug = cmdline.split_whitespace().any(|t| t == "debug=1" || t == "debug");
 
     // Kernel file; it is also a module when the entry lists it (installer).
     let kernel_is_module = entry.modules.iter().any(|(p, _)| *p == entry.kernel);
@@ -413,6 +422,9 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
         pt.pml4, stack_phys + KERNEL_STACK, info_phys, map.buf, map.size
     );
     println!("Kernel entry {:#x}, phys base {:#x}, HHDM up to {} GiB", kernel.entry, kernel.phys_base, top / GIB);
+    if debug {
+        diag::print(&fb, cmdline);
+    }
     println!("Exiting boot services...");
 
     // This marker must be written while the firmware page tables are still active.
@@ -485,6 +497,7 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
         (bs().set_watchdog_timer)(0, 0, 0, ptr::null());
     }
     println!("{}", LOADER_NAME);
+    println!("Build: {}", BUILD_ID);
 
     // Configuration: next to the loader, then /boot/ospab.cfg, then built-in defaults.
     let mut cfg_candidates: Vec<String> = Vec::new();
@@ -566,7 +579,8 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
         let (index, mut cmdline) = if skip_menu {
             (selected, cfg.entries[selected].cmdline.clone())
         } else {
-            let info = menu::MenuInfo { loader: LOADER_NAME, source: &source, errors: &errors, selected, notice: &notice };
+            let loader_line = alloc::format!("{}  build {}", LOADER_NAME, BUILD_ID);
+            let info = menu::MenuInfo { loader: &loader_line, source: &source, errors: &errors, selected, notice: &notice };
             let c = menu::run(&mut tm, &pal, &cfg, &info);
             (c.index, c.cmdline)
         };

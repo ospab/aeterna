@@ -141,6 +141,12 @@ fi
 
 [ "$BUILD_ISO" = false ] && [ "$BUILD_IMAGE" = false ] && exit 0
 
+# Build identity shown by the loader (menu and boot screen): ISO name, commit, time (UTC).
+GIT_REV="$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+git -C "$PROJECT_ROOT" diff --quiet HEAD 2>/dev/null || GIT_REV="$GIT_REV+dirty"
+export OSPAB_BUILD_ID="$(basename "$ISO_PATH" .iso) $GIT_REV $(date -u '+%Y-%m-%d %H:%M')"
+echo "Build ID: $OSPAB_BUILD_ID"
+
 # --- Loaders: both have their own .cargo/config.toml, so RUSTFLAGS must not leak in ---
 echo "--- Building UEFI loader (boot/uefi) ---"
 ( cd "$PROJECT_ROOT/boot/uefi" && env -u RUSTFLAGS cargo +$NIGHTLY build --release ) || {

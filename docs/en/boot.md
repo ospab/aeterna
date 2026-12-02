@@ -392,7 +392,8 @@ with `dd`.
 
 The UEFI loader draws a green bar at the top of the screen: 320 pixels wide before it leaves the
 firmware boot services, 640 pixels wide right before it jumps to the kernel. The kernel then
-draws coloured squares below that bar, one per early step, straight into the framebuffer. They
+draws coloured squares in a row across the middle of the screen, one per early step, straight
+into the framebuffer. Each square is 1/32 of the screen width (60 pixels at 1920x1080). They
 need no serial port and no console. Square N appears when step N starts, so the last square on
 a hung screen names the step that did not finish. The kernel's first screen clear removes them.
 
@@ -410,8 +411,14 @@ After square 7 the kernel prints its own step lines (`... CPU: GDT and TSS` and 
 A long green bar with no squares means the jump into the kernel did not arrive. The squares need
 a 32-bit framebuffer.
 
-The "ospab.os (debug)" menu entry only changes the kernel command line (`debug=1 selftest=ipc
-persist=ro`); the loader behaves the same. `debug=1` copies the kernel's serial detail lines to
+The loader prints a `Build:` line (ISO name, git commit, build time UTC) at start and before
+the hand-off, and shows the same text in the menu header. Use it to check that the USB stick
+holds the image you wrote.
+
+The "ospab.os (debug)" menu entry passes `debug=1 selftest=ipc persist=ro`. With `debug=1`
+the UEFI loader also prints `Debug:` lines before it leaves boot services: the CPU name, the
+command line, CR0, CR4, EFER, the PAT, the framebuffer address and pitch, and the MTRR memory
+type that covers the framebuffer. In the kernel, `debug=1` copies the serial detail lines to
 the screen once the kernel console is up.
 
 ## Status and limits

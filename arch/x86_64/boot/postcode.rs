@@ -5,8 +5,8 @@ Boot progress squares ("POST codes") drawn straight into the boot framebuffer.
 
 They work before the serial port, the IDT and the kernel's own console exist, so a machine
 that hangs early (and has no COM1) still shows how far the kernel got. Square N is drawn
-when step N starts, in a row below the loader's green bar; the first framebuffer clear wipes
-them. The steps are listed in docs/en/boot.md ("Boot progress squares").
+when step N starts, in a row across the middle of the screen (side 1/32 of the width); the
+first framebuffer clear wipes them. The steps are listed in docs/en/boot.md ("Boot progress squares").
 */
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,9 +29,10 @@ pub const SERIAL: u32 = 6;
 /// About to set up the kernel's framebuffer console.
 pub const FRAMEBUFFER: u32 = 7;
 
-const SIZE: u64 = 16;
-const GAP: u64 = 8;
-const TOP: u64 = 12;
+/// Square side in pixels: 1/32 of the screen width (60 px at 1920), at least 24.
+static SIZE: AtomicU64 = AtomicU64::new(0);
+/// Top edge of the row: the middle of the screen, below the loader's text.
+static TOP: AtomicU64 = AtomicU64::new(0);
 
 /// Take the framebuffer from the loader's BootInfo (physical `info_phys`, mapped at `hhdm`).
 ///
@@ -46,7 +47,11 @@ pub unsafe fn setup(info_phys: u64, hhdm: u64) {
     }
     PITCH.store(fb.pitch, Ordering::Relaxed);
     WIDTH.store(fb.width, Ordering::Relaxed);
+    SIZE.store((fb.width / 32).max(24), Ordering::Relaxed);
+    TOP.store(fb.height / 2, Ordering::Relaxed);
     FB.store(fb.phys_addr + hhdm, Ordering::Relaxed);
+    // Square 1 before the remap below, so a hang in the remap still shows one square.
+    mark(ENTRY);
     map_write_combining(fb.phys_addr + hhdm, fb.pitch * fb.height, hhdm);
 }
 
@@ -125,18 +130,25 @@ pub fn mark(step: u32) {
     const COLORS: [u32; 4] = [0x00FFD000, 0x0000B0FF, 0x00FF4060, 0x00FFFFFF];
     let color = COLORS[(step as usize - 1) % COLORS.len()];
     let pitch = PITCH.load(Ordering::Relaxed);
-    let x0 = GAP + (step as u64 - 1) * (SIZE + GAP);
-    if x0 + SIZE > WIDTH.load(Ordering::Relaxed) {
+    let size = SIZE.load(Ordering::Relaxed);
+    let top = TOP.load(Ordering::Relaxed);
+    let gap = size / 3;
+    let x0 = size + (step as u64 - 1) * (size + gap);
+    if x0 + size > WIDTH.load(Ordering::Relaxed) {
         return;
     }
-    for y in TOP..TOP + SIZE {
-        for x in x0..x0 + SIZE {
+    for y in top..top + size {
+        for x in x0..x0 + size {
             // SAFETY: inside the framebuffer the loader reported (checked width, height >= 40).
             unsafe { core::ptr::write_volatile((base + y * pitch + x * 4) as *mut u32, color) };
         }
         // Push the row out even if the mapping is still write-back.
-        // SAFETY: clflush of a mapped framebuffer line.
-        unsafe { core::arch::asm!("clflush [{}]", in(reg) base + y * pitch + x0 * 4, options(nostack)) };
+        let mut line = (base + y * pitch + x0 * 4) & !63;
+        while line < base + y * pitch + (x0 + size) * 4 {
+            // SAFETY: clflush of a mapped framebuffer line.
+            unsafe { core::arch::asm!("clflush [{}]", in(reg) line, options(nostack)) };
+            line += 64;
+        }
     }
     // SAFETY: orders the writes (write-combining buffers drain).
     unsafe { core::arch::asm!("mfence", options(nostack)) };
