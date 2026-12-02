@@ -386,6 +386,33 @@ with `dd`.
 | No Firmware or Power off entry on BIOS | by design: no firmware setup entry on BIOS; Power off needs ACPI S5 |
 | Black screen after the menu | UEFI: try `resolution = keep`. BIOS: try `resolution = 1024x768`; a BIOS without 32-bit VBE modes boots without a framebuffer |
 | USB stick does not boot on BIOS | some BIOSes want an active partition in the MBR; use the BIOS boot menu's "USB-HDD" mode |
+| Hangs with the loader's text still on screen | see "Boot progress squares" below |
+
+### Boot progress squares
+
+The UEFI loader draws a green bar at the top of the screen: 320 pixels wide before it leaves the
+firmware boot services, 640 pixels wide right before it jumps to the kernel. The kernel then
+draws coloured squares below that bar, one per early step, straight into the framebuffer. They
+need no serial port and no console. Square N appears when step N starts, so the last square on
+a hung screen names the step that did not finish. The kernel's first screen clear removes them.
+
+| Squares | Step that started |
+|---|---|
+| 1 | kernel entry reached |
+| 2 | enable NX and write protection |
+| 3 | remove the loader's identity map |
+| 4 | copy the boot data (command line, framebuffer, memory map, modules) |
+| 5 | enable SSE |
+| 6 | probe the serial port (COM1) |
+| 7 | set up the kernel's framebuffer console |
+
+After square 7 the kernel prints its own step lines (`... CPU: GDT and TSS` and so on).
+A long green bar with no squares means the jump into the kernel did not arrive. The squares need
+a 32-bit framebuffer.
+
+The "ospab.os (debug)" menu entry only changes the kernel command line (`debug=1 selftest=ipc
+persist=ro`); the loader behaves the same. `debug=1` copies the kernel's serial detail lines to
+the screen once the kernel console is up.
 
 ## Status and limits
 

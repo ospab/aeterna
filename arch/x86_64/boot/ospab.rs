@@ -71,8 +71,11 @@ pub unsafe fn early_init(info_phys: u64, magic: u64, hhdm: u64) -> bool {
         return false;
     }
 
+    super::postcode::mark(super::postcode::NX_WP);
     enable_nx_wp();
+    super::postcode::mark(super::postcode::LOWER_HALF);
     drop_lower_half(hhdm);
+    super::postcode::mark(super::postcode::BOOTINFO);
 
     HHDM = info.hhdm_offset;
     KERNEL_PHYS = info.kernel_phys_base;

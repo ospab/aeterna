@@ -162,12 +162,15 @@ fn setup_xsave(xcr0: u32) {
 /// Full arch init: SSE, Limine check, GDT, IDT, PIC, serial, framebuffer.
 pub fn init() {
     disable_interrupts();
+    boot::postcode::mark(boot::postcode::SSE);
     enable_sse();
 
+    boot::postcode::mark(boot::postcode::SERIAL);
     serial::init();
     serial::write_str("[BOOT] Serial COM1 ready\r\n");
 
     // Screen first (see init_framebuffer); then every step is visible before it runs.
+    boot::postcode::mark(boot::postcode::FRAMEBUFFER);
     init_framebuffer();
     step("CPU: AVX / XSAVE");
     enable_avx();
