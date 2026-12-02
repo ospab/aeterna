@@ -91,7 +91,34 @@ unsafe fn serial_write(s: &str) {
     }
 }
 
+/// COM1 state: 0 not checked yet, 1 a UART answered, 2 none.
+static mut UART: u8 = 0;
+
+/// Whether a UART is at COM1 (scratch register and line status, checked once). Laptops
+/// usually have none; every poll of a missing port is a slow bus timeout, so writing to it
+/// anyway took minutes after ExitBootServices.
+unsafe fn uart_present() -> bool {
+    if UART == 0 {
+        let inb = |port: u16| {
+            let v: u8;
+            core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack));
+            v
+        };
+        let outb = |port: u16, v: u8| core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack));
+        let lsr = inb(0x3FD);
+        outb(0x3FF, 0xA5);
+        let a = inb(0x3FF);
+        outb(0x3FF, 0x5A);
+        let b = inb(0x3FF);
+        UART = if lsr != 0xFF && a == 0xA5 && b == 0x5A { 1 } else { 2 };
+    }
+    UART == 1
+}
+
 unsafe fn serial_byte(b: u8) {
+    if !uart_present() {
+        return;
+    }
     for _ in 0..100_000 {
         let lsr: u8;
         core::arch::asm!("in al, dx", out("al") lsr, in("dx") 0x3FDu16, options(nomem, nostack));
