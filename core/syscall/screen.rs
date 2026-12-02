@@ -250,6 +250,10 @@ pub fn clock_ns() -> i64 {
 /// (a game that never blocks starves it), so the program is ended here, at its next call.
 fn check_interrupt() {
     let me = scheduler::current_pid();
+    // The console server sees Ctrl+C as a key and passes it on to its terminal's clients.
+    if me == crate::core::tty::console_pid() {
+        return;
+    }
     let owner = crate::arch::x86_64::keyboard::raw_owner() == me
         || crate::arch::x86_64::framebuffer::screen_owner() == me;
     if owner && crate::arch::x86_64::keyboard::take_interrupt() {

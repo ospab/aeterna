@@ -94,9 +94,28 @@ impl Pipe {
     /// Sleep until the pipe has data (Ok(true)) or is empty with no writer (Ok(false): end of
     /// input). Non-blocking: Err(WouldBlock) instead of sleeping.
     pub fn wait_readable(&self, nonblock: bool) -> Result<bool, PipeError> {
+        self.wait_readable_ex(nonblock, None)
+    }
+
+    /// Wake every task sleeping in `wait_readable_ex` (used after setting its extra flag).
+    pub fn wake_readers(&self) {
+        let waiters = core::mem::take(&mut self.st.lock().rwait);
+        wake_all(&waiters);
+    }
+
+    /// Like `wait_readable`, but also returns Ok(true) when `extra` is set (the tty uses it for
+    /// end of input). The caller checks the flag itself.
+    pub fn wait_readable_ex(
+        &self,
+        nonblock: bool,
+        extra: Option<&core::sync::atomic::AtomicBool>,
+    ) -> Result<bool, PipeError> {
         loop {
             let mut g = self.st.lock();
             if g.len > 0 {
+                return Ok(true);
+            }
+            if extra.map_or(false, |f| f.load(Ordering::Acquire)) {
                 return Ok(true);
             }
             if g.writers == 0 {

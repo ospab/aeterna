@@ -1,7 +1,75 @@
 # Shell and tools
 
-The console runs plum, a shell with Bourne-style syntax. For now the shell and the coreutils run
-inside the kernel. Programs installed from packages run as separate ring-3 processes.
+The default shell is `sh`, a ring-3 program (`/bin/sh`) with Bourne-style syntax. It runs on the
+terminal of the console server `consoled`, and every command is a process. Boot with
+`shell=kernel` to get the old in-kernel shell `plum` instead (see [Boot](#boot-and-fallback)).
+Both shells share the syntax below; the differences are listed in the section on `sh`.
+
+## The ring-3 console and `sh`
+
+- `consoled` (`user/consoled`) owns the keyboard and the framebuffer, draws a text terminal
+  (8x16 font, 16 colours, ANSI subset) and runs the line discipline. It starts `/bin/sh` on the
+  terminal and starts it again when it exits. Design: [Architecture](architecture.md#console-server).
+- `sh` (`user/sh`) uses the parser of plum and its own executor. A pipeline starts all its
+  stages as processes joined by kernel pipes, redirections give the child its descriptors,
+  `&` leaves the child running (`jobs`, `wait`, `kill`). External commands run with `spawn`
+  and `wait`; `$?` is the exit code (130 after Ctrl+C).
+- The working directory is the variable `PWD`. The kernel has no working directory: `cd`
+  changes `PWD`, `sh` passes it to every child in the environment, and the commands resolve
+  relative paths against it. C programs start in `/` (the C library keeps its own directory).
+- Builtins: `cd pwd echo export unset set shift exit return break continue local let source .
+  eval alias unalias type which command exec history jobs wait kill read test [ help clear`.
+  Everything else is a program found in `$PATH` (default `/bin:/usr/bin:/sbin`).
+- Keys (raw mode, edited by `sh`): Tab completes commands and paths (press twice to list),
+  Up/Down history, Left/Right/Home/End/Delete, Ctrl+A/E/U/K/W/L, Ctrl+D at an empty prompt
+  ends the shell (consoled starts a new one), Ctrl+C cancels the line or kills the foreground
+  processes. A program that reads stdin gets cooked lines: echo, Backspace, Ctrl+U, Ctrl+W,
+  Ctrl+D = end of input.
+- Not in `sh` yet: `fg`/`bg` and job control, here-documents, arrays. A runaway loop made of
+  builtins only (`while true; do :; done`) is stopped by Ctrl+C only because the shell is part
+  of the foreground set while a loop runs; the shell is then restarted by `consoled`.
+- Piped input is not passed to kernel commands reached through the bridge (`awk`, `xxd`,
+  `diff -`), and relative-path state is only `PWD`.
+
+### Native and bridged commands
+
+One program, `/bin/coreutils`, holds the file and text commands; `/bin` has a copy under
+every name and the program runs the command named by argv[0].
+
+| Native (ring 3) | |
+|---|---|
+| files | `ls cat mkdir rmdir rm cp mv touch stat tee pwd basename dirname` |
+| text | `echo printf head tail wc sort uniq cut tr rev nl grep egrep seq yes xargs env sleep true false` |
+
+Commands that need kernel internals stay in the kernel and are reached through the bridge:
+`/bin/<name>` calls `kcmd` (syscall 409), which runs the old implementation, returns its text and
+exit status, and the program writes it to stdout (`kcmd NAME ARGS` does the same by hand). The output
+arrives when the command has finished.
+
+| Bridged | |
+|---|---|
+| files | `du df tree find xxd diff awk` |
+| system | `ps kill help version uname whoami hostname date free lsmem uptime dmesg sync changelog reboot shutdown` |
+| disks, network | `lsblk fdisk mkfs mount fsck snap ip ping nslookup curl traceroute netstat ntpdate lspci irqstat` |
+| apps | `tomato seed clip display soundtest vol mute dump_disk` |
+
+`grape`, `doom`, `top`, `install` and `tutor` draw on the whole screen or read the keyboard
+themselves; under `consoled` they print a message. Use `shell=kernel` for them.
+
+### Boot and fallback
+
+`seed` starts `consoled` (line in `/etc/seed.conf`, policy `restart`), and `consoled` starts
+`/bin/sh`. PID 0 does not run a shell in this mode. It waits up to 10 s for the first shell and
+then watches `consoled`; if the console cannot start, or `consoled` is gone for 15 s, the kernel
+prints a warning and runs its own console (plum). Kernel command line:
+
+| Parameter | Effect |
+|---|---|
+| `shell=kernel` | the in-kernel console and plum, as before (`consoled` is removed from `seed.conf`) |
+| `seed=off` | also the kernel console |
+
+The kernel console is also used when accounts exist with a login prompt (no autologin): the
+ring-3 console has no login yet.
 
 ## Syntax
 
@@ -20,9 +88,9 @@ inside the kernel. Programs installed from packages run as separate ring-3 proce
 Builtins: `cd`, `pwd`, `export`, `unset`, `set`, `env`, `alias`, `source`, `type`/`which`,
 `test`/`[`/`[[`, `read`, `eval`, `shift`, `echo`, `exit`.
 
-`&` after a program from a package (an ELF file) starts it in the background; a built-in command
-with `&` still runs in the foreground. Not yet: job control (`jobs`, `fg`), here-documents, arrays. Pipeline stages run
-one after another, not concurrently.
+In `sh`, `&` starts any command in the background and pipeline stages run concurrently. In
+plum (`shell=kernel`) `&` works for programs from packages only and pipeline stages run one
+after another. Not yet in either: job control (`fg`), here-documents, arrays.
 
 ## Commands
 

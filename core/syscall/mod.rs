@@ -17,6 +17,7 @@ instruction to jump to our handler entry point.
 extern crate alloc;
 
 pub mod audio;
+pub mod kcmd;
 pub mod drv;
 pub mod libc;
 pub mod net;
@@ -283,6 +284,10 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (404, |a| process::spawn(a.arg1)),
     (405, |a| process::wait(a.arg1, a.arg2, a.arg3)),
     (406, |_| process::getppid()),
+    // Terminals for the ring-3 console server, and the kernel command bridge
+    (407, |a| crate::core::tty::tty_create(a.arg1)),
+    (408, |a| crate::core::tty::tty_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
+    (409, |a| kcmd::kcmd(a.arg1, a.arg2)),
     // C library support (docs/en/dev/c-programs.md)
     (380, |a| libc::set_fs_base(a.arg1)),
     (381, |_| libc::clock_real_ns()),
@@ -548,7 +553,7 @@ fn current_ofd(fd: u64) -> Option<crate::fs::OfdRef> {
 
 /// Write `len` bytes from user memory into a pipe. Sleeps while it is full; the data is
 /// copied in pieces after each wait, so nothing is held while asleep.
-fn pipe_write(p: &crate::core::pipe::Pipe, buf_ptr: u64, len: usize, nonblock: bool) -> i64 {
+pub(crate) fn pipe_write(p: &crate::core::pipe::Pipe, buf_ptr: u64, len: usize, nonblock: bool) -> i64 {
     use crate::core::pipe::PipeError;
     if len == 0 {
         return 0;
@@ -621,6 +626,7 @@ fn syscall_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
         Kind::Stdout => console_write(1, buf_ptr, len),
         Kind::Stderr => console_write(2, buf_ptr, len),
         Kind::Stdin | Kind::PipeRead(_) => SyscallError::BadHandle as i64,
+        Kind::Tty(t) => crate::core::tty::write(t, buf_ptr, len, ofd.nonblock()),
         Kind::PipeWrite(p) => pipe_write(&p.pipe, buf_ptr, len, ofd.nonblock()),
         Kind::File(f) => {
             if !f.writable {
@@ -680,6 +686,7 @@ fn syscall_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
         Kind::Stdin => console_read(buf_ptr, len),
         Kind::Stdout | Kind::Stderr | Kind::PipeWrite(_) => SyscallError::BadHandle as i64,
         Kind::PipeRead(p) => pipe_read(&p.pipe, buf_ptr, len, ofd.nonblock()),
+        Kind::Tty(t) => crate::core::tty::read(t, buf_ptr, len, ofd.nonblock()),
         Kind::File(f) => {
             if !f.readable {
                 return SyscallError::BadHandle as i64;

@@ -91,14 +91,45 @@ numbers are in [System call ABI](syscall-abi.md); the code is `core/proc.rs`, `c
   `seed`. `seed` (`user/seed`) reads `/etc/seed.conf`, starts the services listed there with
   the console as stdin, stdout and stderr, and restarts those marked `restart`. If the image
   has no `seed`, the kernel logs a warning and boots as before.
-- Not yet: `execve`, signals, a working directory that the kernel knows about. The shell
-  `plum` still runs in ring 0 and starts programs itself; moving it and the console into ring 3
-  (ROADMAP item 15) builds on `spawn`, pipes and `wait`.
+- Not yet: `execve`, signals, a working directory that the kernel knows about (the shell keeps
+  `PWD` and passes it in the environment). The default shell is now a ring-3 program built on
+  `spawn`, pipes and `wait`; see "Console server".
+
+## Console server
+
+ROADMAP item 15, first part. By default the keyboard, the screen and the shell run in ring 3:
+
+- `consoled` (`user/consoled`) is started by `seed` (`restart`). It takes the framebuffer
+  (`screen_acquire`) and the raw keyboard (`kbd_mode`), both mapped and read in ring 3, draws
+  the terminal with the kernel's font file, translates scancodes (US layout), and serves one
+  terminal. It polls every 10 ms when idle and otherwise reacts at once.
+- A terminal (`core/tty.rs`, syscalls 407 and 408) is two kernel pipes plus flags. `consoled`
+  gets three descriptors from `tty_create`: the slave (kind Tty), and the two master ends,
+  which are ordinary pipe ends. It starts `/bin/sh` with the slave as fds 0, 1 and 2. A client
+  uses plain `read` and `write`: a read sleeps in the pipe code until `consoled` writes typed
+  bytes (no spinning), a write goes to `consoled`, which draws it. `isatty` is true (fcntl kind
+  5). End of input (Ctrl+D) is a flag that makes one read on an empty terminal return 0.
+- Modes (`tty_ctl`): cooked (default; `consoled` echoes and edits lines) and raw (the shell
+  does its own editing; keys are passed as bytes, arrows as ESC [ A..D). Ctrl+C: `consoled`
+  asks the kernel to kill the terminal's foreground set (`tty_ctl` op 3 sets it: up to 8 pids,
+  each the caller or a child of the caller; the shell sets it while it waits for a command).
+  There are no signal handlers; the kill is `signal 9`.
+- Commands that stay in the kernel are reached through `kcmd` (syscall 409,
+  `core/syscall/kcmd.rs`): it runs the old in-kernel implementation under one lock and
+  returns the text. See [Shell](shell.md#native-and-bridged-commands).
+- Fallback: `shell=kernel` keeps the in-kernel console and plum. If `consoled` or `sh` does
+  not start (10 s), or `consoled` is gone for 15 s, PID 0 warns and runs the kernel console.
+  PID 0 does not run a shell in the default mode.
+- Gaps: US keyboard layout only (the kernel layout tables are not used), no login prompt
+  (the kernel console is used when accounts need one), a program that wants the whole screen
+  (DOOM, games, `grape`) cannot take it from `consoled` yet.
 
 ## What still runs in ring 0
 
-The shell and coreutils, `grape`, `tomato`, DOOM, the network stack, the filesystem, the console
-and most drivers run inside the kernel today. Ring 3 has `seed`, `devmgr`, the e1000 and
+`grape`, `tomato`, DOOM, the network stack, the filesystem, the commands behind the `kcmd` bridge
+and most drivers run inside the kernel today (with `shell=kernel` also the shell and the
+console). Ring 3 has `seed`, `consoled`, `sh`, the file and text commands (`coreutils`),
+`devmgr`, the e1000 and
 RTL8139 driver packages (the in-kernel drivers are used when no package is installed) and the
 programs from packages, which can start other programs themselves (`spawn`). Only one CPU is
 used: the ACPI MADT is read for interrupt routing, the other processors are not started.

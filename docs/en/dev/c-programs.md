@@ -141,11 +141,10 @@ These return -1 with `errno` = `ENOSYS` (or do nothing, where noted):
 
 - `fork`, `vfork`, `execve` and the `exec*` family, `fexecve`, `waitid`: there is no fork, and
   a process cannot replace its own image. Start a program with `posix_spawn` instead (below).
-- `system` and `popen` call `posix_spawn("/bin/sh", "-c", ...)`. The shell `plum` runs in the
-  kernel; no `/bin/sh` program exists in ring 3 yet, so both fail: `popen` returns NULL with
-  `errno` = `ENOENT`, `system` returns -1 with `errno` = `ENOENT` (`system(NULL)` returns 1).
-  They work as soon as a program called `/bin/sh` is installed. Lua's `os.execute` and
-  `io.popen` need them and fail the same way.
+- `system` and `popen` call `posix_spawn("/bin/sh", "-c", ...)`. The default image now has
+  `/bin/sh` (the ring-3 shell, see [Shell](../shell.md)), so they can start it; with
+  `shell=kernel` there is no `/bin/sh` and both fail with `ENOENT` (`system(NULL)` returns 1).
+  Lua's `os.execute` and `io.popen` use the same calls. Not yet checked end to end.
 - Threads: `pthread_create` fails with `EAGAIN`. Locks work in one thread. `futex` is a stub.
 - Signals are not delivered. `sigprocmask`, `sigaltstack` and `alarm`-style timers do nothing.
 - Sockets: not mapped yet. The kernel has them ([System call ABI](../syscall-abi.md), "Sockets");
@@ -231,9 +230,9 @@ that the library finds the TLS segment. Details: [System call ABI](../syscall-ab
 # lua /usr/share/lua/demo.lua
 ```
 
-Run it in WSL after `scripts/build-libc.sh`. The standard library works except `os.execute` and
-`io.popen` (they start `/bin/sh`, which does not exist in ring 3 yet) and `require` of C modules
-(no `dlopen`).
+Run it in WSL after `scripts/build-libc.sh`. The standard library works except `require` of C
+modules (no `dlopen`). `os.execute` and `io.popen` start `/bin/sh`, which the default image has;
+they have not been checked end to end.
 
 ## Files
 

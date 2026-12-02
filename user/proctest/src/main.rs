@@ -164,7 +164,7 @@ fn read_all(fd: &Fd) -> String {
 
 fn parent(me: &'static str) -> i32 {
     let t = T { me };
-    let steps: [(&str, fn(&T) -> Result<(), String>); 14] = [
+    let steps: [(&str, fn(&T) -> Result<(), String>); 15] = [
         ("pipe basics and end of input", T::pipe_basics),
         ("write to a pipe without readers", T::pipe_broken),
         ("dup, dup2, dup3, fcntl", T::dups),
@@ -179,6 +179,7 @@ fn parent(me: &'static str) -> i32 {
         ("child shares the parent's file offset", T::child_offset),
         ("many spawn/exit cycles", T::cycles),
         ("seed restarts services", T::seed),
+        ("sh runs a pipeline of processes", T::shell_pipeline),
     ];
     for (i, (name, f)) in steps.iter().enumerate() {
         match f(&t) {
@@ -555,6 +556,33 @@ impl T {
         match process::spawn("/tmp/no-such-program", &["x"]) {
             Err(e) if e == err::NOT_FOUND => {}
             other => return Err(format!("spawn of a missing file gave {:?}", other)),
+        }
+        Ok(())
+    }
+
+    fn shell_pipeline(&self) -> Result<(), String> {
+        // The ring-3 shell and the coreutils are in the image: `echo a | cat | wc -c` is three
+        // processes joined by pipes. Without /bin/sh (a kernel built without it) the step passes.
+        if liboos::fs::read_file("/bin/sh").is_none() {
+            println!("[proctest] /bin/sh not in the image, skipped");
+            return Ok(());
+        }
+        let (ro, wo) = process::pipe().map_err(|e| format!("pipe {}", e))?;
+        let child = process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("echo a | cat | wc -c")
+            .stdout(&wo)
+            .caps(CAPS)
+            .spawn()
+            .map_err(|e| format!("spawn sh {}", e))?;
+        drop(wo);
+        let got = read_all(&ro);
+        let st = child.wait().map_err(|e| format!("wait {}", e))?;
+        if !st.success() {
+            return Err(format!("sh status {:?}, output '{}'", st, got));
+        }
+        if got.trim() != "2" {
+            return Err(format!("sh printed '{}', wanted '2'", got));
         }
         Ok(())
     }

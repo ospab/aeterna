@@ -28,6 +28,7 @@ pub mod ostp;
 pub mod net;
 pub mod fs;
 pub mod process;
+pub mod tty;
 mod heap;
 mod rt;
 

@@ -57,6 +57,14 @@ pub struct VfsFile {
     pub dirty: AtomicBool,
 }
 
+impl PipeEnd {
+    /// A pipe end for an existing pipe. The pipe's count for that end must already include it
+    /// (a new pipe starts with one reader and one writer).
+    pub fn new(pipe: Arc<Pipe>, writer: bool) -> PipeEnd {
+        PipeEnd { pipe, writer }
+    }
+}
+
 pub enum Kind {
     Stdin,
     Stdout,
@@ -64,6 +72,8 @@ pub enum Kind {
     File(VfsFile),
     PipeRead(PipeEnd),
     PipeWrite(PipeEnd),
+    /// The slave side of a terminal served by a ring-3 console server (core/tty.rs).
+    Tty(Arc<crate::core::tty::Tty>),
 }
 
 /// Open-file object (the "open file description"). Shared through `Arc`.
@@ -77,6 +87,7 @@ pub const KIND_CONSOLE: i64 = 1;
 pub const KIND_FILE: i64 = 2;
 pub const KIND_PIPE_READ: i64 = 3;
 pub const KIND_PIPE_WRITE: i64 = 4;
+pub const KIND_TTY: i64 = 5;
 
 impl Ofd {
     pub fn new(kind: Kind) -> Arc<Ofd> {
@@ -107,6 +118,7 @@ impl Ofd {
             Kind::File(_) => KIND_FILE,
             Kind::PipeRead(_) => KIND_PIPE_READ,
             Kind::PipeWrite(_) => KIND_PIPE_WRITE,
+            Kind::Tty(_) => KIND_TTY,
         }
     }
 
@@ -115,6 +127,7 @@ impl Ofd {
         match &self.kind {
             Kind::Stdin | Kind::PipeRead(_) => 0,
             Kind::Stdout | Kind::Stderr | Kind::PipeWrite(_) => 1,
+            Kind::Tty(_) => 2,
             Kind::File(f) => match (f.readable, f.writable) {
                 (true, true) => 2,
                 (false, true) => 1,

@@ -152,7 +152,7 @@ Implementation: `core/proc.rs` (parent and child, wait), `core/pipe.rs`, `core/f
 | 400 | pipe | fds_out* (two u32: read end, write end), flags (1 close-on-exec, 2 non-blocking) → 0 |
 | 401 | dup | fd → lowest free descriptor for the same open file (close-on-exec off) |
 | 402 | dup3 | old, new, flags (1 close-on-exec) → new. `new` is closed first if it is open. `old == new` is InvalidArgument (the C library's `dup2` handles it) |
-| 403 | fcntl | fd, cmd, arg → value. 0 F_DUPFD (arg = lowest number), 1030 F_DUPFD_CLOEXEC, 1 F_GETFD (1 = close-on-exec), 2 F_SETFD, 3 F_GETFL (access mode 0/1/2, plus 04000 if non-blocking), 4 F_SETFL (only 04000 counts), 1024 what the descriptor is: 1 console, 2 file, 3 pipe read end, 4 pipe write end |
+| 403 | fcntl | fd, cmd, arg → value. 0 F_DUPFD (arg = lowest number), 1030 F_DUPFD_CLOEXEC, 1 F_GETFD (1 = close-on-exec), 2 F_SETFD, 3 F_GETFL (access mode 0/1/2, plus 04000 if non-blocking), 4 F_SETFL (only 04000 counts), 1024 what the descriptor is: 1 console, 2 file, 3 pipe read end, 4 pipe write end, 5 terminal |
 | 404 | spawn | req* → pid of the child. Needs the Spawn (or System) and FsRead capabilities |
 | 405 | wait | pid, status*, flags → pid of the child collected. `pid` -1 or 0: any child. flags 1 = WNOHANG (returns 0 if no child has finished). `status*` (0 = not wanted) gets an i32 |
 | 406 | getppid | → pid of the parent, 0 if none |
@@ -211,6 +211,38 @@ drivers) have no parent entry; use `process_wait` on a Process handle or the old
 covers what `fork` plus `exec` is used for. There are no signals; `proc_signal` (300) kills.
 The child's working directory is not inherited (the kernel has none; the C library keeps one
 per process and the child starts in "/").
+
+## Terminals and the kernel command bridge (stage 3, item 15)
+
+Implementation: `core/tty.rs`, `core/syscall/kcmd.rs`; wrappers in `user/liboos/src/tty.rs`.
+
+| No. | Call | Arguments → result |
+|---|---|---|
+| 407 | tty_create | fds_out* (three u32) → 0. Needs Framebuf or System. Writes: the slave descriptor (kind Tty), the master read end (what clients wrote), the master write end (what clients read). The caller becomes the console server |
+| 408 | tty_ctl | fd (a Tty descriptor), op, a, b → value |
+| 409 | kcmd | req*, req_len → exit status of the command. Needs Spawn or System |
+
+The slave works with `read`, `write`, `dup`, `spawn` (fd maps) like any descriptor. `read` sleeps
+until the console server has written input; it returns 0 at end of input (a flag set by op 5, or
+the server is gone). `write` fails with PeerClosed when the server is gone. `fcntl` kind
+(1024) is 5; `isatty` is true. `seek` gives NotSupported.
+
+`tty_ctl` operations: 1 get mode; 2 set mode (bit 0 raw: no line editing and no echo by
+the server, keys passed as bytes; bit 1 no echo); 3 set foreground set (a = pointer to u32 pids, b =
+count, at most 8, each the caller or a child of the caller; Ctrl+C kills them); 4 interrupt:
+kill the foreground set, returns how many (server only); 5 end of input for the next empty read
+(server); 6 get size (columns << 16 | rows); 7 set size (server); 8 ready: the first client
+runs (server; the kernel keeps its console off); 9 number of pids in the foreground set. "Server"
+means the Framebuf or System capability.
+
+`kcmd` request: `u64 out_ptr, u64 out_cap, u64 out_len` (filled in: bytes written), then
+NUL-terminated strings: the working directory, argv[0], argv[1]... The output (stdout and stderr
+together, at most `out_cap` bytes) goes to the buffer. It runs commands of the kernel (`ps`,
+`free`, `ip`, `curl`, `tomato`, ...); it does not run interactive full-screen commands. One call
+at a time.
+
+Also changed: a process that is the console server is not killed by Ctrl+C in
+`screen`/`kbd_event` calls (it sees Ctrl+C as a key). New file kind in `fcntl` 1024: 5 = terminal.
 
 ## Shared memory (stage 2, item 12)
 

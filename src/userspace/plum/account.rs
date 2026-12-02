@@ -226,7 +226,7 @@ pub fn users() -> Vec<Account> {
 }
 
 /// (autologin on, account name for it)
-fn login_conf() -> (bool, Option<String>) {
+pub fn login_conf() -> (bool, Option<String>) {
     let mut auto = false;
     let mut user = None;
     if let Some(d) = crate::fs::read_file(LOGIN_CONF) {

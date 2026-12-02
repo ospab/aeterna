@@ -1,0 +1,9 @@
+[package]
+name = "sh"
+description = "The shell: Bourne-style syntax, pipelines of real processes, line editor with history and completion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+liboos = { path = "../liboos" }

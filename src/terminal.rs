@@ -154,6 +154,27 @@ pub fn run() -> ! {
     }
 }
 
+/// Set up what the kernel commands need when the console runs in ring 3 (consoled): the
+/// command handler for the bridge (syscall 409), the keyboard layout name, the clock, the
+/// saved display settings. Returns false when a login prompt would be needed: the ring-3
+/// console has no login yet, so the kernel console must take over.
+pub fn prepare_ring3_console() -> bool {
+    use ospab_os::plum::account;
+    let mode = ospab_os::arch::x86_64::boot::cmdline_get("mode");
+    let open = mode == "live" || mode == "installer" || account::users().is_empty() || account::login_conf().0;
+    if !open {
+        return false;
+    }
+    keyboard::init();
+    ospab_os::plum::set_external_handler(console_handler);
+    keyboard::load_layout();
+    account::login_console();
+    init_clock();
+    ospab_os::drivers::gpu::display::apply_saved();
+    ospab_os::core::syscall::set_console_stdout(false);
+    true
+}
+
 /// Wall clock at console start: apply the saved CMOS offset (RTC kept in local time,
 /// see time::learn_rtc_offset), then try one quick NTP sync if the network is up.
 fn init_clock() {

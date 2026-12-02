@@ -143,10 +143,10 @@ dest = "/usr/bin/c-hello"
 
 - `fork`, `vfork`, `execve` и семейство `exec*`, `fexecve`, `waitid`: `fork` нет, а процесс не
   может заменить собственный образ. Запускайте программу через `posix_spawn` (ниже).
-- `system` и `popen` вызывают `posix_spawn("/bin/sh", "-c", ...)`. Оболочка `plum` работает в
-  ядре; программы `/bin/sh` в ring 3 пока нет, поэтому обе функции не работают: `popen` даёт NULL
-  с `errno` = `ENOENT`, `system` даёт -1 с `errno` = `ENOENT` (`system(NULL)` даёт 1). Заработают,
-  когда будет установлена программа `/bin/sh`. `os.execute` и `io.popen` в Lua упираются в то же.
+- `system` и `popen` вызывают `posix_spawn("/bin/sh", "-c", ...)`. В обычном образе теперь есть
+  `/bin/sh` (оболочка ring 3, см. [Оболочка](../shell.md)), поэтому они могут её запустить; с
+  `shell=kernel` `/bin/sh` нет и обе функции дают `ENOENT` (`system(NULL)` даёт 1). `os.execute`
+  и `io.popen` в Lua используют те же вызовы. Сквозной проверки пока не было.
 - Потоки: `pthread_create` возвращает `EAGAIN`. Блокировки работают в одном потоке. `futex` —
   заглушка.
 - Сигналы не доставляются. `sigprocmask`, `sigaltstack` и таймеры вроде `alarm` ничего не делают.
@@ -235,8 +235,8 @@ int status; waitpid(pid, &status, 0);     /* WEXITSTATUS(status) */
 ```
 
 Запускайте в WSL после `scripts/build-libc.sh`. Стандартная библиотека работает, кроме
-`os.execute` и `io.popen` (они запускают `/bin/sh`, а его в ring 3 пока нет) и `require` для
-C-модулей (нет `dlopen`).
+`require` для C-модулей (нет `dlopen`). `os.execute` и `io.popen` запускают `/bin/sh`; он есть
+в обычном образе, но сквозной проверки пока не было.
 
 ## Файлы
 

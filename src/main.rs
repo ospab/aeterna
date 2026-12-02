@@ -364,6 +364,8 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     // ══════════════════════════════════════════════
     let boot_mode = ospab_os::arch::x86_64::boot::cmdline_get("mode");
     serial_line!("[BOOT] mode={}", boot_mode);
+    let mut ring3_console = false;
+    let mut seed_pid: Option<u32> = None;
 
     if boot_mode == "installer" {
         boot_log!(Status::Ok, "Installer", "starting");
@@ -373,9 +375,11 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
         // Leaving the installer drops to the normal console.
         framebuffer::clear(COLOR_BG);
     } else {
+        // The console stack is written first so the process self-test can run /bin/sh.
+        ring3_console = install_console_stack();
         ring3_self_test();
         start_devmgr();
-        start_seed();
+        seed_pid = start_seed();
         boot_log!(Status::Ok, "Console", "ready");
         framebuffer::draw_char('\n', COLOR_WHITE, COLOR_BG);
         // System update: the console is up, so tell the loader this kernel started well.
@@ -386,8 +390,150 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
             serial_line!("[UPDATE] {}", m);
         }
     }
+    if ring3_console {
+        supervise_console(seed_pid);
+    }
     klog::boot("Entering terminal");
     terminal::run();
+}
+
+/// Names under which /bin holds a copy of the `coreutils` program (docs/en/shell.md).
+#[cfg(all(user_console, user_seed))]
+const COREUTILS_NAMES: &[&str] = &[
+    "coreutils", "kcmd", "ls", "cat", "echo", "mkdir", "rmdir", "rm", "cp", "mv", "touch", "stat", "head", "tail",
+    "wc", "sort", "uniq", "cut", "tr", "grep", "egrep", "tee", "xargs", "seq", "printf", "yes", "sleep", "true",
+    "false", "env", "pwd", "basename", "dirname", "rev", "nl",
+    // Commands that run in the kernel and are reached through the bridge.
+    "du", "df", "tree", "find", "xxd", "diff", "awk", "ps", "kill", "netstat", "clip", "display", "ping",
+    "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "mkfs", "fsck", "snap", "mount",
+    "help", "version", "uname", "whoami", "hostname", "date", "free", "lsmem", "uptime", "dmesg", "ntpdate",
+    "soundtest", "vol", "mute", "sync", "dump_disk", "changelog", "reboot", "shutdown", "poweroff", "halt",
+    "tomato", "seed", "grape", "doom", "top", "install", "tutor",
+];
+
+/// Rewrite the `consoled` line of /etc/seed.conf: `Some(line)` sets it, `None` removes it.
+#[cfg(all(user_console, user_seed))]
+fn set_console_service(line: Option<&str>) {
+    let old = ospab_os::fs::read_file("/etc/seed.conf")
+        .map(|d| alloc::string::String::from_utf8_lossy(&d).into_owned())
+        .unwrap_or_default();
+    let mut text = alloc::string::String::new();
+    for l in old.lines() {
+        if l.split_whitespace().next() != Some("consoled") {
+            text.push_str(l);
+            text.push('\n');
+        }
+    }
+    if let Some(l) = line {
+        text.push_str(l);
+        text.push('\n');
+    }
+    if text != old {
+        ospab_os::fs::write_file("/etc/seed.conf", text.as_bytes());
+    }
+}
+
+/// Put the ring-3 console in place: install consoled, /bin/sh and the commands, and list
+/// consoled in /etc/seed.conf so seed starts and restarts it. Returns false (the kernel
+/// console runs, as before) with `shell=kernel`, without these programs or seed in the image,
+/// or when the console needs a login prompt.
+fn install_console_stack() -> bool {
+    #[cfg(all(user_console, user_seed))]
+    {
+        static CONSOLED: &[u8] = include_bytes!(env!("OOS_USER_CONSOLED"));
+        static SH: &[u8] = include_bytes!(env!("OOS_USER_SH"));
+        static COREUTILS: &[u8] = include_bytes!(env!("OOS_USER_COREUTILS"));
+        for d in ["/usr", "/usr/sbin", "/etc", "/bin", "/tmp"] {
+            if !ospab_os::fs::exists(d) {
+                ospab_os::fs::mkdir(d);
+            }
+        }
+        let cmd = ospab_os::arch::x86_64::boot::cmdline_get("shell");
+        if cmd == "kernel" || ospab_os::arch::x86_64::boot::cmdline_get("seed") == "off" {
+            serial_line!("[CONSOLE] kernel console (shell=kernel or seed=off)");
+            set_console_service(None);
+            return false;
+        }
+        if !terminal::prepare_ring3_console() {
+            serial_line!("[CONSOLE] the console needs a login: using the kernel console");
+            set_console_service(None);
+            return false;
+        }
+        let put = |path: &str, data: &[u8]| {
+            if ospab_os::fs::read_file(path).map_or(true, |d| d.len() != data.len()) {
+                ospab_os::fs::write_file(path, data);
+            }
+        };
+        put("/usr/sbin/consoled", CONSOLED);
+        put("/bin/sh", SH);
+        for n in COREUTILS_NAMES {
+            put(&alloc::format!("/bin/{}", n), COREUTILS);
+        }
+        set_console_service(Some("consoled restart /usr/sbin/consoled"));
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// PID 0 does not run the shell when consoled does. It waits for the console to come up and
+/// watches it; if consoled or the shell cannot be started, or consoled is gone for good,
+/// it returns and the kernel console takes over (with a warning).
+fn supervise_console(seed_pid: Option<u32>) {
+    use ospab_os::core::{scheduler, tty};
+    use ospab_os::arch::x86_64::idt::timer_ticks;
+    let wait = |ticks: u64| {
+        let end = timer_ticks() + ticks;
+        while timer_ticks() < end {
+            scheduler::sys_yield();
+            unsafe { core::arch::asm!("sti", "hlt") };
+        }
+    };
+    let give_up = |why: &str| {
+        serial_line!("[CONSOLE] warning: {}; falling back to the kernel console", why);
+        if let Some(p) = seed_pid {
+            scheduler::signal_pid(p, 9);
+        }
+        let c = tty::console_pid();
+        if c != 0 {
+            scheduler::signal_pid(c, 9);
+        }
+        tty::reset_console();
+        wait(30);
+        framebuffer::clear(COLOR_BG);
+        framebuffer::set_cursor_pos(0, 0);
+        boot_log!(Status::Warn, "Console", "ring-3 console failed ({}): kernel console", why);
+    };
+    // Start-up: the shell must be running within 10 s.
+    let start = timer_ticks();
+    while !tty::console_ready() {
+        if timer_ticks() - start > 1000 {
+            give_up("consoled did not start the shell");
+            return;
+        }
+        wait(5);
+    }
+    serial_line!("[CONSOLE] ring-3 console is up (consoled pid {})", tty::console_pid());
+    // Running: if consoled dies, seed restarts it; give it a few seconds.
+    loop {
+        wait(20);
+        let pid = tty::console_pid();
+        if pid != 0 && scheduler::task_alive(pid) {
+            continue;
+        }
+        let gone = timer_ticks();
+        loop {
+            wait(10);
+            let p = tty::console_pid();
+            if p != 0 && p != pid && scheduler::task_alive(p) && tty::console_ready() {
+                break;
+            }
+            if timer_ticks() - gone > 1500 {
+                give_up("consoled is gone");
+                return;
+            }
+        }
+    }
 }
 
 /// Start the device manager (user/devmgr): the one process that may list PCI functions and
@@ -428,14 +574,14 @@ fn start_devmgr() {
 /// Start seed (user/seed), the first service process: it reads /etc/seed.conf, starts the
 /// services listed there and restarts the ones marked `restart`. It adopts orphans. Started
 /// after the boot self-tests. Without seed in the image the system boots as before.
-fn start_seed() {
+fn start_seed() -> Option<u32> {
     #[cfg(user_seed)]
     {
         use ospab_os::core::scheduler::Capability;
         static SEED: &[u8] = include_bytes!(env!("OOS_USER_SEED"));
         if ospab_os::arch::x86_64::boot::cmdline_get("seed") == "off" {
             serial_line!("[SEED] disabled by seed=off");
-            return;
+            return None;
         }
         for d in ["/usr", "/usr/sbin", "/etc"] {
             if !ospab_os::fs::exists(d) {
@@ -459,12 +605,14 @@ fn start_seed() {
                 // It adopts the children of processes that exit.
                 ospab_os::core::proc::set_subreaper(pid);
                 serial_line!("[SEED] started, pid {}", pid);
+                return Some(pid);
             }
             Err(e) => serial_line!("[SEED] warning: cannot start seed: {}", e.as_str()),
         }
     }
     #[cfg(not(user_seed))]
     serial_line!("[SEED] warning: seed is not in the boot image; booting without it");
+    None
 }
 
 /// Boot test of the process model (user/proctest): runs the program, then checks that no
