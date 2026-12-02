@@ -171,6 +171,9 @@ pub fn find_exec(name: &str) -> Option<String> {
     None
 }
 
+/// Directory of the shell's commands (installed by the kernel, src/main.rs).
+const SH_BIN: &str = "/usr/lib/sh/bin";
+
 fn init_shell(args: &liboos::Args) {
     let mut vars = BTreeMap::new();
     let mut exported = BTreeSet::new();
@@ -192,6 +195,14 @@ fn init_shell(args: &liboos::Args) {
         if !vars.contains_key(k) {
             vars.insert(String::from(k), String::from(v));
             exported.insert(String::from(k));
+        }
+    }
+    // The shell's own commands (coreutils and the kcmd bridge) live in /usr/lib/sh/bin, so they
+    // do not shadow plum's commands in /bin when plum is the console. Searched last.
+    if let Some(p) = vars.get_mut("PATH") {
+        if !p.split(':').any(|d| d == SH_BIN) {
+            p.push(':');
+            p.push_str(SH_BIN);
         }
     }
     let mut aliases = BTreeMap::new();

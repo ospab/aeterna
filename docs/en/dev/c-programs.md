@@ -141,9 +141,8 @@ These return -1 with `errno` = `ENOSYS` (or do nothing, where noted):
 
 - `fork`, `vfork`, `execve` and the `exec*` family, `fexecve`, `waitid`: there is no fork, and
   a process cannot replace its own image. Start a program with `posix_spawn` instead (below).
-- `system` and `popen` call `posix_spawn("/bin/sh", "-c", ...)`. The default image now has
-  `/bin/sh` (the ring-3 shell, see [Shell](../shell.md)), so they can start it; with
-  `shell=kernel` there is no `/bin/sh` and both fail with `ENOENT` (`system(NULL)` returns 1).
+- `system` and `popen` call `posix_spawn("/bin/sh", "-c", ...)`. The image always has
+  `/bin/sh` (the ring-3 shell, see [Shell](../shell.md)), whichever console runs.
   Lua's `os.execute` and `io.popen` use the same calls. Not yet checked end to end.
 - Threads: `pthread_create` fails with `EAGAIN`. Locks work in one thread. `futex` is a stub.
 - Signals are not delivered. `sigprocmask`, `sigaltstack` and `alarm`-style timers do nothing.

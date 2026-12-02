@@ -1,9 +1,11 @@
 # Shell and tools
 
-The default shell is `sh`, a ring-3 program (`/bin/sh`) with Bourne-style syntax. It runs on the
-terminal of the console server `consoled`, and every command is a process. Boot with
-`shell=kernel` to get the old in-kernel shell `plum` instead (see [Boot](#boot-and-fallback)).
-Both shells share the syntax below; the differences are listed in the section on `sh`.
+The default shell is `plum`, which runs in the kernel on the kernel console. Boot with
+`shell=ring3` to get `sh` instead: a ring-3 program (`/bin/sh`) with Bourne-style syntax that runs
+on the terminal of the console server `consoled`, where every command is a process (see
+[Boot](#boot-and-fallback)). `/bin/sh` is installed in both modes, for `system()`, `popen()` and
+`os.execute`. Both shells share the syntax below; the differences are listed in the section on
+`sh`.
 
 ## The ring-3 console and `sh`
 
@@ -54,7 +56,7 @@ arrives when the command has finished.
 | apps | `tomato seed clip display soundtest vol mute dump_disk` |
 
 `grape`, `doom`, `top`, `install` and `tutor` draw on the whole screen or read the keyboard
-themselves; under `consoled` they print a message. Use `shell=kernel` for them.
+themselves; under `consoled` they print a message. They run in the default kernel console (plum).
 
 ### Boot and fallback
 
@@ -65,8 +67,9 @@ prints a warning and runs its own console (plum). Kernel command line:
 
 | Parameter | Effect |
 |---|---|
-| `shell=kernel` | the in-kernel console and plum, as before (`consoled` is removed from `seed.conf`) |
-| `seed=off` | also the kernel console |
+| (none) | the in-kernel console and plum (`consoled` is not in `seed.conf`) |
+| `shell=ring3` | `consoled` and `/bin/sh` |
+| `seed=off` | the kernel console even with `shell=ring3` |
 
 The kernel console is also used when accounts exist with a login prompt (no autologin): the
 ring-3 console has no login yet.
@@ -89,7 +92,7 @@ Builtins: `cd`, `pwd`, `export`, `unset`, `set`, `env`, `alias`, `source`, `type
 `test`/`[`/`[[`, `read`, `eval`, `shift`, `echo`, `exit`.
 
 In `sh`, `&` starts any command in the background and pipeline stages run concurrently. In
-plum (`shell=kernel`) `&` works for programs from packages only and pipeline stages run one
+plum (the default) `&` works for programs from packages only and pipeline stages run one
 after another. Not yet in either: job control (`fg`), here-documents, arrays.
 
 ## Commands

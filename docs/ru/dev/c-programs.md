@@ -143,9 +143,8 @@ dest = "/usr/bin/c-hello"
 
 - `fork`, `vfork`, `execve` и семейство `exec*`, `fexecve`, `waitid`: `fork` нет, а процесс не
   может заменить собственный образ. Запускайте программу через `posix_spawn` (ниже).
-- `system` и `popen` вызывают `posix_spawn("/bin/sh", "-c", ...)`. В обычном образе теперь есть
-  `/bin/sh` (оболочка ring 3, см. [Оболочка](../shell.md)), поэтому они могут её запустить; с
-  `shell=kernel` `/bin/sh` нет и обе функции дают `ENOENT` (`system(NULL)` даёт 1). `os.execute`
+- `system` и `popen` вызывают `posix_spawn("/bin/sh", "-c", ...)`. В образе всегда есть
+  `/bin/sh` (оболочка ring 3, см. [Оболочка](../shell.md)), какая бы консоль ни работала. `os.execute`
   и `io.popen` в Lua используют те же вызовы. Сквозной проверки пока не было.
 - Потоки: `pthread_create` возвращает `EAGAIN`. Блокировки работают в одном потоке. `futex` —
   заглушка.

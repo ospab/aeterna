@@ -126,9 +126,9 @@ ROADMAP item 15, first part. By default the keyboard, the screen and the shell r
 - Commands that stay in the kernel are reached through `kcmd` (syscall 409,
   `core/syscall/kcmd.rs`): it runs the old in-kernel implementation under one lock and
   returns the text. See [Shell](shell.md#native-and-bridged-commands).
-- Fallback: `shell=kernel` keeps the in-kernel console and plum. If `consoled` or `sh` does
-  not start (10 s), or `consoled` is gone for 15 s, PID 0 warns and runs the kernel console.
-  PID 0 does not run a shell in the default mode.
+- Selection: the in-kernel console and plum are the default; `shell=ring3` starts `consoled`.
+  If `consoled` or `sh` does not start (10 s), or `consoled` is gone for 15 s, PID 0 warns and
+  runs the kernel console. With `shell=ring3` PID 0 does not run a shell.
 - Gaps: US keyboard layout only (the kernel layout tables are not used), no login prompt
   (the kernel console is used when accounts need one), a program that wants the whole screen
   (DOOM, games, `grape`) cannot take it from `consoled` yet.
@@ -136,7 +136,7 @@ ROADMAP item 15, first part. By default the keyboard, the screen and the shell r
 ## What still runs in ring 0
 
 `grape`, `tomato`, DOOM, the network stack, the filesystem, the commands behind the `kcmd` bridge
-and most drivers run inside the kernel today (with `shell=kernel` also the shell and the
+and most drivers run inside the kernel today (by default also the shell and the
 console). Ring 3 has `seed`, `consoled`, `sh`, the file and text commands (`coreutils`),
 `devmgr`, the e1000 and
 RTL8139 driver packages (the in-kernel drivers are used when no package is installed) and the

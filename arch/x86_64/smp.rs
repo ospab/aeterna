@@ -38,7 +38,7 @@ pub const IPI_STOP: u8 = 0xF2;
 /// interrupt handlers, including the reaper).
 const AP_STACK_FRAMES: u64 = 16;
 /// How long the boot CPU waits for one AP to report (microseconds).
-const AP_TIMEOUT_US: u64 = 1_500_000;
+const AP_TIMEOUT_US: u64 = 500_000;
 
 // ─── The real-mode trampoline ──────────────────────────────────────────────────────────────
 // Position independent: copied to a page below 1 MiB, entered by SIPI with CS:IP = page:0.
@@ -63,6 +63,7 @@ ap_tramp_start:
     cld
     movw %cs, %ax
     movw %ax, %ds
+    movb $1, ap_tramp_data - ap_tramp_start + 64
     xorl %ebx, %ebx
     movw %cs, %bx
     shll $4, %ebx               /* ebx = physical address of this page (kept up to long mode) */
@@ -83,6 +84,7 @@ ap_tramp_pm32:
     movw %ax, %ss
     movw %ax, %fs
     movw %ax, %gs
+    movb $2, (ap_tramp_data - ap_tramp_start + 64)(%ebx)
     movl %cr4, %eax
     orl $0x20, %eax
     movl %eax, %cr4
@@ -111,6 +113,7 @@ ap_tramp_lm64:
     movw %ax, %fs
     movw %ax, %gs
     leaq ap_tramp_start(%rip), %rbx
+    movb $3, (ap_tramp_data - ap_tramp_start + 64)(%rbx)
     movq (ap_tramp_data - ap_tramp_start + 24)(%rbx), %rax
     movq %rax, %cr4
     movq (ap_tramp_data - ap_tramp_start + 16)(%rbx), %rax
@@ -122,6 +125,7 @@ ap_tramp_lm64:
     xorl %edx, %edx
     xsetbv
 2:
+    movb $4, (ap_tramp_data - ap_tramp_start + 64)(%rbx)
     movq (ap_tramp_data - ap_tramp_start + 40)(%rbx), %rsp
     movq (ap_tramp_data - ap_tramp_start + 48)(%rbx), %rdi
     movq (ap_tramp_data - ap_tramp_start + 56)(%rbx), %rax
@@ -152,6 +156,7 @@ ap_tramp_data:
     .quad 0     /* +40 stack top */
     .quad 0     /* +48 cpu index */
     .quad 0     /* +56 entry point */
+    .quad 0     /* +64 stage reached (1 real, 2 protected, 3 long mode, 4 registers set) */
 ap_tramp_end:
     .code64
     .text
@@ -206,12 +211,29 @@ pub fn disabled_by_cmdline() -> bool {
     SMP_DISABLED.load(Ordering::Relaxed)
 }
 
+/// `debug=1`: the start-up log also goes to the screen (machines without COM1).
+static LOG_SCREEN: AtomicBool = AtomicBool::new(false);
+
 fn log(s: &str) {
     serial::write_str(s);
+    if LOG_SCREEN.load(Ordering::Relaxed) && super::framebuffer::is_initialized() {
+        super::framebuffer::draw_string(&s.replace('\r', ""), 0x00A0A0A0, 0);
+    }
 }
 
 fn log_dec(v: u64) {
-    super::init::serial_dec(v);
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    let mut v = v;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    log(core::str::from_utf8(&buf[i..]).unwrap_or("?"));
 }
 
 fn read_cr0() -> u64 {
@@ -255,6 +277,7 @@ pub fn init() -> usize {
     percpu::cpu(0).apic_id.store(bsp_apic, Ordering::Relaxed);
     percpu::mark_online();
 
+    LOG_SCREEN.store(super::boot::cmdline_get("debug") == "1", Ordering::Relaxed);
     let cmd = super::boot::cmdline_get("smp");
     let mut limit = MAX_CPUS;
     if super::boot::cmdline_has("nosmp") || cmd == "off" || cmd == "0" || cmd == "1" {
@@ -292,6 +315,11 @@ pub fn init() -> usize {
             return 1;
         }
     };
+    log("[SMP] ");
+    log_dec(madt.cpu_listed as u64);
+    log(" CPUs in the MADT, start-up code at ");
+    log_dec(low / 1024);
+    log(" KiB\r\n");
     let hhdm = super::boot::hhdm_offset().unwrap_or(0);
     let len = (core::ptr::addr_of!(ap_tramp_end) as u64) - (core::ptr::addr_of!(ap_tramp_start) as u64);
     if len > 4096 {
@@ -377,8 +405,16 @@ fn start_ap(id: usize, apic_id: u32, low: u64, hhdm: u64) -> bool {
         let data = ((low + hhdm) as *mut u8).add(off(core::ptr::addr_of!(ap_tramp_data)) as usize) as *mut u64;
         core::ptr::write_volatile(data.add(5), top);
         core::ptr::write_volatile(data.add(6), id as u64);
+        core::ptr::write_volatile(data.add(8), 0);
     }
     fence(Ordering::SeqCst);
+    // Printed before the INIT: if a faulting AP takes the whole machine down, this is the
+    // last line on the screen.
+    log("[SMP] CPU ");
+    log_dec(id as u64);
+    log(" (APIC id ");
+    log_dec(apic_id as u64);
+    log("): INIT/SIPI ... ");
 
     apic::send_init(apic_id);
     tsc::busy_wait_us(10_000);
@@ -393,16 +429,23 @@ fn start_ap(id: usize, apic_id: u32, low: u64, hhdm: u64) -> bool {
         tsc::busy_wait_us(1_000);
         waited += 1_000;
     }
+    // SAFETY: the stage slot of the trampoline copy, written by the AP.
+    let stage = unsafe {
+        let data = ((low + hhdm) as *const u8).add(off(core::ptr::addr_of!(ap_tramp_data)) as usize) as *const u64;
+        core::ptr::read_volatile(data.add(8))
+    };
     match AP_STATE[id].load(Ordering::SeqCst) {
-        ST_ONLINE => true,
+        ST_ONLINE => {
+            log("online\r\n");
+            true
+        }
         st => {
             // Late arrivals see ABANDONED and park without joining the scheduler.
             AP_STATE[id].store(ST_ABANDONED, Ordering::SeqCst);
-            log("[SMP] WARN: CPU ");
-            log_dec(id as u64);
-            log(" (APIC id ");
-            log_dec(apic_id as u64);
-            log(if st == ST_NONE { ") did not start, skipped\r\n" } else { ") did not finish start-up, skipped\r\n" });
+            log(if st == ST_NONE { "WARN: did not start" } else { "WARN: did not finish start-up" });
+            log(", trampoline stage ");
+            log_dec(stage);
+            log(", skipped\r\n");
             false
         }
     }

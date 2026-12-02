@@ -376,10 +376,14 @@ impl Term {
     /// Draw the rows that changed, then the cursor, and tell the display.
     fn render(&mut self) {
         let cur = (self.cx.min(self.cols - 1), self.cy);
-        if self.last_cursor.1 < self.rows {
-            self.dirty[self.last_cursor.1] = true;
+        // Redraw the cursor rows only when the cursor moved: redrawing them on every poll
+        // (cell, then the inverted cell, straight on screen) made the cursor flicker.
+        if cur != self.last_cursor {
+            if self.last_cursor.1 < self.rows {
+                self.dirty[self.last_cursor.1] = true;
+            }
+            self.dirty[cur.1] = true;
         }
-        self.dirty[cur.1] = true;
         let (mut first, mut last) = (usize::MAX, 0);
         for y in 0..self.rows {
             if self.dirty[y] {

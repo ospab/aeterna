@@ -463,9 +463,27 @@ fn install_console_stack() -> bool {
                 ospab_os::fs::mkdir(d);
             }
         }
+        let put = |path: &str, data: &[u8]| {
+            if ospab_os::fs::read_file(path).map_or(true, |d| d.len() != data.len()) {
+                ospab_os::fs::write_file(path, data);
+            }
+        };
+        // /bin/sh and its commands are always there (C system()/popen, Lua os.execute, the
+        // boot self-test). The commands go to /usr/lib/sh/bin, which sh searches last, so they
+        // do not shadow plum's own commands; the ring-3 console also puts them in /bin.
+        put("/bin/sh", SH);
+        for d in ["/usr/lib", "/usr/lib/sh", "/usr/lib/sh/bin"] {
+            if !ospab_os::fs::exists(d) {
+                ospab_os::fs::mkdir(d);
+            }
+        }
+        for n in COREUTILS_NAMES {
+            put(&alloc::format!("/usr/lib/sh/bin/{}", n), COREUTILS);
+        }
+        // The console is plum (kernel) unless `shell=ring3` asks for consoled + /bin/sh.
         let cmd = ospab_os::arch::x86_64::boot::cmdline_get("shell");
-        if cmd == "kernel" || ospab_os::arch::x86_64::boot::cmdline_get("seed") == "off" {
-            serial_line!("[CONSOLE] kernel console (shell=kernel or seed=off)");
+        if cmd != "ring3" || ospab_os::arch::x86_64::boot::cmdline_get("seed") == "off" {
+            serial_line!("[CONSOLE] kernel console, plum (shell=ring3 selects the ring-3 console)");
             set_console_service(None);
             return false;
         }
@@ -474,13 +492,7 @@ fn install_console_stack() -> bool {
             set_console_service(None);
             return false;
         }
-        let put = |path: &str, data: &[u8]| {
-            if ospab_os::fs::read_file(path).map_or(true, |d| d.len() != data.len()) {
-                ospab_os::fs::write_file(path, data);
-            }
-        };
         put("/usr/sbin/consoled", CONSOLED);
-        put("/bin/sh", SH);
         for n in COREUTILS_NAMES {
             put(&alloc::format!("/bin/{}", n), COREUTILS);
         }
@@ -657,13 +669,17 @@ fn proc_self_test() -> bool {
         Capability::Serial, Capability::FsRead, Capability::FsWrite,
         Capability::Spawn, Capability::Framebuf,
     ];
+    // proctest kills a child on purpose ("exit codes, signals"): keep that off the screen.
+    ospab_os::arch::x86_64::panic::set_quiet_process_faults(true);
     let code = match ospab_os::core::elf::spawn("proctest", PROCTEST, &["/tmp/proctest"], caps) {
         Ok(pid) => scheduler::wait_pid_timeout(pid, 3000),
         Err(e) => {
+            ospab_os::arch::x86_64::panic::set_quiet_process_faults(false);
             serial_line!("[PROC] cannot start proctest: {}", e.as_str());
             return false;
         }
     };
+    ospab_os::arch::x86_64::panic::set_quiet_process_faults(false);
     settle();
     ospab_os::fs::remove("/tmp/proctest");
     ospab_os::fs::remove("/tmp/seed");
