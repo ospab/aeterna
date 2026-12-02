@@ -150,12 +150,42 @@ macro_rules! println {
 
 pub const PAGE: u64 = 4096;
 
+/// Use the ospab memory types (0x8000_0000+) with the firmware (`loader.memtypes=ospab`).
+/// Off by default: some firmware hangs in ExitBootServices on OS-defined memory types, so
+/// everything is allocated as LoaderData and the kernel ranges are recorded here instead.
+static mut OSPAB_TYPES: bool = false;
+
+const MAX_KERNEL_RANGES: usize = 64;
+static mut KERNEL_RANGES: [(u64, u64); MAX_KERNEL_RANGES] = [(0, 0); MAX_KERNEL_RANGES];
+static mut KERNEL_RANGE_COUNT: usize = 0;
+
+pub fn set_ospab_memtypes(on: bool) {
+    unsafe { OSPAB_TYPES = on };
+}
+
+/// Ranges (base, length) allocated as `OSPAB_KERNEL_MEMORY` while the firmware saw them as
+/// LoaderData; `convert_map` marks them kernel-and-modules.
+pub fn kernel_ranges() -> &'static [(u64, u64)] {
+    // SAFETY: written only before ExitBootServices, read after it; one thread.
+    unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(KERNEL_RANGES) as *const (u64, u64), KERNEL_RANGE_COUNT) }
+}
+
 /// Allocate `pages` zeroed 4 KiB pages anywhere, tagged with `mem_type`.
 pub fn alloc_pages(pages: usize, mem_type: u32) -> u64 {
     let mut addr = 0u64;
-    let s = unsafe { (bs().allocate_pages)(ALLOCATE_ANY_PAGES, mem_type, pages, &mut addr) };
+    let fw_type = if mem_type >= 0x8000_0000 && unsafe { !OSPAB_TYPES } { LOADER_DATA } else { mem_type };
+    let s = unsafe { (bs().allocate_pages)(ALLOCATE_ANY_PAGES, fw_type, pages, &mut addr) };
     if is_error(s) {
         panic!("out of memory ({} pages)", pages);
+    }
+    if mem_type == OSPAB_KERNEL_MEMORY && fw_type != mem_type {
+        unsafe {
+            if KERNEL_RANGE_COUNT == MAX_KERNEL_RANGES {
+                panic!("too many kernel memory ranges");
+            }
+            KERNEL_RANGES[KERNEL_RANGE_COUNT] = (addr, pages as u64 * PAGE);
+            KERNEL_RANGE_COUNT += 1;
+        }
     }
     unsafe { ptr::write_bytes(addr as *mut u8, 0, pages * PAGE as usize) };
     addr

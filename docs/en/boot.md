@@ -426,6 +426,11 @@ The live menu has two fallback entries for machines that hang early. "safe" pass
 off at exit" also passes `loader.exit=cli`: the UEFI loader disables interrupts before
 ExitBootServices. The UEFI loader itself accesses COM1 only with `serial = yes` in the config.
 
+The UEFI loader allocates all its memory as the standard LoaderData type and records the
+kernel and module ranges itself; the boot memory map marks them kernel-and-modules. Some
+firmware hangs in ExitBootServices when a loader uses OS-defined memory types (0x80000000 and
+up). `loader.memtypes=ospab` restores the old behaviour (menu entry "debug, old memory types").
+
 ## Status and limits
 
 - UEFI and BIOS front-ends exist; both boot from CD, from USB and from an installed disk. The BIOS

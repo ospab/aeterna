@@ -290,6 +290,21 @@ fn convert_map(map: &RawMap, fb: &FramebufferInfo, out: &mut [MemoryRegion]) -> 
         out[n] = MemoryRegion { base: fb_start, length: (fb_end - fb_start + PAGE - 1) & !(PAGE - 1), kind: MEM_FRAMEBUFFER };
         n += 1;
     }
+    // Kernel and module pages the firmware only knows as LoaderData (console::alloc_pages):
+    // cut them out of the region holding them.
+    for &(kb, kl) in console::kernel_ranges() {
+        let ke = kb + kl;
+        if let Some(i) = (0..n).find(|&i| out[i].base <= kb && ke <= out[i].base + out[i].length) {
+            let r = out[i];
+            out[i] = MemoryRegion { base: kb, length: kl, kind: MEM_KERNEL_AND_MODULES };
+            for (s, e) in [(r.base, kb), (ke, r.base + r.length)] {
+                if s < e && n < out.len() {
+                    out[n] = MemoryRegion { base: s, length: e - s, kind: r.kind };
+                    n += 1;
+                }
+            }
+        }
+    }
     // Insertion sort (a few hundred entries at most).
     for i in 1..n {
         let mut j = i;
@@ -328,6 +343,7 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
     println!("Booting '{}' from {} volume", entry.title, vol.kind());
     println!("Build: {}", BUILD_ID);
     let debug = cmdline.split_whitespace().any(|t| t == "debug=1" || t == "debug");
+    console::set_ospab_memtypes(cmdline.split_whitespace().any(|t| t == "loader.memtypes=ospab"));
 
     // Kernel file; it is also a module when the entry lists it (installer).
     let kernel_is_module = entry.modules.iter().any(|(p, _)| *p == entry.kernel);
