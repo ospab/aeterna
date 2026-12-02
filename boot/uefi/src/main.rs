@@ -425,6 +425,19 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
     println!("Kernel entry {:#x}, phys base {:#x}, HHDM up to {} GiB", kernel.entry, kernel.phys_base, top / GIB);
     if debug {
         diag::print(&fb, cmdline);
+        println!(
+            "Debug: memory map {} entries ({} bytes, {} per entry), buffer {} bytes",
+            map.size / map.desc_size.max(1), map.size, map.desc_size, map.buf_pages * PAGE as usize
+        );
+        println!(
+            "Debug: trampoline {:#x}, trace pages {:#x}, kernel stack top {:#x}",
+            handoff::ospab_handoff as *const () as u64, trace, stack_phys + KERNEL_STACK
+        );
+        println!("Debug: next, squares mid-screen (left to right; the last one shows where it stopped):");
+        println!("Debug:   row 1 (32 px) loader: 1 orange start, 2 yellow memory map, 3 green boot services left,");
+        println!("Debug:     4 cyan serial ok, 5 blue map converted, 6 white jump next; small red = failed exit tries");
+        println!("Debug:   row 2 (40 px) magenta = jump, white = kernel page tables on");
+        println!("Debug:   row 3 (60 px) kernel steps 1-7; red squares + bit rows below = CPU exception");
     }
     println!("Exiting boot services...");
 
@@ -446,27 +459,44 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
     // UEFI spec requirement: do NOT call any UEFI Boot Services functions (including
     // println / OutputString) between GetMemoryMap and ExitBootServices, as doing so
     // alters the memory map and invalidates the map key.
+    //
+    // Stage squares (loader_mark): the console is gone after the exit, so each step draws a
+    // 32x32 square in a row 160 px above the middle of the screen. Failed exit attempts add
+    // small red squares below the row.
+    loader_mark(&fb, 1, 0x00FF8000);
     let mut tries = 0;
     loop {
-        if is_error(get_map(&mut map)) {
-            fail("GetMemoryMap failed");
+        let gs = get_map(&mut map);
+        if is_error(gs) {
+            if tries == 0 {
+                fail("GetMemoryMap failed");
+            }
+            loader_fail(&fb, tries, 0x00FF0000);
         }
+        loader_mark(&fb, 2, 0x00FFFF00);
         let s = unsafe { (bs().exit_boot_services)(image, map.key) };
         if !is_error(s) {
             break;
         }
         tries += 1;
+        loader_fail(&fb, tries, 0x00FF0000);
         if tries > 4 {
-            fail("ExitBootServices failed");
+            // Boot services are half torn down now: no console, only the screen.
+            loader_fail(&fb, 6, 0x00FFFFFF);
+            halt();
         }
     }
+    loader_mark(&fb, 3, 0x0000FF00);
     console::boot_services_done();
     println!("Post-exit: firmware services disabled");
+    loader_mark(&fb, 4, 0x0000FFFF);
 
     let regions = unsafe { core::slice::from_raw_parts_mut(regions_phys as *mut MemoryRegion, MAX_REGIONS) };
     info.memmap_count = convert_map(&map, &fb, regions) as u64;
+    loader_mark(&fb, 5, 0x004060FF);
     println!("Post-exit: converted {} memory regions", info.memmap_count);
     println!("Post-exit: switching to kernel page tables {:#x}", pt.pml4);
+    loader_mark(&fb, 6, 0x00FFFFFF);
 
     // No console after ExitBootServices: widen the green bar to confirm we
     // successfully exited boot services and are entering the kernel.
@@ -488,6 +518,33 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
             kernel.entry,
             trace,
         )
+    }
+}
+
+/// Stage square `n` (1-based) of the exit sequence, drawn through the identity-mapped
+/// framebuffer (valid until the kernel page tables are loaded).
+fn loader_mark(fb: &FramebufferInfo, n: u64, color: u32) {
+    if fb.phys_addr == 0 || fb.bpp != 32 || fb.height < 400 || fb.width < 800 {
+        return;
+    }
+    let (x0, y0) = (60 + (n - 1) * 44, fb.height / 2 - 160);
+    for y in y0..y0 + 32 {
+        for x in x0..x0 + 32 {
+            unsafe { ptr::write_volatile((fb.phys_addr + y * fb.pitch + x * 4) as *mut u32, color) };
+        }
+    }
+}
+
+/// Small square `n` in the row below the stage squares: one per failed exit attempt.
+fn loader_fail(fb: &FramebufferInfo, n: u64, color: u32) {
+    if fb.phys_addr == 0 || fb.bpp != 32 || fb.height < 400 || fb.width < 800 {
+        return;
+    }
+    let (x0, y0) = (60 + (n - 1) * 24, fb.height / 2 - 120);
+    for y in y0..y0 + 16 {
+        for x in x0..x0 + 16 {
+            unsafe { ptr::write_volatile((fb.phys_addr + y * fb.pitch + x * 4) as *mut u32, color) };
+        }
     }
 }
 
