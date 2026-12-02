@@ -410,6 +410,7 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
         pt.map_2m_range(HHDM_OFFSET + start, start, end - start, W | NX);
     }
     pt.identity(handoff::ospab_handoff as *const () as u64, 2 * PAGE);
+    let trace = setup_trace(&mut pt, &fb);
 
     let cr4: u64;
     unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4) };
@@ -485,8 +486,55 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
             pt.pml4,
             HHDM_OFFSET + stack_phys + KERNEL_STACK,
             kernel.entry,
+            trace,
         )
     }
+}
+
+/// Hand-off trace pages (boot/common/handoff.rs): an IDT whose 32 exception gates paint the
+/// fault on the screen, and the screen positions the trampoline draws at. Both pages, the
+/// firmware GDT (the gates use its code selector) and the trampoline are identity-mapped in
+/// the kernel page tables. Returns 0 without a 32-bit framebuffer.
+fn setup_trace(pt: &mut PageTables, fb: &FramebufferInfo) -> u64 {
+    if fb.phys_addr == 0 || fb.bpp != 32 || fb.width < 800 || fb.height < 400 {
+        return 0;
+    }
+    let trace = alloc_pages(2, OSPAB_RECLAIM_MEMORY);
+    pt.identity(trace, 2 * PAGE);
+
+    let mut gdtr = [0u8; 10];
+    let cs: u16;
+    unsafe {
+        core::arch::asm!("sgdt [{}]", in(reg) gdtr.as_mut_ptr(), options(nostack));
+        core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack));
+    }
+    let gdt_limit = u16::from_le_bytes([gdtr[0], gdtr[1]]) as u64;
+    let gdt_base = u64::from_le_bytes(gdtr[2..10].try_into().unwrap());
+    pt.identity(gdt_base, gdt_limit + 1);
+
+    unsafe {
+        let idt = trace as *mut u64;
+        for (v, &handler) in handoff::ospab_fault_table.iter().enumerate() {
+            let lo = (handler & 0xFFFF)
+                | ((cs as u64) << 16)
+                | (0x8E << 40)
+                | ((handler >> 16) & 0xFFFF) << 48;
+            idt.add(v * 2).write(lo);
+            idt.add(v * 2 + 1).write(handler >> 32);
+        }
+        // Row above the kernel's progress squares (which start at height / 2), and the fault
+        // area below them.
+        let mark_row = fb.phys_addr + (fb.height / 2 - 80) * fb.pitch;
+        let fault = fb.phys_addr + (fb.height / 2 + 100) * fb.pitch + 60 * 4;
+        let put = |off: usize, val: u64| ((trace as usize + off) as *mut u64).write(val);
+        put(handoff::TRACE_PRE_MARK, mark_row + 60 * 4);
+        put(handoff::TRACE_PITCH, fb.pitch);
+        put(handoff::TRACE_POST_MARK, HHDM_OFFSET + mark_row + 120 * 4);
+        put(handoff::TRACE_FAULT_HHDM, HHDM_OFFSET + fault);
+        put(handoff::TRACE_FAULT_PHYS, fault);
+        put(handoff::TRACE_KERNEL_CR3, pt.pml4);
+    }
+    trace
 }
 
 

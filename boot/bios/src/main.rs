@@ -166,6 +166,7 @@ fn boot_kernel(vol: &mut Volume, cfg: &Config, entry: &config::Entry, cmdline: &
             pt.pml4,
             HHDM_OFFSET + stack_phys + KERNEL_STACK,
             kernel.entry,
+            0,
         )
     }
 }
