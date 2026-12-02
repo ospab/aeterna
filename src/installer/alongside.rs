@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 use alloc::collections::BTreeMap;
 
 pub mod upgrade;
+pub mod custom;
 
 const ALIGN: u64 = 2048; // 1 MiB
 /// The persistence area (vfs/disk_sync.rs) needs 8 MiB + the identity sectors.
@@ -81,15 +82,20 @@ fn type_name(g: &[u8; 16]) -> &'static str {
 struct Ov {
     disk: usize,
     map: BTreeMap<u64, ([u8; 512], &'static str)>,
+    /// [start, end) LBA ranges that are about to be formatted: unmapped sectors there read as zeros.
+    zero: Vec<(u64, u64)>,
 }
 
 impl Ov {
-    fn new(disk: usize) -> Ov { Ov { disk, map: BTreeMap::new() } }
+    fn new(disk: usize) -> Ov { Ov { disk, map: BTreeMap::new(), zero: Vec::new() } }
+
+    fn is_zero(&self, lba: u64) -> bool { self.zero.iter().any(|&(s, e)| lba >= s && lba < e) }
 
     /// Current content of a sector (overlay first, then the disk).
     fn read(&self, lba: u64) -> Result<[u8; 512], String> {
         if let Some((s, _)) = self.map.get(&lba) { return Ok(*s); }
         let mut b = [0u8; 512];
+        if self.is_zero(lba) { return Ok(b); }
         if disk_read(self.disk, lba, 1, &mut b) { Ok(b) } else { Err(format!("cannot read LBA {}", lba)) }
     }
 
@@ -97,7 +103,7 @@ impl Ov {
     fn edit(&mut self, lba: u64, label: &'static str) -> Result<&mut [u8; 512], String> {
         if !self.map.contains_key(&lba) {
             let mut b = [0u8; 512];
-            if !disk_read(self.disk, lba, 1, &mut b) { return Err(format!("cannot read LBA {}", lba)); }
+            if !self.is_zero(lba) && !disk_read(self.disk, lba, 1, &mut b) { return Err(format!("cannot read LBA {}", lba)); }
             self.map.insert(lba, (b, label));
         }
         Ok(&mut self.map.get_mut(&lba).unwrap().0)

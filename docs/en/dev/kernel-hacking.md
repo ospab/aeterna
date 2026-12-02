@@ -16,21 +16,22 @@ binary with the boot sequence. There is no `[[bin]]` or `[lib]` section in `Carg
 | `src/lib.rs` | module list of the library crate |
 | `src/terminal.rs` | the console: input, `help`, commands that are not coreutils, command dispatch |
 | `src/userspace/plum/` | the shell: parser, expansion, builtins (`builtins.rs`), program start (`exec.rs`), stdout and stdin plumbing (`io.rs`), accounts |
-| `src/userspace/axon/` | coreutils and tools: `ls`, `grep`, `ping`, `curl`, `ps`, disk tools, the desktop (`desktop/`) |
+| `src/userspace/axon/` | coreutils and tools: `ls`, `grep`, `ping`, `curl`, `ps`, disk tools |
 | `src/userspace/mod.rs` | includes `net/`, `drivers/`, `vfs/` and `userland/*` by `#[path]` |
 | `src/installer.rs`, `src/installer/` | the disk installer |
 | `src/pci.rs`, `src/acpi/`, `src/xhci/` | PCI access and enumeration, ACPI, USB (xHCI, HID) |
 | `src/time.rs`, `src/klog.rs`, `src/esp.rs`, `src/doom.rs` | clock, kernel event log, ESP access for system updates, DOOM glue |
 | `arch/x86_64/` | GDT/TSS, IDT and interrupt dispatch, PIC/APIC, TSC, keyboard, mouse, serial, framebuffer and console, panic screen. `boot/` holds the `BootInfo` contract with the loader |
-| `core/` | `scheduler/`, `syscall/` (`mod.rs` table, `objects.rs`, `screen.rs`, `audio.rs`), `object.rs` (handles and objects), `elf.rs`, `fd.rs`, `stdin.rs`, `sync.rs`, `selftest.rs`. `capability/` and `ipc/` are older code |
+| `core/` | `scheduler/`, `syscall/` (`mod.rs` table, `objects.rs`, `screen.rs`, `audio.rs`, `net.rs`, `process.rs`, `drv.rs`, `ostp.rs`, `libc.rs`), `object.rs` (handles and objects), `pcidev.rs`, `proc.rs`, `pipe.rs`, `elf.rs`, `fd.rs`, `stdin.rs`, `sync.rs`, `selftest.rs`. `capability/` and `ipc/` are older code |
 | `mm/` | `physical/` (frames), `virtual/` (page tables), `heap.rs`, `numa/`, `usercopy.rs` |
 | `vfs/` | `mod.rs` (mounts, descriptor calls), `ramfs.rs`, `cow.rs`, `procfs.rs`, `aeternafs.rs`, `disk_sync.rs`, `persist.rs` |
 | `drivers/` | storage (`ata`, `ahci`, `nvme`, `virtio_blk`, `gpt`, `block`), `audio/`, `gpu/` (VMware SVGA, VMMouse, host clipboard), `registry.rs` |
-| `net/` | NIC drivers, Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS, SNTP, `tls/`, `ostp/` |
-| `userland/` | `grape` (editor), `tomato` (packages), `seed` (service table); compiled into the kernel |
+| `net/` | NIC drivers, Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS, SNTP, `tls/` |
+| `userland/` | `grape` (editor), `tomato` (packages), `seed` (the `seed status` command); compiled into the kernel |
 | `fs/aeternafs/` | AeternaFS v2 as a standalone `no_std` crate with host tests |
 | `gui/` | `oos-ui`, the widget toolkit and desktop session |
-| `user/` | separate workspace for ring 3: `liboos` and the boot-time test programs |
+| `user/` | separate workspace for ring 3: `liboos`, `libdriver`, `devmgr`, `seed` and the boot-time test programs |
+| `libc/` | the C library layer over musl |
 | `apps/` | separate workspace for ring 3 programs and packages; the SDK |
 | `boot/` | ospab-boot: `common/` (shared), `uefi/`, `bios/`, `ospab.cfg` |
 | `tools/` | host tools: `tmt/`, `oosfs/`, `mkimage.rs` |
@@ -104,15 +105,22 @@ Numbers in use:
 
 | Range | Calls |
 |---|---|
-| 0 to 5 | exit, write, read, open, close, seek |
+| 0 to 9 | exit, write, read, open, close, seek, mkdir, remove, rename, stat |
 | 20 to 24 | yield, sleep_ms, getpid, spawn, preempt_control |
 | 32 | waitpid |
 | 40, 41 | mmap, munmap |
 | 50 to 52 | sysinfo, uptime, get_tasks |
 | 70, 80, 110 | cap_delegate, med_assign, dev_detach |
 | 200 to 254 | handles, channels, notifications, processes, memory regions, interrupts (254: MSI), ports |
-| 260 to 264, 270 | screen, raw keyboard, clock |
+| 260 to 266, 270, 310 | screen, raw keyboard, mouse, clock, vblank |
 | 271 to 275 | audio |
+| 280 | kernel HTTP client |
+| 290 to 299 | drivers in ring 3, directory listing, log |
+| 300 | proc_signal |
+| 340 to 354 | sockets, time, random, name resolution |
+| 360 | kernel self-tests |
+| 380, 381 | C library support |
+| 400 to 406 | pipes, descriptors, spawn, wait |
 
 Which CPU runs the call: a ring-3 task runs on any CPU, but the legacy subsystems (VFS, console,
 network, drivers, framebuffer, keyboard, audio) are safe only on the boot CPU. `needs_boot_cpu` in
@@ -124,7 +132,7 @@ touches no `static mut`. See [Kernel internals](../kernel.md#smp).
 Steps:
 
 1. **Pick a number.** Continue a family (276 for audio or clock, for example), or start a new
-   block of ten at 280. Record it in `docs/en/syscall-abi.md`.
+   block of ten that the table does not use. Record it in `docs/en/syscall-abi.md`.
 2. **Write the handler.** Put it in a file under `core/syscall/` (add `pub mod foo;` to
    `core/syscall/mod.rs`) or next to similar calls. Model it on `core/syscall/audio.rs`.
    The signature is `pub fn name(a1: u64, a2: u64, ...) -> i64`. The result is a value >= 0 or a
@@ -132,7 +140,7 @@ Steps:
 3. **Check the capability first.** The process has a list of `Capability` values
    (`core/scheduler/mod.rs`: FsRead, FsWrite, Framebuf, Serial, Net, Spawn, System, Device, ...).
    Use `scheduler::has_capability(Capability::X)`; a process with `System` passes every check.
-   Programs started from the shell get Serial, FsRead, FsWrite and Framebuf
+   Programs started from the shell get Serial, FsRead, FsWrite, Framebuf, Net and Spawn
    (`run_elf` in `src/userspace/plum/exec.rs`). Screen, raw keyboard and audio check Framebuf.
    Do not hand out a new power to every program without a reason. If it is a new kind of power,
    add a `Capability` value and give it in `run_elf` only when it is meant to be general.
@@ -152,8 +160,7 @@ Steps:
    table is searched linearly. A number that is missing returns -1.
 8. **liboos.** Add `pub const NAME: u64 = NNN;` to `sys::nr` in `user/liboos/src/sys.rs` (the file
    says the numbers must match the kernel) and a safe wrapper in the module where it belongs,
-   using `sys::syscall0`..`syscall3`. There is no four or five argument form yet; add one to
-   `sys.rs` if you need it. Return `Result<_, ipc::Error>` for object-style APIs, like `mem`
+   using `sys::syscall0`..`syscall5`. Return `Result<_, ipc::Error>` for object-style APIs, like `mem`
    does, or the raw `i64` like `screen`. Keep to one style per module.
 9. **Document.** Add a row and a paragraph to `docs/en/syscall-abi.md`, the wrapper to
    [liboos reference](liboos.md), and translate both into `docs/ru`.
@@ -252,6 +259,5 @@ another CPU.
 - Boot with the loader entry "ospab.os (debug)": `debug=1` puts detail lines on the screen,
   `selftest=ipc` runs the IPC tests, `persist=ro` stops the saved layer being written.
   Parameters: `debug=1`, `persist=ro`, `selftest=ipc|mem|sched|all`, `session=desktop`, `mode=`,
-  `smp=off` (also `nosmp`) or `smp=N` to limit the number of CPUs. If a crash only happens with
-  several CPUs, try `smp=off` first.
-- `testmode` shows the panic and fault screens without crashing.
+  `devmgr=off`, `seed=off`, `smp=off` (also `nosmp`) or `smp=N` to limit the number of CPUs. If a
+  crash only happens with several CPUs, try `smp=off` first.

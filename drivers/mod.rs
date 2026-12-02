@@ -157,6 +157,29 @@ pub fn disk_info_count_before(idx: usize, kind: DiskKind) -> usize {
 /// Read sectors from disk n (unified, handles ATA or AHCI).
 /// ATA: batched in 128-sector chunks to stay within u8 limit.
 pub fn read(disk: usize, lba: u64, count: u32, buf: &mut [u8]) -> bool {
+    let ok = read_raw(disk, lba, count, buf);
+    if ok && disk < 8 {
+        use core::sync::atomic::Ordering::Relaxed;
+        IO_STATS[disk][0].fetch_add(1, Relaxed);
+        IO_STATS[disk][1].fetch_add(count as u64, Relaxed);
+    }
+    ok
+}
+
+/// Per-disk I/O counters: [read ops, sectors read, write ops, sectors written].
+/// Counted for successful requests through `read` / `write` (for /proc/diskstats).
+static IO_STATS: [[core::sync::atomic::AtomicU64; 4]; 8] =
+    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 4] }; 8];
+
+/// Counters of disk `n`: (reads, sectors_read, writes, sectors_written).
+pub fn io_stats(n: usize) -> (u64, u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if n >= 8 { return (0, 0, 0, 0); }
+    let s = &IO_STATS[n];
+    (s[0].load(Relaxed), s[1].load(Relaxed), s[2].load(Relaxed), s[3].load(Relaxed))
+}
+
+fn read_raw(disk: usize, lba: u64, count: u32, buf: &mut [u8]) -> bool {
     let d = match disk_info(disk) { Some(d) => *d, None => return false };
     if buf.len() < count as usize * 512 { return false; }
     match d.kind {
@@ -191,6 +214,16 @@ pub fn read(disk: usize, lba: u64, count: u32, buf: &mut [u8]) -> bool {
 /// Write sectors to disk n.
 /// ATA: batched in 128-sector chunks to stay within u8 limit.
 pub fn write(disk: usize, lba: u64, count: u32, data: &[u8]) -> bool {
+    let ok = write_raw(disk, lba, count, data);
+    if ok && disk < 8 {
+        use core::sync::atomic::Ordering::Relaxed;
+        IO_STATS[disk][2].fetch_add(1, Relaxed);
+        IO_STATS[disk][3].fetch_add(count as u64, Relaxed);
+    }
+    ok
+}
+
+fn write_raw(disk: usize, lba: u64, count: u32, data: &[u8]) -> bool {
     let d = match disk_info(disk) { Some(d) => *d, None => return false };
     if data.len() < count as usize * 512 { return false; }
     match d.kind {

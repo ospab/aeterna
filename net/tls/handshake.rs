@@ -801,7 +801,7 @@ impl TlsConn {
     }
 
     /// Send TLS close_notify alert and close TCP.
-    pub fn close(mut self) {
+    pub fn close(&mut self) {
         if let Some(ref keys) = self.keys {
             // close_notify alert: level=warning(1), description=close_notify(0)
             let alert = [1u8, 0];

@@ -44,6 +44,15 @@ pub fn screen_acquire(info: u64) -> i64 {
     if !crate::arch::x86_64::framebuffer::acquire_screen(pid) {
         return E::Busy as i64;
     }
+    // Activate VMware SVGA II hardware FIFO so flush_screen sends hardware display updates
+    crate::drivers::gpu::svga_activate();
+    let fb = match crate::arch::x86_64::framebuffer::info() {
+        Some(f) => f,
+        None => {
+            crate::arch::x86_64::framebuffer::release_screen(pid);
+            return E::NotSupported as i64;
+        }
+    };
     let va = match map_framebuffer(&fb) {
         Ok(v) => v,
         Err(e) => {
@@ -109,6 +118,18 @@ pub fn screen_flush() -> i64 {
     0
 }
 
+/// 266 — like 262, but only the rectangle `xy` = x | y << 32, `wh` = w | h << 32 is shown.
+/// On VMware SVGA a full-screen update copies the whole framebuffer; a small dirty rectangle
+/// keeps cursor moves and animations cheap. Elsewhere the framebuffer is scanned out directly.
+pub fn screen_flush_rect(xy: u64, wh: u64) -> i64 {
+    check_interrupt();
+    if crate::arch::x86_64::framebuffer::screen_owner() != scheduler::current_pid() {
+        return E::PermissionDenied as i64;
+    }
+    crate::drivers::gpu::flush_rect(xy as u32, (xy >> 32) as u32, wh as u32, (wh >> 32) as u32);
+    0
+}
+
 /// 263
 pub fn kbd_mode(raw: u64) -> i64 {
     if !can_screen() {
@@ -130,6 +151,94 @@ pub fn kbd_event() -> i64 {
         return E::PermissionDenied as i64;
     }
     crate::arch::x86_64::keyboard::raw_event()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MousePacket {
+    pub dx: i32,
+    pub dy: i32,
+    pub abs_x: u32,
+    pub abs_y: u32,
+    pub buttons: u8,
+    pub is_absolute: u8,
+    pub scroll: i8,
+    pub _pad: u8,
+    pub _reserved: u32,
+}
+
+static LAST_BUTTONS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// 265: poll for mouse movement, buttons and scroll wheel.
+/// Returns 1 if a packet was written to `ptr`, 0 if no event, negative on error.
+pub fn mouse_poll(ptr: u64) -> i64 {
+    check_interrupt();
+    if crate::arch::x86_64::framebuffer::screen_owner() != scheduler::current_pid() {
+        return E::PermissionDenied as i64;
+    }
+    if !usercopy::range_ok(ptr, core::mem::size_of::<MousePacket>()) {
+        return E::BadAddress as i64;
+    }
+
+    if crate::drivers::gpu::is_absolute() {
+        if let Some(ev) = crate::drivers::gpu::mouse_poll() {
+            let pkt = MousePacket {
+                dx: 0,
+                dy: 0,
+                abs_x: ev.x,
+                abs_y: ev.y,
+                buttons: ev.buttons,
+                is_absolute: 1,
+                scroll: ev.scroll,
+                _pad: 0,
+                _reserved: 0,
+            };
+            LAST_BUTTONS.store(ev.buttons, core::sync::atomic::Ordering::Relaxed);
+            let slice = unsafe {
+                core::slice::from_raw_parts(&pkt as *const MousePacket as *const u8, core::mem::size_of::<MousePacket>())
+            };
+            if let Err(e) = usercopy::copy_to_user(ptr, slice) {
+                return E::from(e) as i64;
+            }
+            return 1;
+        }
+        let _ = crate::arch::x86_64::mouse::poll();
+        return 0;
+    }
+
+    let (dx, dy, b) = crate::arch::x86_64::mouse::poll();
+    let old_b = LAST_BUTTONS.swap(b, core::sync::atomic::Ordering::Relaxed);
+    if dx != 0 || dy != 0 || b != old_b {
+        let pkt = MousePacket {
+            dx,
+            dy,
+            abs_x: 0,
+            abs_y: 0,
+            buttons: b,
+            is_absolute: 0,
+            scroll: 0,
+            _pad: 0,
+            _reserved: 0,
+        };
+        let slice = unsafe {
+            core::slice::from_raw_parts(&pkt as *const MousePacket as *const u8, core::mem::size_of::<MousePacket>())
+        };
+        if let Err(e) = usercopy::copy_to_user(ptr, slice) {
+            return E::from(e) as i64;
+        }
+        return 1;
+    }
+    0
+}
+
+/// 310: block until the start of the next vertical blank. 0 on success, NotSupported if the
+/// GPU has no supported vblank source or it timed out (the caller keeps its software pacing).
+pub fn screen_wait_vblank() -> i64 {
+    check_interrupt();
+    if crate::arch::x86_64::framebuffer::screen_owner() != scheduler::current_pid() {
+        return E::PermissionDenied as i64;
+    }
+    if crate::drivers::gpu::wait_vblank() { 0 } else { E::NotSupported as i64 }
 }
 
 /// 270
@@ -161,9 +270,11 @@ pub fn sleep_ms(ms: u64) -> i64 {
     0
 }
 
-/// The process is gone: give back the screen and the keyboard, close its sound streams.
+/// The process is gone: give back the screen and the keyboard, close its sound streams
+/// and sockets.
 pub fn process_gone(pid: u32) {
     super::audio::process_gone(pid);
+    super::net::process_gone(pid);
     crate::arch::x86_64::keyboard::raw_release(pid);
     crate::arch::x86_64::framebuffer::release_screen(pid);
 }

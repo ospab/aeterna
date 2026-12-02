@@ -24,6 +24,10 @@ pub mod mem;
 pub mod hw;
 pub mod screen;
 pub mod audio;
+pub mod ostp;
+pub mod net;
+pub mod fs;
+pub mod process;
 mod heap;
 mod rt;
 

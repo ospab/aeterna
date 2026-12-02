@@ -29,6 +29,9 @@ env -u RUSTFLAGS cargo +$NIGHTLY build --release
 rm -rf dist && mkdir -p dist
 for m in pkg/*.toml; do
     [ "$m" = "pkg/ospab-base.toml" ] && continue   # template, see BASE below
+    # C packages need the libc sysroot: built by apps/c-examples/build.sh and scripts/build-lua.sh
+    [ "$m" = "pkg/c-examples.toml" ] && [ ! -f c-examples/out/c-hello ] && continue
+    [ "$m" = "pkg/lua.toml" ] && [ ! -f lua/out/lua ] && continue
     "$TMT" pack "$m" -o dist
 done
 

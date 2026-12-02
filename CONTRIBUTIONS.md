@@ -28,12 +28,15 @@ picks it up from `.cargo/config.toml`, and `rustup target add` is not needed.
 ```bash
 git clone https://github.com/ospab/aeterna.git
 cd aeterna
-git submodule update --init      # doom_engine
 ./build.sh kernel                # fast compile check
 ./build.sh                       # ISO: isos/ospab-os-v2-N.iso (in WSL/Linux)
 ```
 
 `./build.sh image` makes a GPT disk image without WSL. Details: [Building](docs/en/building.md).
+
+`doom_engine` is recorded in git as a submodule link, but the repository has no `.gitmodules`
+file, so a clone does not fetch it. Without the DOOM sources `build.sh` prints a warning and
+builds without DOOM.
 
 ### Run
 
@@ -65,15 +68,16 @@ The full map is in [Kernel hacking](docs/en/dev/kernel-hacking.md). In short:
 | `mm/` | physical memory, page tables, heap, user copies |
 | `vfs/` | virtual filesystem, RamFS, overlay, `/proc`, persistence |
 | `drivers/` | storage, audio, GPU, driver registry |
-| `net/` | network drivers and stack, TLS, OSTP |
-| `userland/grape/`, `userland/tomato/`, `userland/seed/` | editor, package manager, service table |
+| `net/` | network drivers and stack, TLS |
+| `userland/grape/`, `userland/tomato/`, `userland/seed/` | editor, package manager, `seed status` command (built into the kernel) |
+| `libc/`, `scripts/` | C library layer over musl; build and test scripts |
 | `fs/aeternafs/` | AeternaFS v2 filesystem crate |
 | `gui/` | `oos-ui` toolkit |
-| `user/` | `liboos` and ring 3 test programs |
+| `user/` | `liboos`, `libdriver`, `devmgr`, `seed` and ring 3 test programs |
 | `apps/` | ring 3 programs and packages (the SDK) |
 | `boot/` | ospab-boot loader (BIOS, UEFI) |
 | `tools/` | host tools: `tmt`, `oosfs`, `mkimage.rs` |
-| `doom_engine/` | doomgeneric (git submodule) |
+| `doom_engine/` | doomgeneric (separate git repository, linked) |
 
 ---
 
@@ -149,13 +153,14 @@ set `license = "AGPL-3.0-only"` in `Cargo.toml`.
 The plan is in [ROADMAP.md](ROADMAP.md) (in Russian). Stage 3 is the main work: move services out
 of ring 0, one at a time.
 
-- Ring 3 services: `seed`, console, storage, network, sound as separate processes.
+- SMP, and ring 3 services: console and shell first, then storage, network and sound as
+  separate processes.
 - Gaps in the ring 3 API ([liboos reference](docs/en/dev/liboos.md), "What does not exist yet"):
-  directory listing, `stat`, `mkdir`, `unlink`, environment, starting programs, mouse input.
+  a working directory, `exec`, signals, threads. In the C library: sockets, `poll`, a
+  `/bin/sh`.
 - Drivers: USB beyond xHCI, more NICs and audio codecs.
 - Host tests for more `no_std` code, and tests for the shell and the VFS.
-- Documentation: Russian pages that are missing (`drift`, `olang`, `kernel`), checks of the
-  guides against the source.
+- Documentation: checks of the guides against the source.
 
 ### Good first contributions
 
@@ -258,7 +263,7 @@ Open an issue in the GitHub repository (`github.com/ospab/aeterna`). Include:
 
    ```
    # uname -a
-   AETERNA ospab 1.1.0 #181 e8f4f4f+ 2026-10-09 x86_64 ospab.os
+   ÆTERNA ospab 1.1.3 #195 e8f4f4f+ 2026-10-09 x86_64 ospab.os
    ```
 
    A `+` after the commit means local changes. Say how you got the ISO.

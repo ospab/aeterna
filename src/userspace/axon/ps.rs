@@ -96,7 +96,26 @@ fn pad(v: &mut alloc::vec::Vec<u8>, cur: usize, target: usize) {
 
 /// Entry point: refreshes /sys/status via scheduler APIs, then reads and
 /// displays it \u2014 exactly like a real userspace binary reading /proc/ps.
-pub fn run(_args: &str) {
+pub fn run(args: &str) {
+    // `ps aux` (or -a/-e/-x/-f) is the same listing with PRIO and MEM added.
+    let aux = args.split_whitespace().any(|a| {
+        let a = a.trim_start_matches('-');
+        !a.is_empty() && a.chars().all(|c| "auxef".contains(c))
+    });
+    let extra: alloc::vec::Vec<(u32, &'static str, u64)> = if aux {
+        use crate::core::scheduler::{get_tasks, TaskSnapshot, TaskState, Priority};
+        let mut snap = [TaskSnapshot {
+            pid: 0, priority: Priority::Idle, state: TaskState::Dead,
+            cr3: 0, cpu_ticks: 0, memory_bytes: 0, name: [0; 24], name_len: 0,
+        }; 64];
+        let n = get_tasks(&mut snap);
+        snap.iter().take(n).map(|s| (s.pid as u32, match s.priority {
+            Priority::Idle => "idle", Priority::Normal => "normal", Priority::System => "system",
+            Priority::RealTime => "rt", Priority::Compute => "compute",
+        }, s.memory_bytes as u64)).collect()
+    } else {
+        alloc::vec::Vec::new()
+    };
     // Step 1: refresh /sys/status \u2014 write current task snapshot to VFS.
     // In true userspace this would be a kernel syscall; here it's an in-kernel
     // call to the same function used by the boot sequence.
@@ -120,7 +139,11 @@ pub fn run(_args: &str) {
     };
 
     // Column header (our own formatting, nicer than raw file)
-    hl("  PID   TICKS      STATE    NAME\n");
+    if aux {
+        hl("  PID   TICKS      STATE    PRIO     MEM(KiB)  NAME\n");
+    } else {
+        hl("  PID   TICKS      STATE    NAME\n");
+    }
     dim("  --------------------------------\n");
 
     // Skip the two header lines from /sys/status, parse data lines
@@ -148,6 +171,16 @@ pub fn run(_args: &str) {
         // State (coloured)
         state_color(state, state);
         for _ in state.len()..9 { puts(" "); }
+
+        if aux {
+            let pidn: u32 = pid.parse().unwrap_or(u32::MAX);
+            let (prio, mem) = extra.iter().find(|e| e.0 == pidn).map(|e| (e.1, e.2)).unwrap_or(("-", 0));
+            puts(prio);
+            for _ in prio.len()..9 { puts(" "); }
+            let m = alloc::format!("{}", mem / 1024);
+            puts(&m);
+            for _ in m.len()..10 { puts(" "); }
+        }
 
         // Name
         hl(name.trim());

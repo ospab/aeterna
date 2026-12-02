@@ -1018,6 +1018,63 @@ pub fn unacked(conn: usize) -> usize {
     unsafe { CONNS[conn].in_flight() }
 }
 
+/// Bytes `tcp_send` would queue right now without waiting (0 when the
+/// connection cannot send: not established, or the send buffer is full).
+pub fn send_space(conn: usize) -> usize {
+    if conn >= MAX_CONNS { return 0; }
+    unsafe {
+        let c = &CONNS[conn];
+        match c.state {
+            TcpState::Established | TcpState::CloseWait => TX_BUF_SIZE - c.txq_len,
+            _ => 0,
+        }
+    }
+}
+
+/// Drop a connection at once: a RST to the peer if it is synchronized, then
+/// the slot is free. For owners that are gone and cannot wait for a FIN
+/// exchange (a ring-3 process that exited with sockets open).
+pub fn abort(conn: usize) {
+    let _g = super::BusyGuard::new();
+    if conn >= MAX_CONNS { return; }
+    unsafe {
+        let c = &mut CONNS[conn];
+        match c.state {
+            TcpState::Closed | TcpState::Listen | TcpState::SynSent => {}
+            _ => send_tcp_segment(c.remote_ip, c.local_port, c.remote_port,
+                c.snd_nxt, c.rcv_nxt, TCP_RST | TCP_ACK, 0, &[]),
+        }
+        c.reset();
+    }
+}
+
+/// A listener has a connection waiting for `tcp_accept`.
+pub fn accept_pending(listener: usize) -> bool {
+    if listener >= MAX_CONNS { return false; }
+    unsafe { CONNS[listener].state == TcpState::Listen && CONNS[listener].accept_ready }
+}
+
+/// Run a connection's retransmit timer and send what the peer's window allows.
+/// For callers that do not sit in `tcp_send` / `tcp_recv` (ring-3 sockets driven
+/// by `sock_poll`); those loops do the same. Returns false once the connection
+/// was given up after too many retransmits.
+pub fn service(conn: usize) -> bool {
+    let _g = super::BusyGuard::new();
+    if conn >= MAX_CONNS { return false; }
+    unsafe {
+        let c = &mut CONNS[conn];
+        match c.state {
+            TcpState::Closed | TcpState::Listen => true,
+            TcpState::Established | TcpState::CloseWait => {
+                if !check_retransmit(c) { return false; }
+                output(c);
+                true
+            }
+            _ => check_retransmit(c),
+        }
+    }
+}
+
 /// Return a snapshot of all active connections for display.
 /// Fills `out` with (state, local_port, remote_ip, remote_port), returns count.
 pub fn active_connections(out: &mut [(TcpState, u16, [u8; 4], u16)]) -> usize {

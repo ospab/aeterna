@@ -2,7 +2,7 @@
 SPDX-License-Identifier: AGPL-3.0-only
 Copyright (c) 2026 ospab
 
-axon — coreutils for ospab.os (AETERNA)
+axon — coreutils for ospab.os (æterna)
 
 All utilities work through the VFS layer (crate::fs::*) and the plum
 stream layer (plum::io): stdout/stderr can be piped or redirected, and
@@ -28,13 +28,10 @@ use crate::fs;
 use crate::userspace::plum;
 use crate::userspace::plum::io;
 
-pub mod desktop;
 pub mod disk_tools;
-pub mod guidemo;
 pub mod lspci;
 pub mod net_tools;
 pub mod netstat;
-pub mod ostp;
 pub mod clip;
 pub mod display;
 pub mod ping;
@@ -109,7 +106,6 @@ pub fn run(name: &str, args: &[String]) -> bool {
         "top" => proc_tools::cmd_top(&joined()),
         "kill" => proc_tools::cmd_kill(&joined()),
         "netstat" => netstat::run(&joined()),
-        "ostp" => ostp::run(&joined()),
         "clip" => clip::run(&joined()),
         "display" => display::run(&joined()),
         "ping" => ping::run(&joined()),
@@ -119,17 +115,12 @@ pub fn run(name: &str, args: &[String]) -> bool {
         "nslookup" => net_tools::cmd_nslookup(&joined()),
         "lspci" => lspci::run(&joined()),
         "irqstat" => out(&crate::arch::x86_64::irq::stat_text()),
-        "guidemo" => guidemo::run(&joined()),
-        "desktop" => desktop::run(&joined()),
         "fdisk" => disk_tools::run_fdisk(&joined()),
         "lsblk" => disk_tools::run_lsblk(&joined()),
         "mkfs" => disk_tools::run_mkfs(&joined()),
         "fsck" => disk_tools::run_fsck(&joined()),
         "snap" => disk_tools::run_snap(&joined()),
         "mount" => disk_tools::run_mount(&joined()),
-        "verify_mem" | "verify_sched" | "verify_net" | "verify_audio" => {
-            crate::userspace::ivs::dispatch(name, &joined());
-        }
         _ => return false,
     }
     true
@@ -142,8 +133,7 @@ pub fn command_list() -> &'static [&'static str] {
         "find", "tee", "wc", "head", "tail", "grep", "egrep", "sort", "uniq", "cut", "tr", "rev",
         "nl", "xxd", "diff", "awk", "basename", "dirname", "seq", "yes", "printf", "xargs",
         "sleep", "ps", "top", "kill", "netstat", "ping", "traceroute", "ip", "curl", "nslookup",
-        "lspci", "irqstat", "desktop", "fdisk", "lsblk", "mkfs", "mount", "fsck", "snap", "ostp", "clip", "display",
-        "verify_mem", "verify_sched", "verify_net", "verify_audio",
+        "lspci", "irqstat", "fdisk", "lsblk", "mkfs", "mount", "fsck", "snap", "clip", "display",
     ]
 }
 

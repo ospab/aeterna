@@ -1,0 +1,14 @@
+name = "sysmon"
+version = "0.2.0"
+description = "System monitor for ospab.os: full-screen text version (sysmon) and desktop version, data from /proc"
+arch = "x86_64"
+gui = "both"
+depends = []
+
+[[files]]
+src = "../target/x86_64-unknown-oos/release/sysmon"
+dest = "/usr/bin/sysmon"
+
+[[files]]
+src = "sysmon.desktop"
+dest = "/usr/share/applications/sysmon.desktop"

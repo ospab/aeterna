@@ -66,7 +66,7 @@ Every boot step prints one status line, on the screen and on the serial port:
 # uname -a             kernel version and build number
 # date                 local time; date -e prints seconds since 2012-08-09
 # ip addr              network address
-# curl ipinfo.io       a real HTTPS request
+# curl https://ipinfo.io    an HTTPS request
 # tomato update           sync the package repository
 # install              install to a disk
 # shutdown             power off through ACPI

@@ -2,90 +2,284 @@
 SPDX-License-Identifier: AGPL-3.0-only
 Copyright (c) 2026 ospab
 
-Per-process file descriptor table. Lives in the task control block (core/scheduler) and is
-dropped when the task is reaped, which closes every descriptor.
+Per-process file descriptor table and open-file objects.
 
-  fd 0, 1, 2   always present: stdin, stdout, stderr. Not stored, not closable.
-  fd 3 and up  open VFS files: path, offset, access mode.
+A descriptor is a slot in the table of one process. The slot points to an open-file object
+(`Ofd`, shared and reference counted): duplicating a descriptor (dup, dup3, fcntl F_DUPFD) or
+passing it to a child (spawn) makes a second slot point to the same object, so both share the
+file offset and, for pipes, the same end. The object is freed, and a pipe end closed, when the
+last descriptor that refers to it goes away (including when a process exits).
 
-Only the owning task changes its table, and only through `scheduler::with_current_fds`
-(SCHED lock held, interrupts off): the closure must not do I/O or take other locks.
+An open-file object is one of:
+  Stdin, Stdout, Stderr   the console (keyboard line discipline, screen and serial port)
+  File                    an open VFS file: path, shared offset, access mode
+  PipeRead, PipeWrite     one end of a kernel pipe (core/pipe.rs)
+
+The close-on-exec flag belongs to the slot, not to the object.
+
+Locking: the table lives in the task control block and is reached only through
+`scheduler::with_current_fds` / `with_fds_of` (SCHED held, interrupts off). The closure may
+only touch the table. It must not drop an `Arc<Ofd>`: closing the last reference to a pipe end
+wakes tasks, which takes SCHED. `close`, `install` and friends therefore hand the replaced
+object back, and the caller drops it after the closure has returned.
 */
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Highest number of descriptors (std streams included) one process may hold.
+use crate::core::pipe::Pipe;
+
+/// Highest number of descriptors one process may hold.
 pub const MAX_FDS: usize = 64;
-const STD_FDS: usize = 3;
 
-#[derive(Debug, Clone)]
-pub struct OpenFile {
-    /// Absolute VFS path.
-    pub path: String,
-    pub offset: usize,
-    pub readable: bool,
-    pub writable: bool,
-    /// Written through this descriptor (the deferred disk sync picks it up).
-    pub dirty: bool,
+/// A pipe end held by an open-file object. Dropping it closes that end of the pipe.
+pub struct PipeEnd {
+    pub pipe: Arc<Pipe>,
+    writer: bool,
 }
 
-#[derive(Debug, Clone)]
+impl Drop for PipeEnd {
+    fn drop(&mut self) {
+        self.pipe.close_end(self.writer);
+    }
+}
+
+/// An open VFS file.
+pub struct VfsFile {
+    /// Absolute VFS path.
+    pub path: String,
+    pub offset: AtomicUsize,
+    pub readable: bool,
+    pub writable: bool,
+    /// Written through this object (the deferred disk sync picks it up).
+    pub dirty: AtomicBool,
+}
+
+pub enum Kind {
+    Stdin,
+    Stdout,
+    Stderr,
+    File(VfsFile),
+    PipeRead(PipeEnd),
+    PipeWrite(PipeEnd),
+}
+
+/// Open-file object (the "open file description"). Shared through `Arc`.
+pub struct Ofd {
+    pub kind: Kind,
+    nonblock: AtomicBool,
+}
+
+/// What `fcntl(fd, F_OOS_KIND)` reports.
+pub const KIND_CONSOLE: i64 = 1;
+pub const KIND_FILE: i64 = 2;
+pub const KIND_PIPE_READ: i64 = 3;
+pub const KIND_PIPE_WRITE: i64 = 4;
+
+impl Ofd {
+    pub fn new(kind: Kind) -> Arc<Ofd> {
+        Arc::new(Ofd { kind, nonblock: AtomicBool::new(false) })
+    }
+
+    pub fn file(path: &str, offset: usize, readable: bool, writable: bool) -> Arc<Ofd> {
+        Ofd::new(Kind::File(VfsFile {
+            path: String::from(path),
+            offset: AtomicUsize::new(offset),
+            readable,
+            writable,
+            dirty: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn nonblock(&self) -> bool {
+        self.nonblock.load(Ordering::Relaxed)
+    }
+
+    pub fn set_nonblock(&self, on: bool) {
+        self.nonblock.store(on, Ordering::Relaxed);
+    }
+
+    pub fn kind_code(&self) -> i64 {
+        match self.kind {
+            Kind::Stdin | Kind::Stdout | Kind::Stderr => KIND_CONSOLE,
+            Kind::File(_) => KIND_FILE,
+            Kind::PipeRead(_) => KIND_PIPE_READ,
+            Kind::PipeWrite(_) => KIND_PIPE_WRITE,
+        }
+    }
+
+    /// Access mode as open flags: 0 read only, 1 write only, 2 read and write.
+    pub fn access_mode(&self) -> i64 {
+        match &self.kind {
+            Kind::Stdin | Kind::PipeRead(_) => 0,
+            Kind::Stdout | Kind::Stderr | Kind::PipeWrite(_) => 1,
+            Kind::File(f) => match (f.readable, f.writable) {
+                (true, true) => 2,
+                (false, true) => 1,
+                _ => 0,
+            },
+        }
+    }
+}
+
+/// A new pipe: (read end, write end).
+pub fn new_pipe() -> Option<(Arc<Ofd>, Arc<Ofd>)> {
+    let pipe = Pipe::new()?;
+    let r = Ofd::new(Kind::PipeRead(PipeEnd { pipe: pipe.clone(), writer: false }));
+    let w = Ofd::new(Kind::PipeWrite(PipeEnd { pipe, writer: true }));
+    Some((r, w))
+}
+
+#[derive(Clone)]
+pub struct Entry {
+    pub ofd: Arc<Ofd>,
+    pub cloexec: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FdError {
+    /// Not an open descriptor.
+    BadFd,
+    /// Number out of range, or an argument combination that is not allowed.
+    Invalid,
+    /// The table is full.
+    Full,
+}
+
+#[derive(Clone)]
 pub struct FdTable {
-    /// Slot `i` is descriptor `i + 3`.
-    files: Vec<Option<OpenFile>>,
+    slots: Vec<Option<Entry>>,
+}
+
+impl core::fmt::Debug for FdTable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "FdTable({} open)", self.open_count())
+    }
 }
 
 impl FdTable {
     pub const fn new() -> FdTable {
-        FdTable { files: Vec::new() }
+        FdTable { slots: Vec::new() }
     }
 
-    /// Is `fd` one of the standard streams?
-    pub fn is_std(fd: usize) -> bool {
-        fd < STD_FDS
+    /// A table with the console on descriptors 0 (stdin), 1 (stdout) and 2 (stderr).
+    pub fn with_console() -> FdTable {
+        let mut t = FdTable::new();
+        t.slots.push(Some(Entry { ofd: Ofd::new(Kind::Stdin), cloexec: false }));
+        t.slots.push(Some(Entry { ofd: Ofd::new(Kind::Stdout), cloexec: false }));
+        t.slots.push(Some(Entry { ofd: Ofd::new(Kind::Stderr), cloexec: false }));
+        t
     }
 
-    /// Install a file in the lowest free slot. None when the table is full.
-    pub fn alloc(&mut self, f: OpenFile) -> Option<usize> {
-        if let Some(i) = self.files.iter().position(|s| s.is_none()) {
-            self.files[i] = Some(f);
-            return Some(i + STD_FDS);
+    /// A table made of the given (descriptor, object) pairs; nothing else is open. A later
+    /// pair for the same descriptor replaces an earlier one.
+    pub fn from_pairs(pairs: Vec<(usize, Arc<Ofd>)>) -> FdTable {
+        let mut t = FdTable::new();
+        for (fd, ofd) in pairs {
+            if fd >= MAX_FDS {
+                continue;
+            }
+            while t.slots.len() <= fd {
+                t.slots.push(None);
+            }
+            t.slots[fd] = Some(Entry { ofd, cloexec: false });
         }
-        if self.files.len() + STD_FDS >= MAX_FDS {
-            return None;
+        t
+    }
+
+    /// Install `ofd` in the lowest free slot at or above `min`. None when the table is full.
+    pub fn alloc_from(&mut self, min: usize, ofd: Arc<Ofd>, cloexec: bool) -> Option<usize> {
+        let mut i = min;
+        while i < MAX_FDS {
+            if i >= self.slots.len() {
+                self.slots.resize_with(i + 1, || None);
+            }
+            if self.slots[i].is_none() {
+                self.slots[i] = Some(Entry { ofd, cloexec });
+                return Some(i);
+            }
+            i += 1;
         }
-        self.files.push(Some(f));
-        Some(self.files.len() - 1 + STD_FDS)
+        None
     }
 
-    pub fn get(&self, fd: usize) -> Option<&OpenFile> {
-        fd.checked_sub(STD_FDS).and_then(|i| self.files.get(i)).and_then(|s| s.as_ref())
+    pub fn alloc(&mut self, ofd: Arc<Ofd>, cloexec: bool) -> Option<usize> {
+        self.alloc_from(0, ofd, cloexec)
     }
 
-    pub fn get_mut(&mut self, fd: usize) -> Option<&mut OpenFile> {
-        fd.checked_sub(STD_FDS).and_then(|i| self.files.get_mut(i)).and_then(|s| s.as_mut())
+    /// The object behind `fd`.
+    pub fn get(&self, fd: usize) -> Option<Arc<Ofd>> {
+        self.slots.get(fd).and_then(|s| s.as_ref()).map(|e| e.ofd.clone())
     }
 
-    /// Close a file descriptor. False for std streams and unknown descriptors.
-    pub fn close(&mut self, fd: usize) -> bool {
-        match fd.checked_sub(STD_FDS).and_then(|i| self.files.get_mut(i)) {
-            Some(s) if s.is_some() => {
-                *s = None;
+    pub fn is_open(&self, fd: usize) -> bool {
+        matches!(self.slots.get(fd), Some(Some(_)))
+    }
+
+    /// Close `fd`. The removed entry is returned: drop it outside the table's lock.
+    pub fn close(&mut self, fd: usize) -> Option<Entry> {
+        self.slots.get_mut(fd).and_then(|s| s.take())
+    }
+
+    /// Make `new` refer to the object of `old` (replacing what `new` held; that entry is
+    /// returned for the caller to drop). `old == new` is refused (`dup3` rule).
+    pub fn dup_to(&mut self, old: usize, new: usize, cloexec: bool) -> Result<Option<Entry>, FdError> {
+        if new >= MAX_FDS || old == new {
+            return Err(FdError::Invalid);
+        }
+        let ofd = self.get(old).ok_or(FdError::BadFd)?;
+        if new >= self.slots.len() {
+            self.slots.resize_with(new + 1, || None);
+        }
+        Ok(self.slots[new].replace(Entry { ofd, cloexec }))
+    }
+
+    /// Duplicate `old` into the lowest free slot at or above `min`.
+    pub fn dup_from(&mut self, old: usize, min: usize, cloexec: bool) -> Result<usize, FdError> {
+        let ofd = self.get(old).ok_or(FdError::BadFd)?;
+        if min >= MAX_FDS {
+            return Err(FdError::Invalid);
+        }
+        self.alloc_from(min, ofd, cloexec).ok_or(FdError::Full)
+    }
+
+    pub fn cloexec(&self, fd: usize) -> Option<bool> {
+        self.slots.get(fd).and_then(|s| s.as_ref()).map(|e| e.cloexec)
+    }
+
+    pub fn set_cloexec(&mut self, fd: usize, on: bool) -> bool {
+        match self.slots.get_mut(fd).and_then(|s| s.as_mut()) {
+            Some(e) => {
+                e.cloexec = on;
                 true
             }
-            _ => false,
+            None => false,
         }
     }
 
-    /// Close every file (fd >= 3). Returns how many were open.
-    pub fn close_files(&mut self) -> usize {
-        let n = self.files.iter().filter(|s| s.is_some()).count();
-        self.files.clear();
-        n
+    /// Descriptors without close-on-exec, as (number, object) pairs.
+    pub fn inheritable(&self) -> Vec<(usize, Arc<Ofd>)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().filter(|e| !e.cloexec).map(|e| (i, e.ofd.clone())))
+            .collect()
+    }
+
+    /// Close every descriptor from `min` up. The entries are returned for the caller to drop.
+    pub fn close_from(&mut self, min: usize) -> Vec<Entry> {
+        let mut out = Vec::new();
+        for i in min..self.slots.len() {
+            if let Some(e) = self.slots[i].take() {
+                out.push(e);
+            }
+        }
+        out
     }
 
     pub fn open_count(&self) -> usize {
-        self.files.iter().filter(|s| s.is_some()).count()
+        self.slots.iter().filter(|s| s.is_some()).count()
     }
 }

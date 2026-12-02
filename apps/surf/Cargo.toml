@@ -1,0 +1,25 @@
+[package]
+name = "surf"
+description = "Surf: small web browser for ospab.os (console and desktop versions)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "surf"
+path = "src/lib.rs"
+
+# The console version. The desktop version is the `Surf` application in the library.
+[[bin]]
+name = "surf"
+path = "src/main.rs"
+required-features = ["ring3"]
+
+[features]
+default = ["ring3"]
+ring3 = ["dep:liboos"]
+
+[dependencies]
+surf-engine = { path = "../surf-engine" }
+oos-ui = { path = "../../gui", default-features = true }
+liboos = { path = "../../user/liboos", optional = true }

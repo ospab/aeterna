@@ -30,7 +30,6 @@ pub mod dns;
 pub mod sntp;
 pub mod tls;
 pub mod resolver;
-pub mod ostp;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -182,6 +181,14 @@ fn release_e1000() -> bool {
     e1000::release()
 }
 
+fn release_rtl8139() -> bool {
+    if active_nic() != NIC_RTL8139 {
+        return false;
+    }
+    ACTIVE_NIC_ID.store(NIC_EXT, Ordering::Relaxed);
+    rtl8139::release()
+}
+
 /// Tell the PCI claim table which function the in-kernel NIC driver uses.
 fn claim_active_nic(nic: u8) {
     use crate::core::pcidev::kernel_claim;
@@ -192,7 +199,7 @@ fn claim_active_nic(nic: u8) {
             let b = e1000::pci_bdf();
             if b != 0xFFFF { kernel_claim(b, Some(release_e1000)); }
         }
-        NIC_RTL8139 => if let Some(b) = find(0x10EC, 0x8139) { kernel_claim(b, None) },
+        NIC_RTL8139 => if let Some(b) = find(0x10EC, 0x8139) { kernel_claim(b, Some(release_rtl8139)) },
         NIC_RTL8169 => {
             if let Some(b) = find(0x10EC, 0x8169).or_else(|| find(0x10EC, 0x8168)) { kernel_claim(b, None) }
         }
@@ -445,10 +452,12 @@ impl Drop for BusyGuard {
     fn drop(&mut self) { NET_BUSY.fetch_sub(1, Ordering::Release); }
 }
 
-/// Poll for received packets — dispatches to the active NIC
+/// Poll for received packets — dispatches to the active NIC, then delivers
+/// packets queued on the loopback path (127/8 and our own address)
 pub fn poll_rx() {
     NET_BUSY.fetch_add(1, Ordering::Acquire);
     poll_rx_inner();
+    ipv4::drain_loopback();
     NET_BUSY.fetch_sub(1, Ordering::Release);
 }
 

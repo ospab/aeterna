@@ -13,7 +13,7 @@ at run time, see below.
 ## Install and run
 
 ```
-# tomato -U drift-0.1.0.tmt
+# tomato install drift
 # drift            native interface size
 # drift -r 2       draw the interface at half the screen size (less memory, faster)
 ```

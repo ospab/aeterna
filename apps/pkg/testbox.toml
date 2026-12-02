@@ -1,0 +1,10 @@
+name = "testbox"
+version = "0.2.0"
+gui = "tui"
+description = "ospab.os tests and benchmark: ring 3, memory, VFS, kernel heap, scheduler, net, audio, bench"
+arch = "x86_64"
+depends = []
+
+[[files]]
+src = "../target/x86_64-unknown-oos/release/testbox"
+dest = "/usr/bin/testbox"

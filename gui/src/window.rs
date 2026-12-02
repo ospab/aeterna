@@ -97,9 +97,7 @@ pub struct ClientWindow {
     cursor: CursorShape,
 }
 
-const CTRL_R: f32 = 6.0;
-const CTRL_X: [f32; 3] = [20.0, 40.0, 60.0];
-const CTRLS: [Chrome; 3] = [Chrome::Close, Chrome::Minimize, Chrome::Zoom];
+const BTN_W: i32 = 42;
 
 impl ClientWindow {
     /// Create a window and announce it to the server.
@@ -133,15 +131,21 @@ impl ClientWindow {
     pub fn invalidate_all(&mut self) { self.full = true; }
 
     fn control_at(&self, x: i32, y: i32, theme: &Theme) -> Option<Chrome> {
-        let cy = theme.metrics.titlebar_h as f32 / 2.0;
-        for (i, &cx) in CTRL_X.iter().enumerate() {
-            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-            if dx * dx + dy * dy <= 9.5 * 9.5 { return Some(CTRLS[i]); }
+        let th = theme.metrics.titlebar_h;
+        if y < 0 || y >= th || x < self.w - BTN_W * 3 || x >= self.w { return None; }
+        if x >= self.w - BTN_W {
+            Some(Chrome::Close)
+        } else if x >= self.w - BTN_W * 2 {
+            Some(Chrome::Zoom)
+        } else {
+            Some(Chrome::Minimize)
         }
-        None
     }
 
-    fn controls_rect(&self, theme: &Theme) -> Rect { Rect::new(0, 0, 76, theme.metrics.titlebar_h) }
+    fn controls_rect(&self, theme: &Theme) -> Rect {
+        let th = theme.metrics.titlebar_h;
+        Rect::new(self.w - BTN_W * 3, 0, BTN_W * 3, th)
+    }
 
     fn invalidate_frame(&mut self, theme: &Theme) {
         let (w, h) = (self.w, self.h);
@@ -299,12 +303,12 @@ impl ClientWindow {
             let mut c = Canvas::new(s.view_mut());
             c.set_clip(r);
             if tb.intersects(&r) {
-                paint_chrome(&mut c, text, theme, &self.title, tb, self.focused, self.chrome_hover, self.controls_hover, self.chrome_pressed);
+                paint_chrome(&mut c, text, theme, &self.title, self.icon, tb, self.focused, self.chrome_hover, self.chrome_pressed);
             }
             let ur = r.intersect(&self.ui.rect());
             if !ur.is_empty() { self.ui.paint_rect(&mut c, text, theme, ur); }
             c.set_clip(r);
-            let border = if self.focused { Color::white_a(30) } else { Color::white_a(18) };
+            let border = if self.focused { col_border_focus(theme) } else { Color::white_a(18) };
             c.stroke_round_rect(local, rad, 1, border);
         }
         let stride = s.stride;
@@ -312,49 +316,69 @@ impl ClientWindow {
     }
 }
 
+fn col_border_focus(theme: &Theme) -> Color {
+    theme.color.accent.fade(140)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paint_chrome(c: &mut Canvas, text: &mut TextEngine, theme: &Theme, title: &str, tb: Rect, focused: bool,
-                hover: Option<Chrome>, near: bool, pressed: Option<Chrome>) {
+fn paint_chrome(c: &mut Canvas, text: &mut TextEngine, theme: &Theme, title: &str, icon: Icon, tb: Rect, focused: bool,
+                hover: Option<Chrome>, pressed: Option<Chrome>) {
     let col = &theme.color;
     c.fill_rect(tb, col.bg1);
     c.hline(tb.x, tb.right(), tb.bottom() - 1, col.hairline);
+
+    let fg = if focused { col.text } else { col.text_disabled };
+
+    // 1. App Icon on left
+    let icon_r = Rect::new(tb.x + 10, tb.y + (tb.h - 16) / 2, 16, 16);
+    crate::icons::draw(c, icon, icon_r, fg);
+
+    // 2. Title text left-aligned next to icon (Windows / KDE style)
     let st = theme.text.body_strong;
     let lm = text.metrics(st.font, st.size);
-    let max_w = tb.w - 2 * 90;
-    let tw = text.measure(st.font, st.size, title).min(max_w.max(0));
-    let fg = if focused { col.text } else { col.text_disabled };
+    let title_x = tb.x + 32;
+    let max_w = (tb.w - BTN_W * 3 - 42).max(0);
     if max_w > 20 {
-        text.draw_ellipsis(c, tb.x + (tb.w - tw) / 2, tb.y + (tb.h - lm.height) / 2, max_w, st.font, st.size, fg, title);
+        text.draw_ellipsis(c, title_x, tb.y + (tb.h - lm.height) / 2, max_w, st.font, st.size, fg, title);
     }
-    let cy = tb.h as f32 / 2.0;
-    for (i, &cx) in CTRL_X.iter().enumerate() {
-        let w = CTRLS[i];
+
+    // 3. Control buttons on right (Minimize, Maximize, Close)
+    let btns = [
+        (Chrome::Minimize, Rect::new(tb.right() - BTN_W * 3, tb.y, BTN_W, tb.h)),
+        (Chrome::Zoom, Rect::new(tb.right() - BTN_W * 2, tb.y, BTN_W, tb.h)),
+        (Chrome::Close, Rect::new(tb.right() - BTN_W, tb.y, BTN_W, tb.h)),
+    ];
+
+    for (w, r) in btns {
         let hovered = hover == Some(w);
         let down = pressed == Some(w);
-        let fill = match (w, hovered, down) {
-            (Chrome::Close, true, false) => col.danger,
-            (Chrome::Close, _, true) => col.danger.mix(Color::BLACK, 50),
-            (_, true, false) => Color::white_a(80),
-            (_, _, true) => Color::white_a(50),
-            _ if focused => Color::white_a(44),
-            _ => Color::TRANSPARENT,
-        };
-        if fill.a() > 0 { c.fill_circle(cx, cy, CTRL_R, fill); }
-        else { c.stroke_circle(cx, cy, CTRL_R, 1.0, Color::white_a(34)); }
-        if near || hovered {
-            let g = if hovered && w == Chrome::Close { Color::WHITE } else { Color::hex(0x1A1B1E) };
-            match w {
-                Chrome::Close => {
-                    c.line(cx - 2.3, cy - 2.3, cx + 2.3, cy + 2.3, 1.3, g);
-                    c.line(cx + 2.3, cy - 2.3, cx - 2.3, cy + 2.3, 1.3, g);
-                }
-                Chrome::Minimize => c.line(cx - 2.8, cy, cx + 2.8, cy, 1.3, g),
-                Chrome::Zoom => {
-                    c.line(cx - 2.6, cy + 0.6, cx - 2.6, cy - 2.6, 1.2, g);
-                    c.line(cx - 2.6, cy - 2.6, cx + 0.6, cy - 2.6, 1.2, g);
-                    c.line(cx + 2.6, cy - 0.6, cx + 2.6, cy + 2.6, 1.2, g);
-                    c.line(cx + 2.6, cy + 2.6, cx - 0.6, cy + 2.6, 1.2, g);
-                }
+
+        if hovered || down {
+            let fill = if w == Chrome::Close {
+                if down { Color::hex(0xA82315) } else { Color::hex(0xC42B1C) }
+            } else {
+                if down { Color::white_a(36) } else { Color::white_a(20) }
+            };
+            c.fill_rect(r, fill);
+        }
+
+        let glyph_col = if hovered && w == Chrome::Close { Color::WHITE } else { fg };
+        let cx = r.x as f32 + r.w as f32 / 2.0;
+        let cy = r.y as f32 + r.h as f32 / 2.0;
+
+        match w {
+            Chrome::Close => {
+                c.line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, 1.25, glyph_col);
+                c.line(cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, 1.25, glyph_col);
+            }
+            Chrome::Zoom => {
+                let s = 9;
+                let rx = cx as i32 - s / 2;
+                let ry = cy as i32 - s / 2;
+                c.stroke_rect(Rect::new(rx, ry, s, s), 1, glyph_col);
+            }
+            Chrome::Minimize => {
+                c.line(cx - 5.0, cy, cx + 5.0, cy, 1.25, glyph_col);
             }
         }
     }

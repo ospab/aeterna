@@ -12,6 +12,9 @@
 #   TARGET               - rust target of the kernel (e.g. x86_64-unknown-none; empty = custom json)
 #   ISO_ROOT             - staging directory for the ISO (default: a temp dir)
 #   ISO_PATH             - output ISO path (default: isos/ospab-os-v2-N.iso)
+#   ISO_PACKAGES         - space-separated list of packages from apps/dist/ to bundle on the ISO.
+#                          Example: ISO_PACKAGES="desktop-0.1.0.tmt testbox-0.1.0.tmt ostp-0.1.0.tmt"
+#                          Leave empty ("") to build an ISO without bundled packages.
 #
 # Requires: cargo (nightly, rust-src), dd; for the ISO also xorriso, mtools (mcopy, mmd), mkfs.vfat
 # Documentation: docs/en/building.md
@@ -25,6 +28,13 @@ BUILD_ISO=true
 BUILD_IMAGE=false
 [ "$1" = "kernel" ] && BUILD_ISO=false
 [ "$1" = "image" ] && { BUILD_ISO=false; BUILD_IMAGE=true; }
+
+# --- Packages to include on the ISO (apps/dist/*.tmt) ---
+# User-configurable: specify which packages from apps/dist/ to bundle into the ISO.
+# Example: ISO_PACKAGES="desktop-0.1.0.tmt testbox-0.1.0.tmt ostp-0.1.0.tmt"
+# Leave empty ("") to build an ISO without bundled packages.
+ISO_PACKAGES="${ISO_PACKAGES:-desktop-0.1.0.tmt testbox-0.1.0.tmt}"
+export ISO_PACKAGES
 
 # --- Auto-increment ISO number ---
 mkdir -p "$ISOS_DIR"
@@ -79,6 +89,24 @@ echo "--- Building user programs ---"
     echo "ERROR: user programs failed to build" >&2
     exit 1
 }
+
+# --- Build apps & packaging for ISO (apps/, target x86_64-unknown-oos) ---
+if [ "$BUILD_ISO" = true ] && [ -n "$ISO_PACKAGES" ]; then
+    echo "--- Building apps and updating ISO packages ---"
+    ( cd "$PROJECT_ROOT/apps" && env -u RUSTFLAGS cargo +$NIGHTLY build --release ) || {
+        echo "WARN: some apps failed to build; proceeding with existing packages in apps/dist"
+    }
+    EXE=tmt; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=tmt.exe;; esac
+    [ -x "$PROJECT_ROOT/tools/tmt/bin/$EXE" ] || bash "$PROJECT_ROOT/tools/tmt/build.sh"
+    TMT="$PROJECT_ROOT/tools/tmt/bin/$EXE"
+    if [ -x "$TMT" ]; then
+        mkdir -p "$PROJECT_ROOT/apps/dist"
+        for pkg_toml in "$PROJECT_ROOT"/apps/pkg/*.toml; do
+            [ "$(basename "$pkg_toml")" = "ospab-base.toml" ] && continue
+            "$TMT" pack "$pkg_toml" -o "$PROJECT_ROOT/apps/dist" >/dev/null 2>&1 || true
+        done
+    fi
+fi
 
 # --- Build kernel (custom target needs build-std; -A warnings avoids nightly ICE on bin crate) ---
 export RUSTFLAGS="${RUSTFLAGS:--A warnings}"
@@ -165,7 +193,7 @@ for tool in xorriso mcopy mkfs.vfat; do
 done
 echo "--- Creating hybrid ISO ---"
 KERNEL="$KERNEL_BIN" LOADER="$LOADER_EFI" BIOS="$BIOS_IMG" CFG="$PROJECT_ROOT/boot/ospab.cfg" \
-    bash "$PROJECT_ROOT/scripts/mkiso.sh" "$ISO_PATH"
+    ISO_PACKAGES="$ISO_PACKAGES" bash "$PROJECT_ROOT/scripts/mkiso.sh" "$ISO_PATH"
 
 echo ""
 echo "DONE. ISO: $ISO_PATH"

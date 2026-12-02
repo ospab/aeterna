@@ -28,12 +28,35 @@ wsl.exe -d Debian -e bash -lc 'cd /mnt/d/ospab-projects/ospab.os-v2 && ./build.s
 
 `build.sh` делает по порядку:
 
-1. Собирает программы ring 3 в `user/` без `RUSTFLAGS`, иначе они перебьют скрипт компоновщика.
-2. Собирает ядро для `x86_64-ospab.json`.
-3. Собирает UEFI-загрузчик ospab-boot в `boot/uefi` и BIOS-загрузчик в `boot/bios`
+1. Собирает библиотеку DOOM, если нет `target/doom/libdoom.a`.
+2. Собирает программы ring 3 в `user/` без `RUSTFLAGS`, иначе они перебьют скрипт компоновщика.
+3. Для ISO с пакетами (`ISO_PACKAGES` не пуст): собирает программы в `apps/` и упаковывает все
+   манифесты из `apps/pkg/` (кроме `ospab-base`) в `apps/dist/`. Пакет, который не удалось
+   упаковать, пропускается без сообщения.
+4. Собирает ядро для `x86_64-ospab.json`.
+5. Собирает UEFI-загрузчик ospab-boot в `boot/uefi` и BIOS-загрузчик в `boot/bios`
    (`scripts/bios-image.sh`).
-4. Собирает гибридный ISO через `scripts/mkiso.sh` (xorriso: El Torito для BIOS и UEFI, MBR и GPT
+6. Собирает гибридный ISO через `scripts/mkiso.sh` (xorriso: El Torito для BIOS и UEFI, MBR и GPT
    для USB-флешек) или образ диска через `tools/mkimage.rs`.
+
+## Пакеты на ISO
+
+`ISO_PACKAGES` — список имён файлов из `apps/dist/` через пробел. Установщик предлагает эти
+пакеты без сети.
+
+```bash
+ISO_PACKAGES="desktop-0.1.2.tmt testbox-0.2.0.tmt ostp-0.2.0.tmt" ./build.sh
+ISO_PACKAGES="" ./build.sh          # без пакетов
+```
+
+- На ISO помещается не более 13 пакетов: загрузчик берёт 16 модулей на пункт меню, 3 заняты.
+  Скрипт печатает предупреждение и пропускает остальные.
+- Имя, которого нет в `apps/dist/`, пропускается с предупреждением. Проверяйте имена после смены
+  версий: список по умолчанию в `build.sh` (`desktop-0.1.0.tmt testbox-0.1.0.tmt`) называет
+  старые версии, поэтому задавайте переменную.
+- Образ EFI внутри ISO должен быть меньше 31 МиБ, иначе `scripts/mkiso.sh` останавливается.
+- В образе диска (`./build.sh image`) пакетов нет.
+- Пакетам `c-examples` и `lua` сначала нужна библиотека C ([Программы на C](dev/c-programs.md)).
 
 ISO грузится на машинах с BIOS и с UEFI, с CD и с USB-флешки
 (`dd if=ospab-os-v2-N.iso of=/dev/sdX bs=4M`).
@@ -45,8 +68,12 @@ ISO грузится на машинах с BIOS и с UEFI, с CD и с USB-ф�
 
 ```
 # uname -a
-AETERNA ospab 1.1.0 #181 e8f4f4f+ 2026-10-09 x86_64 ospab.os
+ÆTERNA ospab 1.1.3 #195 e8f4f4f+ 2026-10-09 x86_64 ospab.os
 ```
+
+Версия — major.minor из `Cargo.toml` плюс номер сборки минус 192 (сборка 193 — это 1.1.1). Сборки
+до 192 включительно имеют версию 1.1.0. Сборка без номера — `1.1-dev`. Правило записано в
+`build.rs`.
 
 Переменные окружения:
 
@@ -65,6 +92,8 @@ AETERNA ospab 1.1.0 #181 e8f4f4f+ 2026-10-09 x86_64 ospab.os
 | ISO из готовых частей | `scripts/mkiso.sh [OUT.iso]` (в WSL/Linux; переменные `KERNEL`, `LOADER`, `BIOS`, `CFG`, `ISO_ROOT`) |
 | Программы для пакетов и репозиторий | `bash apps/build.sh [repo DIR]` или `.\apps\build.ps1 [-Repo DIR]` |
 | Хост-утилита tmt | `bash tools/tmt/build.sh` |
+| Библиотека C | `scripts/build-libc.sh`, проверка `scripts/check-libc.sh` (WSL/Linux) |
+| Пакет Lua | `scripts/build-lua.sh` |
 | Макеты графики (на хосте) | см. `gui/` |
 
 ## Автотест
@@ -83,8 +112,10 @@ AETERNA ospab 1.1.0 #181 e8f4f4f+ 2026-10-09 x86_64 ospab.os
 ## Самопроверка при загрузке
 
 Каждая загрузка выполняет проверки ring 3: переход туда и обратно, две задачи с блокирующими
-системными вызовами, проверку указателей, состояние AVX, ELF-программу и утечки кадров. Проверки
-IPC медленнее, они идут только с параметром командной строки ядра `selftest=ipc`.
+системными вызовами, проверку указателей, состояние AVX, ELF-программу, модель процессов
+(`user/proctest`: каналы, `spawn`, `wait`, `seed`) и утечки кадров. Остальные группы идут только
+с параметром командной строки ядра `selftest=ipc`, `selftest=mem`, `selftest=sched` или
+`selftest=all`.
 
 ## Советы
 

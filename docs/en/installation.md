@@ -4,13 +4,14 @@ Run `install` in the live system, or pick **ospab.os Installer** in the boot men
 is a full-screen wizard: Welcome → Disk → Options → Confirm → Install → Done. Esc goes back; Esc or
 `q` quits on any page before anything is written.
 
-The first page offers three modes. Press `L` on the first page to switch the installer between
+The first page offers four modes (the fourth is custom partitioning). Press `L` on the first page to switch the installer between
 English and Russian.
 
 A disk made by **Mode 1** boots on both BIOS and UEFI machines. **Mode 2** (alongside) needs UEFI:
 it is refused when the live system runs on BIOS, because it would have to replace the boot code in the
 MBR of the other systems. Both modes work from a live system started on UEFI. **Mode 3** (upgrade)
-works on both.
+works on both. For **Mode 4** the firmware modes depend on the layout you make
+([Mode 4](#mode-4-custom-partitioning-advanced)).
 
 ## Options
 
@@ -97,6 +98,54 @@ The firmware does not know about the new loader, so choose one of these:
   ```
   sudo efibootmgr -c -d /dev/sdX -p N -L ospab.os -l '\EFI\ospab\OSPABLDR.EFI'
   ```
+
+## Mode 4: custom partitioning (advanced)
+
+For layouts the other modes do not offer. After the disk and the option pages (without the Disk
+layout page) a partition editor shows the GPT of the disk: partitions, free gaps (as rows),
+a bar diagram and the problems found. Nothing is written on these pages.
+
+Disks: a GPT disk is edited. A disk with no partition table gets a new GPT after you press `G`.
+A disk with an MBR table is shown read-only with an explanation; convert it with gdisk elsewhere or
+use mode 1.
+
+| Key | Action |
+|---|---|
+| `N` | new partition in the selected free row: type (EFI System, AETERNA data, BIOS boot, Linux filesystem, swap, LVM, /home, Microsoft basic data), size (`512M`, `2G`, `1.5G`, `all`) |
+| `D` | delete the selected partition after a warning that lists what it contains (NTFS/BitLocker, ext, Btrfs, XFS, an ESP) |
+| `E` | use the selected EFI System partition as the ESP |
+| `F` | toggle "format" for an existing ESP (a new ESP is always formatted) |
+| `A` | use the selected partition as the AETERNA partition; an existing one is retyped and its first 8 MiB are overwritten |
+| `B` | add a BIOS boot partition (LBA 34..2047 or 1 MiB aligned) and install the BIOS loader; again to switch it off |
+| `G` | create a GPT on a disk without a table |
+| `U` | undo all edits |
+
+Rules:
+
+- Partitions start on 1 MiB boundaries and sizes are rounded down to MiB (a BIOS boot partition may
+  use LBA 34..2047). Overlaps cannot happen.
+- ESP: 64 MiB or more when formatted. An existing FAT32 ESP can be **kept**: the files go to
+  `\EFI\ospab` as in mode 2 (UEFI only, see "Booting the system installed alongside"). A **formatted**
+  ESP gets `\EFI\BOOT\BOOTX64.EFI` and `\boot` as in mode 1 and can boot on BIOS too.
+- AETERNA: 64 MiB or more, GPT type Linux filesystem with the name `AETERNA`. The kernel uses the
+  first partition with that name, so a second one is an error. The first sectors of the volume area
+  are cleared, so a partition that replaces an older one does not mount stale data.
+- BIOS loader: needs a BIOS boot partition and a formatted ESP. It replaces the MBR boot code; if the
+  disk has other boot code the editor warns that other BIOS loaders stop booting. Without it the disk
+  boots in UEFI mode only (a warning says so).
+- Warnings (not errors) appear for deleted or overwritten partitions that look like another system
+  and for an ESP whose `\EFI` folders (Microsoft, ubuntu, ...) are erased by formatting.
+
+Enter opens the review page. It lists every operation in order with its sectors: the ESP format and
+files, the AETERNA identity record and saved layer, the BIOS stage 2, each deleted, created or retyped
+entry, and the GPT sectors; then the settings. You confirm by typing `yes`.
+
+Writing order: ESP data, ESP metadata, AETERNA, BIOS stage 2, the GPT (backup first), the MBR last.
+Every write is checked against the planned ranges. The GPT is re-read first and the install stops if it
+changed after the review. Verification reads back the GPT (both CRCs), that unchanged entries are
+identical, the planned entries, the ESP metadata and files, the BIOS code, the identity record and
+that the kernel finds the persistence area. Deleting only removes the table entry, the data stays
+until something overwrites it. The install log goes to `/var/log/install.log`.
 
 ## Mode 3: upgrade an existing installation
 

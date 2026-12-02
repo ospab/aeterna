@@ -220,7 +220,7 @@ fn alloc_map_buffer() -> RawMap {
     let mut size = 0usize;
     let (mut key, mut dsize, mut ver) = (0usize, 0usize, 0u32);
     unsafe { (bs().get_memory_map)(&mut size, ptr::null_mut(), &mut key, &mut dsize, &mut ver) };
-    let bytes = size as u64 + 64 * dsize.max(48) as u64;
+    let bytes = size as u64 + 128 * dsize.max(48) as u64 + 4 * PAGE;
     let pages = ((bytes + PAGE - 1) / PAGE) as usize;
     RawMap { buf: alloc_pages(pages, LOADER_DATA), buf_pages: pages, size: 0, desc_size: dsize.max(48), key: 0 }
 }
@@ -408,10 +408,31 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
         fail("firmware runs with 5-level paging, not supported yet");
     }
 
+    println!(
+        "Boot handoff: pml4 {:#x}, stack {:#x}, info {:#x}, memmap buffer {:#x} ({} bytes)",
+        pt.pml4, stack_phys + KERNEL_STACK, info_phys, map.buf, map.size
+    );
     println!("Kernel entry {:#x}, phys base {:#x}, HHDM up to {} GiB", kernel.entry, kernel.phys_base, top / GIB);
     println!("Exiting boot services...");
 
-    // ExitBootServices: the map key must be fresh; retry once if it went stale.
+    // This marker must be written while the firmware page tables are still active.
+    // After ExitBootServices the physical framebuffer address is not necessarily
+    // identity-mapped; the kernel maps it through the HHDM after the handoff.
+    if fb.phys_addr != 0 && fb.bpp == 32 {
+        println!("Handoff marker: drawing pre-exit framebuffer bar");
+        for y in 0..6u64 {
+            for x in 0..fb.width.min(320) {
+                unsafe { ptr::write_volatile((fb.phys_addr + y * fb.pitch + x * 4) as *mut u32, 0x0000C000) };
+            }
+        }
+    } else {
+        println!("Handoff marker: framebuffer bar unavailable");
+    }
+
+    // ExitBootServices: the map key must be fresh; retry if it went stale.
+    // UEFI spec requirement: do NOT call any UEFI Boot Services functions (including
+    // println / OutputString) between GetMemoryMap and ExitBootServices, as doing so
+    // alters the memory map and invalidates the map key.
     let mut tries = 0;
     loop {
         if is_error(get_map(&mut map)) {
@@ -427,15 +448,18 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
         }
     }
     console::boot_services_done();
+    println!("Post-exit: firmware services disabled");
 
     let regions = unsafe { core::slice::from_raw_parts_mut(regions_phys as *mut MemoryRegion, MAX_REGIONS) };
     info.memmap_count = convert_map(&map, &fb, regions) as u64;
+    println!("Post-exit: converted {} memory regions", info.memmap_count);
+    println!("Post-exit: switching to kernel page tables {:#x}", pt.pml4);
 
-    // No console after ExitBootServices: a green bar at the top of the screen tells
-    // whoever is looking that the loader got this far and is about to enter the kernel.
+    // No console after ExitBootServices: widen the green bar to confirm we
+    // successfully exited boot services and are entering the kernel.
     if fb.phys_addr != 0 && fb.bpp == 32 {
         for y in 0..6u64 {
-            for x in 0..fb.width.min(320) {
+            for x in 0..fb.width.min(640) {
                 unsafe { ptr::write_volatile((fb.phys_addr + y * fb.pitch + x * 4) as *mut u32, 0x0000C000) };
             }
         }

@@ -1,11 +1,12 @@
 # Graphical session: architecture
 
 The GUI is the crate `gui/` (`oos-ui`, `no_std` + `alloc`). Everything is drawn in software
-into ARGB8888 surfaces. There is no GPU path. The kernel only copies finished pixels to the
-framebuffer.
+into ARGB8888 surfaces. There is no GPU path.
 
-Start it with the `desktop` command, or boot with the kernel parameter `session=desktop`.
-Log out (launcher menu) returns to the console.
+The desktop is the ring-3 package `desktop` (`apps/desktop`, version 0.1.2). Install it with
+`tomato install desktop` and run `desktop`. With the kernel parameter `session=desktop` the
+console starts `/usr/bin/desktop` if it is installed. Log out (launcher menu) returns to the
+console.
 
 ## Layers
 
@@ -18,14 +19,15 @@ Log out (launcher menu) returns to the console.
 | Application API | `app` | `Application`, `Ctx`, `WindowSpec`, dialogs, timers, clipboard, `Platform` |
 | Window | `window` | Client-side window: surface, title bar, chrome buttons, protocol glue |
 | Protocol | `proto` | Messages between apps and the window manager |
-| Window manager | `desktop`, `session` | Compositor, stacking, focus, top bar, dock, launcher, Alt+Tab |
+| Window manager | `desktop`, `session` | Compositor, stacking, focus, taskbar, launcher, flyouts, Alt+Tab |
 
 The split that matters: apps use only `app` and the widget types it re-exports. The window
 manager (`desktop`) and the session loop never appear in app code.
 
 ## Processes today
 
-One kernel thread runs everything (`src/userspace/axon/desktop/`):
+One ring-3 process runs everything: the window manager and all applications
+(`apps/desktop/src/`). It owns the screen (`screen_acquire`), the raw keyboard and the mouse.
 
 ```
 keyboard / mouse ──> Session::input ──> Desktop (WM) ──ToClient──> Bus
@@ -46,9 +48,13 @@ Per frame (`Session::frame`):
 3. Timers and `Application::tick` run; every window repaints its damaged rectangles and sends
    `ToServer::Damage`.
 4. The window manager applies the requests, composites only the damaged screen rectangles and
-   returns them; the kernel copies those rectangles to the framebuffer.
+   returns them; the program copies those rectangles to the framebuffer and calls
+   `screen_flush_rect`.
 
-If nothing changed, the frame costs almost nothing and the loop executes `hlt`.
+At most one frame per 1/60 s is drawn. When nothing moves, the loop sleeps for one timer tick.
+
+The terminal window is not `plum`. It knows a few built-in commands: `help`, `clear`, `echo`,
+`pwd`, `uname`, `uptime`, `date`, `ls`, `cat`, `ostp`, `sysmon`, `tomato`.
 
 ## Window-manager protocol (`gui/src/proto.rs`)
 
@@ -82,35 +88,74 @@ Rules that hold for every transport:
 * The title bar is drawn by the client (`window.rs`), so the look of a window never depends on
   the server. The server draws the shadow, the border-less compositing and the shell chrome.
 
-The in-kernel transport is `proto::Bus` (two queues) and `SharedSurface` is
+The transport today is inside one process: `proto::Bus` (two queues), and `SharedSurface` is
 `Rc<RefCell<Surface>>`.
 
-## Window manager
+## Window manager (Endless Spatial Desktop)
 
-Implemented in `gui/src/desktop.rs`.
+Implemented in `gui/src/desktop.rs`. The environment is designed around an **infinite 2D canvas** (Endless Desktop), where the screen acts as a moving camera over the world space of windows:
 
 | Feature | Behaviour |
 |---|---|
-| Move | Drag the title bar. Double click zooms |
+| **Aet** key (`Æ`, Meta / Win) | The system modifier key. Short tap opens/closes the application launcher menu |
+| **Aet + Space** | Zoom out to see the whole desk; in that view the arrows pick a window, and Aet + Space or Enter goes back into it |
+| **Aet + Arrow keys** | Move to the nearest window in that direction; the camera follows |
+| Hold an arrow while opening an app | The new window opens on that side of the focused one (default: to the right). Windows never overlap: if the place is taken, it moves further in that direction |
+| **Aet + Ctrl + Up / Down** | Make the focused window fill the view / restore its size |
+| **Aet + Ctrl + Left / Right** | Fit the focused window to the left / right half of the view |
+| **Aet + Home** | Smoothly recenters camera on canvas origin |
+| **Aet + D** | Show / Hide desktop (minimize all windows) |
+| **Aet + Q** / **Alt + F4** | Close focused window |
+| **Aet + Tab** | Switcher overlay: cycle through running windows |
+| **Aet + 1..9** | Focus or launch Dock applications |
+| **Aet + S** / **Aet + C** | Quick-open Settings / Calendar |
+| **Aet + T** / **Aet + E** / **Aet + B** (or **W**) | Open Terminal / Files / Surf |
+| **Aet + A** | Quick settings |
+| **Aet + O** | Same as Aet + Space |
+| **Mouse Wheel on Canvas** | Smoothly zoom canvas in and out |
+| Hold `Aet` + Left drag | Move window anywhere on the infinite canvas |
+| Spatial Radar (Minimap) | Bottom-right card: bird's-eye map of all open windows and the active camera viewport |
+
+## Application Standard: GUI and CLI Versions
+
+In ospab.os, any package can provide a CLI binary, a GUI version (`oos-ui` application), or both:
+
+1. **Standard App Structure (`apps/<name>/`)**:
+   - `Cargo.toml`: provides a `[lib]` (implementing `oos_ui::app::Application`) and `[[bin]]` (`main.rs`, host/CLI).
+   - `src/lib.rs`: GUI version using `oos_ui::app` API.
+   - `src/main.rs`: CLI entry point or Ring-3 host.
+   - `apps/pkg/<name>.toml`: package manifest with `gui = true` or `dest = "/usr/share/applications/<name>.desktop"`.
+2. **Tomato Software Store (`tomato-gui`)**:
+   - Queries real installed package records (`/var/lib/tomato/local/`) and synced repository indices (`/var/lib/tomato/sync/index`).
+   - By default filters to display **only packages that have a GUI version**.
+   - Includes filter tabs for "GUI Apps" (default), "All Packages", and "Installed", with live search and package details.
+3. **System Monitor (`sysmon`)**:
+   - Available in both versions:
+     - CLI: `sysmon`.
+     - GUI: System Monitor in the desktop launcher ([sysmon](sysmon.md)). One CPU is shown;
+     there is no SMP.
+   - Text flags: `--once` and `-h`.
+4. **Themes & Customization**:
+   - Base themes: Dark Nordic Obsidian (default), Paper Light, Cyberpunk Neon.
+   - Accent palette: Cyan (`#00D2FF`), Electric Purple (`#A855F7`), Emerald (`#10B981`), Amber Gold (`#F59E0B`), Coral Crimson (`#EF4444`).
+   - Dynamic real-time switching without rebooting via Settings > Appearance.
+| Procedural Dot Grid | Background dot matrix with camera motion parallax for tactile spatial orientation |
+| Single-layer placement | New windows are automatically allocated dedicated slots without overlapping |
+| Move | Drag the title bar (moves window in world coordinates) |
 | Resize | Drag any edge or corner (cursor changes); minimum size from `WindowSpec` |
 | Minimize / zoom / close | The three round controls on the left of the title bar |
 | Focus and raise | Click, dock icon, or `Activate` |
 | Alt+Tab | Switcher overlay; hold Alt, press Tab to cycle (Shift reverses), release to switch, Esc cancels |
 | Alt+F4 | Sends `CloseRequested` to the focused window |
-| Meta (Windows key) | Opens the launcher menu |
-| Top bar | Launcher button, focused app name, network and OSTP state, volume, clock |
-| Dock | One icon per pinned app; a dot marks a running app; click raises or launches |
-| Redraw | Damage rectangles only: window moves and repaints add the old and new areas |
+| Taskbar (bottom) | Start button with the `Æ` icon, search, task view, window tabs, system tray and clock |
+| Pinned applications | Terminal, Files, Text Editor, Surf, Tomato Store, System Monitor, Settings; click raises or launches |
+| Redraw | Damage rectangles only: windows outside the camera viewport are culled at zero CPU cost |
 
 ### Display changes
 
-The session reads `display::generation()` every frame (`drivers/gpu/display.rs`). When it changes
-(Settings > Display, `display` in a terminal window, VMware autofit) the desktop takes the new
-framebuffer (size, pitch), recreates the back buffer and calls `Desktop::resize_screen`: windows
-larger than the work area shrink, all windows are moved back on screen, maximized windows follow
-the work area, and the top bar and dock are laid out for the new width. Apps receive a normal
-`Configure` message. On logout the console is restored from its saved pixels, or redrawn from the
-text shadow if the mode changed meanwhile.
+The program takes the framebuffer size once, when it starts. It does not follow a change of the
+display mode while it runs. Set the mode in the console (`display`) before you start the
+desktop. On exit the kernel redraws the console.
 
 ### Scale
 
@@ -119,12 +164,11 @@ next step: it needs the theme metrics, the type scale, and the pixel constants i
 through one factor. Until then, at 2560 px and wider the console font is doubled
 (`display scale`), while the desktop stays at 1x.
 
-The clock uses the time zone from `/etc/timezone` (`UTC+3`, `UTC-5`, `UTC+5:30`).
-
 ## Frame cost
 
-Software rendering with damage tracking. The session prints its timings on logout (and to the
-serial port). Measured in QEMU TCG without KVM (a slow emulated CPU), 1280x800, five windows:
+Software rendering with damage tracking. The numbers below were measured with the earlier
+in-kernel version of the desktop and have not been repeated for the ring-3 package. QEMU TCG
+without KVM (a slow emulated CPU), 1280x800, five windows:
 
 | Measure | Value |
 |---|---|
@@ -137,26 +181,24 @@ serial port). Measured in QEMU TCG without KVM (a slow emulated CPU), 1280x800, 
 On the host (native, `gui/examples/mockups.rs`) the first frame takes 3.2 ms and a full
 recomposite 1.7 ms. Real hardware has not been measured.
 
-## Moving the compositor to ring 3
+## One process per application
 
-Nothing in `oos-ui` needs the kernel. The pieces that change:
+The compositor runs in ring 3 already. The next step is a process for each application. The
+pieces that change:
 
-| Today | In ring 3 |
+| Today | With separate processes |
 |---|---|
 | `Bus` queues | One IPC channel per client plus the server's listening channel (`user/liboos/src/ipc.rs`). Messages are serialised: they are small enums plus a rectangle list |
 | `SharedSurface = Rc<RefCell<Surface>>` | A shared-memory region handle (`user/liboos/src/mem.rs`). The client maps it read-write, the server maps a read-only duplicate. `Create` carries the handle |
 | `Session::pump` calls `AppHost` in turn | The server waits on its channels; each client process runs its own `AppHost` loop and blocks on its channel |
-| `Platform` forwards to the VFS | `Platform` is implemented with liboos system calls (file I/O, spawn) |
-| Keyboard and mouse read in the kernel loop | A ring-3 input driver (I/O ports and IRQ handles already exist) forwards events to the server |
-| Framebuffer copy in `Fb::present` | The server maps the framebuffer as a memory region with the MMIO resource |
 
 The client side is already separate: `AppHost` produces only `ToServer` messages and consumes
-only `ToClient` messages. A ring-3 `AppHost` replaces the in-process `Bus` with a channel, and
-nothing else in the app changes. `apps/hello-gui` builds for `x86_64-unknown-oos` today and runs
+only `ToClient` messages. An `AppHost` in its own process replaces the in-process `Bus` with a
+channel, and nothing else in the app changes. `apps/hello-gui` builds for `x86_64-unknown-oos` today and runs
 its app against an in-process session; it is the template for this move.
 
-Open work: message encoding, the surface handle in `Create`, an input driver, and a client
-library entry (`oos_ui::run(app)`) that connects to the server.
+Open work: message encoding, the surface handle in `Create`, a way to connect two programs
+with a channel, and a client library entry (`oos_ui::run(app)`) that connects to the server.
 
 ## Build and test
 
@@ -165,6 +207,6 @@ library entry (`oos_ui::run(app)`) that connects to the server.
 | Host check of the toolkit | `cargo check --manifest-path gui/Cargo.toml --features std --examples` (run from outside the repository root, or the kernel's `.cargo/config.toml` forces `build-std`) |
 | Refresh PNG mockups | `cargo run --manifest-path gui/Cargo.toml --features std --example mockups` (writes `gui/mockups/*.png`) |
 | Build for ring 3 | `cd apps && cargo +nightly build --release -p hello-gui` |
-| Kernel with desktop | `./build.sh kernel` |
+| Desktop package | `apps\build.ps1 -Only desktop` or `bash apps/build.sh` |
 
-Mockups are rendered by the same session, window manager and widgets as the kernel desktop.
+Mockups are rendered by the same session, window manager and widgets as the desktop.

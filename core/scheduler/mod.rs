@@ -136,11 +136,15 @@ pub struct TaskControlBlock {
     pub fds: crate::core::fd::FdTable,
     /// The address space was created for this task (not the kernel's): free it on reaping.
     pub own_cr3: bool,
+    /// IA32_FS_BASE of a ring-3 task (thread pointer of the C library); loaded on switch-in.
+    pub fs_base: u64,
     /// CPU the task is restricted to (`ANY_CPU` = none).
     pub affinity: u8,
     /// The task was created with interrupts off by a CPU that still has to finish setting it up
     /// (handles): it is pinned to that CPU until its first dispatch, then `affinity` is lifted.
     pub pin_until_run: bool,
+    /// `wake` found the task awake: the next `park` returns at once (no lost wake-up on SMP).
+    pub wake_pending: bool,
     /// CPU that is running the task, or is still leaving its kernel stack (`NO_CPU` = none).
     pub on_cpu: u8,
     /// CPU the task ran on last (for ps / statistics).
@@ -272,15 +276,29 @@ fn new_tcb(name: &str, priority: Priority) -> TaskControlBlock {
         io_bitmap: alloc::vec::Vec::new(),
         fds: crate::core::fd::FdTable::new(),
         own_cr3: false,
+        fs_base: 0,
         affinity: ANY_CPU,
         pin_until_run: false,
+        wake_pending: false,
         on_cpu: NO_CPU,
         last_cpu: 0,
     }
 }
 
+/// Set the FS base of the current task and load it now (syscall 380).
+pub fn set_current_fs_base(addr: u64) {
+    if let Some(t) = SCHED.lock().cur() {
+        t.fs_base = addr;
+    }
+    // SAFETY: IA32_FS_BASE (0xC0000100) takes a canonical address; the caller checked it.
+    unsafe {
+        core::arch::asm!("wrmsr", in("ecx") 0xC000_0100u32, in("eax") addr as u32,
+            in("edx") (addr >> 32) as u32, options(nomem, nostack, preserves_flags));
+    }
+}
+
 pub fn init() {
-    let mut idle = new_tcb("idle", Priority::Idle);
+    let mut idle = new_tcb("idle", Priority::Normal);
     idle.state = TaskState::Running;
     idle.cr3 = current_cr3();
     idle.capabilities = alloc::vec![Capability::Serial, Capability::System];
@@ -442,6 +460,22 @@ pub fn spawn_user_task(
     user_stack: u64,
     capabilities: alloc::vec::Vec<Capability>,
 ) -> Option<TaskId> {
+    spawn_user_task_fds(name, priority, cr3, entry, user_stack, capabilities,
+        crate::core::fd::FdTable::with_console())
+}
+
+/// Like [`spawn_user_task`], and the new task starts with the descriptor table `fds`
+/// (installed before the task becomes visible to the timer interrupt). Process model
+/// (core/proc.rs, core/fd.rs).
+pub fn spawn_user_task_fds(
+    name: &str,
+    priority: Priority,
+    cr3: u64,
+    entry: u64,
+    user_stack: u64,
+    capabilities: alloc::vec::Vec<Capability>,
+    fds: crate::core::fd::FdTable,
+) -> Option<TaskId> {
     use crate::arch::x86_64::gdt_simple;
     if !is_initialized() {
         return None;
@@ -466,6 +500,7 @@ pub fn spawn_user_task(
     tcb.capabilities = capabilities;
     tcb.kstack_phys = kstack_phys;
     tcb.kstack_top = kstack_top;
+    tcb.fds = fds;
     // A caller that spawns with interrupts off is still setting the task up (handles): no other
     // CPU may start it yet. Pin it to this CPU until it is dispatched for the first time; this
     // CPU cannot run the scheduler before it enables interrupts again.
@@ -502,6 +537,32 @@ pub fn spawn_user_task(
             None
         }
     }
+}
+
+/// (busy, idle) timer ticks of all CPUs since the scheduler started, for /proc/stat.
+/// Local APIC ticks, 1 kHz per CPU (the boot task counts as idle).
+pub fn cpu_ticks_total() -> (u64, u64) {
+    let (mut busy, mut idle) = (0u64, 0u64);
+    for c in 0..MAX_CPUS {
+        let p = percpu::cpu(c);
+        busy += p.busy_ticks.load(Ordering::Relaxed);
+        idle += p.idle_ticks.load(Ordering::Relaxed);
+    }
+    (busy, idle)
+}
+
+/// Signal a ring-3 process on behalf of another ring-3 process (syscall 300).
+/// Kernel threads (no kernel stack of their own) and pid 0/1 are refused.
+/// Returns 0 on success, -1 for a protected or unknown pid.
+pub fn signal_user_pid(pid: TaskId, signal: u32) -> i64 {
+    if pid <= 1 {
+        return -1;
+    }
+    let is_user = {
+        let mut s = SCHED.lock();
+        s.find(pid).map_or(false, |t| t.kstack_phys != 0)
+    };
+    if is_user && signal_pid(pid, signal) { 0 } else { -1 }
 }
 
 pub fn has_capability(cap: Capability) -> bool {
@@ -688,8 +749,10 @@ pub fn signal_thread(slot: usize, signal: u32) {
     }
 }
 
+/// Send `signal` to `pid`. PID 0 is the boot/idle task that runs the console: killing it
+/// is allowed here (the shell's `kill 0`), PID 1 stays protected.
 pub fn signal_pid(pid: TaskId, signal: u32) -> bool {
-    if pid <= 1 {
+    if pid == 1 {
         return false;
     }
     let mut s = SCHED.lock();
@@ -724,7 +787,11 @@ fn take_dead_task() -> Option<TaskControlBlock> {
 /// OBJ and HEAP). Safe because the task is off the table and was not the running one: its
 /// kernel stack and address space are not in use.
 fn teardown(t: TaskControlBlock) {
-    let TaskControlBlock { pid, kstack_phys, cr3, own_cr3, handles, ipc_wait, .. } = t;
+    let TaskControlBlock { pid, kstack_phys, cr3, own_cr3, handles, ipc_wait, fds, .. } = t;
+    // Close the descriptors first (pipe ends wake their peers), then tell the process table.
+    // Never under SCHED: closing a pipe end takes it (this runs on the boot CPU, lock-free).
+    drop(fds);
+    crate::core::proc::task_reaped(pid);
     if kstack_phys != 0 {
         crate::mm::physical::free_frames(kstack_phys, KSTACK_FRAMES);
     }
@@ -863,6 +930,12 @@ pub fn park(deadline: u64) {
     {
         let mut s = SCHED.lock();
         if let Some(t) = s.cur() {
+            // A wake-up that arrived since the caller last looked at its condition (another CPU
+            // can run between the caller's unlock and this point): do not sleep through it.
+            if t.wake_pending {
+                t.wake_pending = false;
+                return;
+            }
             t.state = TaskState::Waiting;
             t.wake_at = deadline;
         }
@@ -891,6 +964,9 @@ pub fn wake(pid: TaskId) {
                 t.state = TaskState::Ready;
                 t.wake_at = 0;
                 kick = Some(t.affinity);
+            } else if t.state != TaskState::Dead {
+                // Not asleep yet (on its way into `park` on another CPU): remember the wake-up.
+                t.wake_pending = true;
             }
         }
     }
@@ -1130,6 +1206,11 @@ fn pass(saved_state: *mut u8, fx_area: *mut u8, tick: bool) {
             crate::core::syscall::set_kernel_stack(next.kstack_top);
             // Ring-3 task: its own I/O permissions (none for most tasks).
             crate::arch::x86_64::gdt_simple::load_io_bitmap(next.pid, &next.io_bitmap, false);
+            // SAFETY: fs_base is 0 or a user address set by syscall 380.
+            unsafe {
+                core::arch::asm!("wrmsr", in("ecx") 0xC000_0100u32, in("eax") next.fs_base as u32,
+                    in("edx") (next.fs_base >> 32) as u32, options(nomem, nostack, preserves_flags));
+            }
         }
 
         if fx_area.is_null() {

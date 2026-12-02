@@ -27,12 +27,36 @@ wsl.exe -d Debian -e bash -lc 'cd /mnt/d/ospab-projects/ospab.os-v2 && ./build.s
 
 `build.sh` does this, in order:
 
-1. Builds the ring-3 programs in `user/`, without `RUSTFLAGS`, which would override their linker script.
-2. Builds the kernel for `x86_64-ospab.json`.
-3. Builds the ospab-boot UEFI loader in `boot/uefi` and the BIOS loader in `boot/bios`
+1. Builds the DOOM library if `target/doom/libdoom.a` is missing.
+2. Builds the ring-3 programs in `user/`, without `RUSTFLAGS`, which would override their linker script.
+3. For an ISO with packages (`ISO_PACKAGES` not empty): builds the programs in `apps/` and packs
+   every manifest in `apps/pkg/` (except `ospab-base`) into `apps/dist/`. A package that cannot
+   be packed is skipped without a message.
+4. Builds the kernel for `x86_64-ospab.json`.
+5. Builds the ospab-boot UEFI loader in `boot/uefi` and the BIOS loader in `boot/bios`
    (`scripts/bios-image.sh`).
-4. Assembles the hybrid ISO with `scripts/mkiso.sh` (xorriso: El Torito for BIOS and UEFI, MBR and
+6. Assembles the hybrid ISO with `scripts/mkiso.sh` (xorriso: El Torito for BIOS and UEFI, MBR and
    GPT for USB sticks), or the disk image with `tools/mkimage.rs`.
+
+## Packages on the ISO
+
+`ISO_PACKAGES` is a space-separated list of file names from `apps/dist/`. The installer offers
+these packages without a network.
+
+```bash
+ISO_PACKAGES="desktop-0.1.2.tmt testbox-0.2.0.tmt ostp-0.2.0.tmt" ./build.sh
+ISO_PACKAGES="" ./build.sh          # no packages
+```
+
+- An ISO holds at most 13 packages: the loader takes 16 modules per entry and 3 are used. The
+  script prints a warning and skips the rest.
+- A name that is not in `apps/dist/` is skipped with a warning. Check the names after a version
+  change: the default list in `build.sh` (`desktop-0.1.0.tmt testbox-0.1.0.tmt`) names old
+  versions, so set the variable.
+- The EFI image inside the ISO must stay under 31 MiB; `scripts/mkiso.sh` stops otherwise.
+- The disk image (`./build.sh image`) contains no packages.
+- The packages `c-examples` and `lua` need the C library first
+  ([C programs](dev/c-programs.md)).
 
 The ISO boots on BIOS and UEFI machines, from a CD and from a USB stick
 (`dd if=ospab-os-v2-N.iso of=/dev/sdX bs=4M`).
@@ -44,8 +68,11 @@ kernel together with the short git commit (a `+` means uncommitted changes) and 
 
 ```
 # uname -a
-AETERNA ospab 1.1.0 #181 e8f4f4f+ 2026-10-09 x86_64 ospab.os
+ÆTERNA ospab 1.1.3 #195 e8f4f4f+ 2026-10-09 x86_64 ospab.os
 ```
+
+The version is major.minor from `Cargo.toml` plus the build number minus 192 (build 193 is
+1.1.1). Builds up to 192 are 1.1.0. An unnumbered build is `1.1-dev`. The rule is in `build.rs`.
 
 Environment overrides:
 
@@ -64,6 +91,8 @@ Environment overrides:
 | ISO from built parts | `scripts/mkiso.sh [OUT.iso]` (in WSL/Linux; env `KERNEL`, `LOADER`, `BIOS`, `CFG`, `ISO_ROOT`) |
 | Packaged programs and repository | `bash apps/build.sh [repo DIR]` or `.\apps\build.ps1 [-Repo DIR]` |
 | tmt host tool | `bash tools/tmt/build.sh` |
+| C library | `scripts/build-libc.sh`, check with `scripts/check-libc.sh` (WSL/Linux) |
+| Lua package | `scripts/build-lua.sh` |
 | GUI mockups (host) | see `gui/` |
 
 ## Smoke test
@@ -82,8 +111,9 @@ Parameters: `-Iso`, `-Firmware bios|uefi`, `-Disk none|ide|ahci|nvme`,
 ## Boot-time self-test
 
 Every boot runs ring-3 checks: a process round trip, two tasks with blocking system calls,
-user-pointer validation, AVX state, an ELF program and frame leaks. The IPC checks are slower and
-run only with the kernel command line option `selftest=ipc`.
+user-pointer validation, AVX state, an ELF program, the process model (`user/proctest`: pipes,
+`spawn`, `wait`, `seed`) and frame leaks. Other groups run only with the kernel command line
+option `selftest=ipc`, `selftest=mem`, `selftest=sched` or `selftest=all`.
 
 ## Tips
 

@@ -4,8 +4,9 @@ A driver can be a package. It runs as an ordinary ring 3 process, gets exactly o
 function, and is started by the device manager when the package is installed. Adding a driver
 does not need a kernel rebuild.
 
-State today: the mechanism works and the first driver, `drv-e1000`, is ported. The other
-drivers are still in the kernel. The network stack also stays in the kernel; a ring 3 NIC driver
+State today: the mechanism works and two network drivers are packages, `drv-e1000` and
+`drv-rtl8139` (`apps/drivers/`, shared ring code in `apps/drivers/common`). The other
+drivers are in the kernel. The network stack also stays in the kernel; a ring 3 NIC driver
 feeds it through a shared packet ring.
 
 ## The parts

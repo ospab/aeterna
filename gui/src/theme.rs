@@ -176,6 +176,118 @@ pub const DARK: Theme = Theme {
     metrics: Metrics { control_h: 28, row_h: 30, titlebar_h: 38, topbar_h: 30, scrollbar_w: 10, focus_ring_w: 2 },
 };
 
+pub const LIGHT: Theme = Theme {
+    color: Palette {
+        bg0: Color::hex(0xE5E8EC),
+        bg1: Color::hex(0xEFF1F4),
+        surface: Color::hex(0xF8F9FA),
+        elevated: Color::hex(0xFFFFFF),
+        field: Color::hex(0xFFFFFF),
+        control: Color::hex(0xE2E5E9),
+        control_hover: Color::hex(0xD8DCE1),
+        control_pressed: Color::hex(0xCCD0D7),
+        hairline: Color::rgba(0, 0, 0, 24),
+        hairline_strong: Color::rgba(0, 0, 0, 48),
+        hover: Color::rgba(0, 0, 0, 14),
+        selected_inactive: Color::rgba(0, 0, 0, 20),
+        text: Color::hex(0x181A1F),
+        text_secondary: Color::hex(0x5A606A),
+        text_disabled: Color::hex(0x8E95A0),
+        text_on_accent: Color::hex(0xFFFFFF),
+        accent: Color::hex(0x1F6FEB),
+        accent_hover: Color::hex(0x388BFD),
+        accent_pressed: Color::hex(0x1158C7),
+        accent_text: Color::hex(0x0969DA),
+        accent_wash: Color::rgba(0x1F, 0x6F, 0xEB, 40),
+        focus_ring: Color::rgba(0x1F, 0x6F, 0xEB, 140),
+        danger: Color::hex(0xCF222E),
+        danger_text: Color::hex(0xCF222E),
+        success: Color::hex(0x1A7F37),
+        warning: Color::hex(0x9A6700),
+        shadow: Color::rgba(0, 0, 0, 40),
+    },
+    radius: Radii { sm: 4, md: 6, lg: 10, window: 10 },
+    space: Spacing { xxs: 2, xs: 4, sm: 8, md: 12, lg: 16, xl: 24, xxl: 32 },
+    text: TypeScale {
+        caption: TypeStyle { font: UI, size: 11, line: 14 },
+        small: TypeStyle { font: UI, size: 12, line: 16 },
+        body: TypeStyle { font: UI, size: 13, line: 18 },
+        body_strong: TypeStyle { font: UI_SEMIBOLD, size: 13, line: 18 },
+        title: TypeStyle { font: UI_SEMIBOLD, size: 15, line: 20 },
+        headline: TypeStyle { font: UI_SEMIBOLD, size: 20, line: 26 },
+        mono: TypeStyle { font: MONO, size: 13, line: 19 },
+    },
+    motion: Motion { fast: 90, normal: 160, slow: 240, caret_blink: 530 },
+    metrics: Metrics { control_h: 28, row_h: 30, titlebar_h: 38, topbar_h: 30, scrollbar_w: 10, focus_ring_w: 2 },
+};
+
+pub const CYBERPUNK: Theme = Theme {
+    color: Palette {
+        bg0: Color::hex(0x05050A),
+        bg1: Color::hex(0x0B0C14),
+        surface: Color::hex(0x121422),
+        elevated: Color::hex(0x191B2E),
+        field: Color::hex(0x080912),
+        control: Color::hex(0x1F2238),
+        control_hover: Color::hex(0x2B2F4E),
+        control_pressed: Color::hex(0x17192A),
+        hairline: Color::rgba(0x00, 0xF0, 0xFF, 40),
+        hairline_strong: Color::rgba(0x00, 0xF0, 0xFF, 90),
+        hover: Color::rgba(0x00, 0xF0, 0xFF, 20),
+        selected_inactive: Color::rgba(0x00, 0xF0, 0xFF, 35),
+        text: Color::hex(0xEEF2FF),
+        text_secondary: Color::hex(0x8B95B5),
+        text_disabled: Color::hex(0x4C5470),
+        text_on_accent: Color::hex(0x05050A),
+        accent: Color::hex(0x00D2FF),
+        accent_hover: Color::hex(0x42DEFF),
+        accent_pressed: Color::hex(0x00B5DC),
+        accent_text: Color::hex(0x42DEFF),
+        accent_wash: Color::rgba(0x00, 0xD2, 0xFF, 60),
+        focus_ring: Color::rgba(0x00, 0xD2, 0xFF, 180),
+        danger: Color::hex(0xFF2A6D),
+        danger_text: Color::hex(0xFF5E91),
+        success: Color::hex(0x05FFA1),
+        warning: Color::hex(0xFFE600),
+        shadow: Color::black_a(180),
+    },
+    radius: Radii { sm: 4, md: 6, lg: 10, window: 10 },
+    space: Spacing { xxs: 2, xs: 4, sm: 8, md: 12, lg: 16, xl: 24, xxl: 32 },
+    text: TypeScale {
+        caption: TypeStyle { font: UI, size: 11, line: 14 },
+        small: TypeStyle { font: UI, size: 12, line: 16 },
+        body: TypeStyle { font: UI, size: 13, line: 18 },
+        body_strong: TypeStyle { font: UI_SEMIBOLD, size: 13, line: 18 },
+        title: TypeStyle { font: UI_SEMIBOLD, size: 15, line: 20 },
+        headline: TypeStyle { font: UI_SEMIBOLD, size: 20, line: 26 },
+        mono: TypeStyle { font: MONO, size: 13, line: 19 },
+    },
+    motion: Motion { fast: 90, normal: 160, slow: 240, caret_blink: 530 },
+    metrics: Metrics { control_h: 28, row_h: 30, titlebar_h: 38, topbar_h: 30, scrollbar_w: 10, focus_ring_w: 2 },
+};
+
+impl Theme {
+    pub fn with_accent(mut self, accent: Color, accent_text: Color) -> Self {
+        self.color.accent = accent;
+        self.color.accent_hover = Color::rgba(
+            accent.r().saturating_add(20),
+            accent.g().saturating_add(20),
+            accent.b().saturating_add(20),
+            accent.a(),
+        );
+        self.color.accent_pressed = Color::rgba(
+            accent.r().saturating_sub(20),
+            accent.g().saturating_sub(20),
+            accent.b().saturating_sub(20),
+            accent.a(),
+        );
+        self.color.accent_text = accent_text;
+        self.color.accent_wash = Color::rgba(accent.r(), accent.g(), accent.b(), 65);
+        self.color.focus_ring = Color::rgba(accent.r(), accent.g(), accent.b(), 160);
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

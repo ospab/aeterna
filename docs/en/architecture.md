@@ -17,7 +17,8 @@ system as it is now and marks what is still to move. The plan is in [ROADMAP.md]
 3. Kernel start (`src/main.rs`), in this order: CPU tables, interrupts, timers and the clock;
    memory (frames, heap, paging); ACPI; PCI; scheduler and system calls; the other CPUs;
    filesystem; storage and
-   persistence; USB, GPU, audio, NVMe; network; shell; ring-3 self-test; console.
+   persistence; USB, GPU, audio, NVMe; network; shell. Then, unless the command line says
+   `mode=installer`: ring-3 self-test, `devmgr`, `seed`, console.
 
 ## Address space
 
@@ -58,7 +59,8 @@ IPC and shared memory run on any CPU. `smp=off` on the kernel command line keeps
 
 ## Kernel objects, handles and IPC
 
-The objects are Process, Thread, Channel, Notification and Reply. Each process has a handle table.
+The objects are Process, Thread, Channel, Notification, Reply, MemoryRegion, MmioRegion,
+Interrupt, IoPortRange, Resource and PciDevice. Each process has a handle table.
 A handle carries rights (read, write, duplicate, transfer) and a generation, so stale handles are
 refused.
 
@@ -70,13 +72,45 @@ refused.
 Numbers and registers are in [System call ABI](syscall-abi.md). The safe Rust API is in
 `user/liboos/src/ipc.rs`.
 
-Next on the roadmap: shared memory objects, and interrupts, I/O ports and device memory as
-handles. With those, drivers and the GUI compositor can run as ring-3 servers.
+Shared memory, interrupts, I/O ports and device memory are handles too. `devmgr` claims PCI
+functions and starts driver packages in ring 3 with handles for their own device only
+([Drivers in ring 3](dev/drivers.md)). There is no GUI compositor server yet.
+
+## Processes
+
+A process is a task with its own address space, a handle table and a table of file
+descriptors. There is no `fork`; a process starts another with `spawn` (call 404): the kernel
+loads an ELF file from the VFS and gives the child only the descriptors the caller names,
+plus the arguments and environment. `wait` (405) collects the child's exit status. The call
+numbers are in [System call ABI](syscall-abi.md); the code is `core/proc.rs`, `core/fd.rs`,
+`core/pipe.rs` and `core/syscall/process.rs`.
+
+- File descriptors. A descriptor is a slot that points to a shared open-file object: the
+  console, an open VFS file or one end of a pipe. `dup` and `spawn` add slots that point to
+  the same object, so the file offset is shared. The close-on-exec flag belongs to the slot.
+  The object is closed when its last slot goes away, and a dying process drops its table.
+- Pipes. A 16 KiB buffer between a read end and a write end. Readers sleep while it is empty,
+  writers while it is full, through the scheduler's park and wake. End of input when every
+  write end is closed; a write with no reader fails with PeerClosed.
+- Parent and child. `core/proc.rs` keeps (pid, parent, exit status) for every child started
+  by `spawn`, up to 256. When a process exits, its children are adopted by `seed` (the
+  subreaper) or by nobody; a child with nobody is forgotten at exit.
+- Start order. The kernel runs the boot self-tests (including `user/proctest`, which checks
+  all of the above and that no frame, object or pipe is left behind), starts `devmgr` and then
+  `seed`. `seed` (`user/seed`) reads `/etc/seed.conf`, starts the services listed there with
+  the console as stdin, stdout and stderr, and restarts those marked `restart`. If the image
+  has no `seed`, the kernel logs a warning and boots as before.
+- Not yet: `execve`, signals, a working directory that the kernel knows about. The shell
+  `plum` still runs in ring 0 and starts programs itself; moving it and the console into ring 3
+  (ROADMAP item 15) builds on `spawn`, pipes and `wait`.
 
 ## What still runs in ring 0
 
-The shell and coreutils, all drivers, the network stack, the filesystem and the console run inside
-the kernel today. Programs installed from packages run in ring 3 as separate processes.
+The shell and coreutils, `grape`, `tomato`, DOOM, the network stack, the filesystem, the console
+and most drivers run inside the kernel today. Ring 3 has `seed`, `devmgr`, the e1000 and
+RTL8139 driver packages (the in-kernel drivers are used when no package is installed) and the
+programs from packages, which can start other programs themselves (`spawn`). Only one CPU is
+used: the ACPI MADT is read for interrupt routing, the other processors are not started.
 
 ## Filesystem and persistence
 

@@ -2,7 +2,7 @@
 SPDX-License-Identifier: AGPL-3.0-only
 Copyright (c) 2026 ospab
 
-plum — command shell for ospab.os (AETERNA)
+plum — command shell for ospab.os (æterna)
 
 A POSIX-sh-like shell interpreter (see parse.rs for the grammar):
   - variables ($VAR, ${VAR:-x}, ${#VAR}, $1..$9, $#, $@, $?), export/unset
@@ -69,6 +69,7 @@ pub struct PlumShell {
     /// Saved values for `local` (one frame per active function call)
     pub locals: Vec<Vec<(String, Option<String>)>>,
     pub expanding_aliases: Vec<String>,
+    pub background: bool,
 }
 
 static mut SHELL: Option<PlumShell> = None;
@@ -93,6 +94,7 @@ pub fn shell() -> &'static mut PlumShell {
                 script_depth: 0,
                 locals: Vec::new(),
                 expanding_aliases: Vec::new(),
+                background: false,
             };
             for (k, v) in [
                 ("HOME", "/home/live"),
@@ -211,10 +213,10 @@ pub(crate) fn external_handler() -> Option<fn(&str, &str) -> bool> {
 
 /// Commands implemented inside the console (src/terminal.rs), not in plum.
 pub const CONSOLE_COMMANDS: &[&str] = &[
-    "help", "clear", "ver", "version", "uname", "whoami", "hostname", "date", "about",
-    "meminfo", "free", "uptime", "dmesg", "lsmem", "ifconfig", "netdiag", "soundtest",
+    "help", "clear", "version", "uname", "whoami", "hostname", "date",
+    "free", "uptime", "dmesg", "lsmem", "soundtest",
     "vol", "mute", "ntpdate", "sync", "dump_disk", "changelog", "reboot", "shutdown",
-    "poweroff", "halt", "install", "history", "tutor", "doom", "bench", "ring3test", "testmode",
+    "poweroff", "halt", "install", "history", "tutor", "doom",
 ];
 
 /// Get the value of an environment variable

@@ -852,27 +852,25 @@ pub fn cmd_curl(args: &str) {
             (tls, String::from(h), po, String::from(p))
         };
 
-        // ── Resolve ──────────────────────────────────────────────────────────
-        let ip = match crate::userspace::net::resolver::resolve_host(&host) {
-            Ok(ip) => ip,
-            Err(e) => {
-                err("curl: cannot resolve '"); err(&host);
-                err("': "); err(e.as_str()); err("\n");
-                return;
-            }
-        };
-
+        // ── Connect (directly, or through the system proxy) ──────────────────
         if verbose {
-            dim(&format!("* Trying {}.{}.{}.{}:{} ...\n",
-                ip[0], ip[1], ip[2], ip[3], port));
+            match system_proxy() {
+                Some((pip, pport)) => dim(&format!("* Using proxy {}.{}.{}.{}:{} ({}) for {}:{}\n",
+                    pip[0], pip[1], pip[2], pip[3], pport, PROXY_CONF, host, port)),
+                None => dim(&format!("* Trying {}:{} ...\n", host, port)),
+            }
         }
+        let conn = match open_tcp(&host, port) {
+            Ok(c) => c,
+            Err(e) => { err("curl: "); err(&e); err("\n"); return; }
+        };
 
         // ── Build HTTP/1.1 request ────────────────────────────────────────────
         let mut req = String::with_capacity(256);
         req.push_str(http_method); req.push(' ');
         req.push_str(&path); req.push_str(" HTTP/1.1\r\n");
         req.push_str("Host: "); req.push_str(&host); req.push_str("\r\n");
-        req.push_str("User-Agent: curl/8.0.0 (AETERNA)\r\n");
+        req.push_str("User-Agent: curl/8.0.0 (æterna)\r\n");
         req.push_str("Accept: */*\r\n");
         req.push_str("Connection: close\r\n");
         for h in &extra {
@@ -894,9 +892,12 @@ pub fn cmd_curl(args: &str) {
         // ── Connect, send, and receive the full response ─────────────────────
         let raw: Vec<u8> = 'conn: {
             if use_tls {
-                let mut tls = match crate::userspace::net::tls::connect(ip, port, &host) {
+                let mut tls = match crate::userspace::net::tls::handshake::tls_connect(conn, &host) {
                     Ok(c)  => c,
-                    Err(e) => { err("curl: TLS failed: "); err(e); err("\n"); return; }
+                    Err(e) => {
+                        crate::userspace::net::tcp::tcp_close(conn);
+                        err("curl: TLS failed: "); err(e); err("\n"); return;
+                    }
                 };
                 if verbose { dim("* SSL connection established\n"); }
                 if tls.send(req.as_bytes()).is_err() {
@@ -923,10 +924,6 @@ pub fn cmd_curl(args: &str) {
                 tls.close();
                 break 'conn acc;
             } else {
-                let conn = match crate::userspace::net::tcp::tcp_connect(ip, port) {
-                    Ok(c)  => c,
-                    Err(e) => { err("curl: connect failed: "); err(e.as_str()); err("\n"); return; }
-                };
                 if crate::userspace::net::tcp::tcp_send(conn, req.as_bytes()).is_err() {
                     err("curl: send failed\n");
                     crate::userspace::net::tcp::tcp_close(conn);
@@ -1067,6 +1064,86 @@ pub fn cmd_curl(args: &str) {
     }
 }
 
+// ─── System proxy (/etc/proxy.conf) ─────────────────────────────────────────
+
+/// Written by `ostp proxy on` (the OSTP package), removed by `ostp proxy off`.
+pub const PROXY_CONF: &str = "/etc/proxy.conf";
+
+/// `http_proxy=ip:port` from /etc/proxy.conf: the HTTP CONNECT proxy that curl and
+/// http_fetch (surf, tomato, subscriptions) use. None: connect directly.
+pub fn system_proxy() -> Option<([u8; 4], u16)> {
+    let data = crate::fs::read_file(PROXY_CONF)?;
+    let text = core::str::from_utf8(&data).ok()?;
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix("http_proxy=") {
+            let v = v.trim();
+            let v = v.strip_prefix("http://").unwrap_or(v).trim_end_matches('/');
+            let (h, p) = v.rsplit_once(':')?;
+            let ip = crate::userspace::net::resolver::parse_ipv4(h)?;
+            let port = p.parse::<u16>().ok().filter(|&p| p != 0)?;
+            return Some((ip, port));
+        }
+    }
+    None
+}
+
+/// A TCP connection to `host:port`: directly, or, with a system proxy, through an
+/// HTTP CONNECT tunnel (the proxy resolves the name, so no DNS query leaves this
+/// machine). Returns the connection id for `tcp_*` and `tls_connect`.
+pub fn open_tcp(host: &str, port: u16) -> Result<usize, alloc::string::String> {
+    use crate::userspace::net::tcp;
+    let (pip, pport) = match system_proxy() {
+        None => {
+            let ip = crate::userspace::net::resolver::resolve_host(host)
+                .map_err(|e| format!("cannot resolve '{}': {}", host, e.as_str()))?;
+            return tcp::tcp_connect(ip, port)
+                .map_err(|e| format!("connect to {}:{} failed: {}", host, port, e.as_str()));
+        }
+        Some(p) => p,
+    };
+    let conn = tcp::tcp_connect(pip, pport).map_err(|e| format!(
+        "proxy {}.{}.{}.{}:{} ({}): {}; is `ostp connect` running? (`ostp proxy off` connects directly)",
+        pip[0], pip[1], pip[2], pip[3], pport, PROXY_CONF, e.as_str()))?;
+    let authority = if host.contains(':') { format!("[{}]:{}", host, port) } else { format!("{}:{}", host, port) };
+    let req = format!("CONNECT {a} HTTP/1.1\r\nHost: {a}\r\n\r\n", a = authority);
+    if tcp::tcp_send(conn, req.as_bytes()).is_err() {
+        tcp::tcp_close(conn);
+        return Err(alloc::string::String::from("proxy: send failed"));
+    }
+    // The proxy answers once the far side is reached, which may take a round trip
+    // through a tunnel and the target's own connect.
+    let deadline = crate::arch::x86_64::idt::timer_ticks() + 2000;
+    let mut acc: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut buf = [0u8; 256];
+    let head_end = loop {
+        if check_ctrl_c() {
+            tcp::tcp_close(conn);
+            return Err(alloc::string::String::from("interrupted"));
+        }
+        match tcp::tcp_recv(conn, &mut buf, 100) {
+            Ok(0) => break None,
+            Ok(n) => acc.extend_from_slice(&buf[..n]),
+            Err(tcp::TcpError::TimedOut) => {}
+            Err(_) => break None,
+        }
+        if let Some(i) = acc.windows(4).position(|w| w == b"\r\n\r\n") { break Some(i); }
+        if acc.len() > 4096 || crate::arch::x86_64::idt::timer_ticks() > deadline { break None; }
+    };
+    let status_line = core::str::from_utf8(&acc).unwrap_or("").lines().next().unwrap_or("").trim();
+    let ok = status_line.starts_with("HTTP/1.") && status_line.split(' ').nth(1) == Some("200");
+    match head_end {
+        Some(end) if ok && acc.len() == end + 4 => Ok(conn),
+        _ => {
+            tcp::tcp_close(conn);
+            if status_line.is_empty() {
+                Err(format!("proxy gave no answer for {}", authority))
+            } else {
+                Err(format!("proxy refused {}: {}", authority, status_line))
+            }
+        }
+    }
+}
+
 // ─── http_get — shared HTTP(S) GET helper (tomato and other in-kernel clients) ─
 
 /// Split `http[s]://host[:port]/path` into (tls, host, port, path).
@@ -1085,10 +1162,30 @@ fn parse_url(s: &str) -> Result<(bool, alloc::string::String, u16, alloc::string
     Ok((tls, String::from(h), po, String::from(p)))
 }
 
+/// Result of [`http_fetch`]: the final response after redirects.
+pub struct HttpReply {
+    pub status: u16,
+    pub content_type: alloc::string::String,
+    pub final_url: alloc::string::String,
+    pub body: alloc::vec::Vec<u8>,
+    /// The body is shorter than announced or was cut at the size limit.
+    pub truncated: bool,
+}
+
 /// GET `url` (http:// or https://) and return the response body. Follows up to 5
 /// redirects, requires HTTP 200, decodes chunked bodies, and refuses bodies larger
 /// than `max_bytes`. Ctrl+C aborts. Errors are human-readable strings.
 pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+    let r = http_fetch(url, max_bytes)?;
+    if r.status != 200 { return Err(format!("{}: HTTP {}", url, r.status)); }
+    if r.truncated { return Err(format!("{}: truncated or larger than {} bytes", url, max_bytes)); }
+    Ok(r.body)
+}
+
+/// GET `url` and return status, content type, final URL and body whatever the
+/// status is (a 404 page is still a page). Follows up to 5 redirects, decodes
+/// chunked bodies and cuts the body at `max_bytes` (`truncated` is then set).
+pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, alloc::string::String> {
     use alloc::string::String;
     use alloc::vec::Vec;
 
@@ -1096,10 +1193,9 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, allo
     let mut cur = String::from(url);
     for _hop in 0..=5usize {
         let (use_tls, host, port, path) = parse_url(&cur)?;
-        let ip = crate::userspace::net::resolver::resolve_host(&host)
-            .map_err(|e| format!("cannot resolve '{}': {}", host, e.as_str()))?;
+        let conn = open_tcp(&host, port)?;
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tomato/1.0 (AETERNA)\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tomato/1.0 (æterna)\r\nAccept: */*\r\nConnection: close\r\n\r\n",
             path, host);
 
         let mut acc: Vec<u8> = Vec::with_capacity(16 * 1024);
@@ -1107,8 +1203,13 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, allo
         // Headers + body are read until complete; body limit applies to the whole buffer.
         let limit = max_bytes.saturating_add(16 * 1024);
         if use_tls {
-            let mut tls = crate::userspace::net::tls::connect(ip, port, &host)
-                .map_err(|e| format!("TLS failed: {}", e))?;
+            let mut tls = match crate::userspace::net::tls::handshake::tls_connect(conn, &host) {
+                Ok(t) => t,
+                Err(e) => {
+                    crate::userspace::net::tcp::tcp_close(conn);
+                    return Err(format!("TLS failed: {}", e));
+                }
+            };
             if tls.send(req.as_bytes()).is_err() { tls.close(); return Err(String::from("TLS send failed")); }
             loop {
                 if check_ctrl_c() { tls.close(); return Err(String::from("interrupted")); }
@@ -1121,8 +1222,6 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, allo
             }
             tls.close();
         } else {
-            let conn = crate::userspace::net::tcp::tcp_connect(ip, port)
-                .map_err(|e| format!("connect failed: {}", e.as_str()))?;
             if crate::userspace::net::tcp::tcp_send(conn, req.as_bytes()).is_err() {
                 crate::userspace::net::tcp::tcp_close(conn);
                 return Err(String::from("send failed"));
@@ -1146,6 +1245,7 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, allo
         let mut chunked = false;
         let mut clen: Option<usize> = None;
         let mut location: Option<String> = None;
+        let mut ctype = String::new();
         for (i, line) in head.split("\r\n").enumerate() {
             if i == 0 {
                 status = line.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
@@ -1153,23 +1253,29 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, allo
                 let (k, v) = (line[..col].trim(), line[col + 1..].trim());
                 if k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked") { chunked = true; }
                 else if k.eq_ignore_ascii_case("content-length") { clen = v.parse().ok(); }
+                else if k.eq_ignore_ascii_case("content-type") { ctype = String::from(v); }
                 else if k.eq_ignore_ascii_case("location") { location = Some(String::from(v)); }
             }
         }
         if (301..=308).contains(&status) {
             let loc = location.ok_or_else(|| format!("HTTP {} without Location", status))?;
             cur = if loc.starts_with("http://") || loc.starts_with("https://") { loc }
-                else { format!("{}://{}{}", if use_tls { "https" } else { "http" }, host, loc) };
+                else if loc.starts_with("//") { format!("{}:{}", if use_tls { "https" } else { "http" }, loc) }
+                else if loc.starts_with('/') { format!("{}://{}{}", if use_tls { "https" } else { "http" }, host, loc) }
+                else {
+                    let dir = match path.rfind('/') { Some(i) => &path[..=i], None => "/" };
+                    format!("{}://{}{}{}", if use_tls { "https" } else { "http" }, host, dir, loc)
+                };
             continue;
         }
-        if status != 200 { return Err(format!("{}: HTTP {}", url, status)); }
         let body_raw = &acc[sep + 4..];
-        let body = if chunked { decode_chunked(body_raw) } else { body_raw.to_vec() };
+        let mut body = if chunked { decode_chunked(body_raw) } else { body_raw.to_vec() };
+        let mut truncated = false;
         if let Some(cl) = clen {
-            if !chunked && body.len() < cl { return Err(format!("{}: truncated download ({} of {} bytes)", url, body.len(), cl)); }
+            if !chunked && body.len() < cl { truncated = true; }
         }
-        if body.len() > max_bytes { return Err(format!("{}: response larger than {} bytes", url, max_bytes)); }
-        return Ok(body);
+        if body.len() > max_bytes { body.truncate(max_bytes); truncated = true; }
+        return Ok(HttpReply { status, content_type: ctype, final_url: cur, body, truncated });
     }
     Err(String::from("too many redirects"))
 }

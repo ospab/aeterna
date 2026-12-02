@@ -24,6 +24,7 @@ use crate::event::{CursorShape, Event, Key, MouseButton};
 use crate::geom::{Insets, Rect, Size};
 use crate::icons::{self, Icon};
 use crate::menu::{Menu, MenuItem, MenuResult};
+use crate::page::{self, PageContent};
 use crate::shadow::ShadowCache;
 use crate::text::TextEngine;
 use crate::theme::{Theme, TypeStyle};
@@ -138,7 +139,7 @@ pub struct Span {
 }
 
 pub enum Widget {
-    Container { axis: Axis, style: BoxStyle },
+    Container { axis: Axis, style: BoxStyle, scroll: i32 },
     Label { text: String, role: TextRole, color: Option<Color>, wrap: bool, center: bool },
     Button { label: String, kind: ButtonKind, icon: Option<Icon> },
     IconButton { icon: Icon },
@@ -157,6 +158,9 @@ pub enum Widget {
     /// Segmented tab bar; selecting a tab emits `Action::Selected`.
     Tabs { labels: Vec<String>, selected: usize },
     Progress { value: f32 },
+    /// Scrollable display list built by the application (web page, document).
+    /// A click on a hit region emits `Action::Activated(node, hit.id)`.
+    Page { content: PageContent, scroll: i32, hover: Option<usize> },
 }
 
 /// Forced visual states (widget gallery, screenshots).
@@ -226,7 +230,7 @@ const FOCUS_OUTSET: i32 = 4;
 impl Ui {
     pub fn new(axis: Axis, bg: Color) -> Ui {
         let root = Node {
-            widget: Widget::Container { axis, style: BoxStyle::default() },
+            widget: Widget::Container { axis, style: BoxStyle::default(), scroll: 0 },
             layout: Layout { width: Length::Fill(1), height: Length::Fill(1), ..Layout::default() },
             parent: None, children: Vec::new(), bounds: Rect::default(), enabled: true, visible: true, force: 0,
         };
@@ -248,7 +252,7 @@ impl Ui {
     pub fn add(&mut self, parent: NodeId, widget: Widget) -> NodeId {
         let layout = match &widget {
             Widget::Spacer => Layout { width: Length::Fill(1), height: Length::Fill(1), ..Layout::default() },
-            Widget::List { .. } | Widget::Terminal { .. } | Widget::Editor { .. } => Layout { width: Length::Fill(1), height: Length::Fill(1), ..Layout::default() },
+            Widget::List { .. } | Widget::Terminal { .. } | Widget::Editor { .. } | Widget::Page { .. } => Layout { width: Length::Fill(1), height: Length::Fill(1), ..Layout::default() },
             _ => Layout::default(),
         };
         let id = self.nodes.len();
@@ -259,7 +263,10 @@ impl Ui {
     }
 
     pub fn container(&mut self, parent: NodeId, axis: Axis, style: BoxStyle) -> NodeId {
-        self.add(parent, Widget::Container { axis, style })
+        self.add(parent, Widget::Container { axis, style, scroll: 0 })
+    }
+    pub fn scroll_container(&mut self, parent: NodeId, axis: Axis, style: BoxStyle) -> NodeId {
+        self.add(parent, Widget::Container { axis, style, scroll: 0 })
     }
     pub fn row(&mut self, parent: NodeId) -> NodeId { self.container(parent, Axis::Row, BoxStyle::default()) }
     pub fn column(&mut self, parent: NodeId) -> NodeId { self.container(parent, Axis::Column, BoxStyle::default()) }
@@ -300,6 +307,42 @@ impl Ui {
         self.add(parent, Widget::Terminal { lines, cursor: None, scroll: 0 })
     }
     pub fn progress(&mut self, parent: NodeId, value: f32) -> NodeId { self.add(parent, Widget::Progress { value }) }
+    pub fn page(&mut self, parent: NodeId) -> NodeId {
+        self.add(parent, Widget::Page { content: PageContent::new(), scroll: 0, hover: None })
+    }
+
+    /// Replace the display list of a page. The scroll offset is kept (clamped).
+    pub fn set_page(&mut self, id: NodeId, content: PageContent) {
+        let view_h = self.nodes[id].bounds.h;
+        if let Widget::Page { content: c, scroll, hover } = &mut self.nodes[id].widget {
+            *scroll = (*scroll).clamp(0, (content.height - view_h).max(0));
+            *c = content;
+            *hover = None;
+        }
+        self.invalidate(id);
+    }
+
+    pub fn page_scroll(&self, id: NodeId) -> i32 {
+        if let Widget::Page { scroll, .. } = &self.nodes[id].widget { *scroll } else { 0 }
+    }
+
+    /// Height of the visible part of a page.
+    pub fn page_view_h(&self, id: NodeId) -> i32 { self.nodes[id].bounds.h }
+
+    pub fn set_page_scroll(&mut self, id: NodeId, y: i32) {
+        let view_h = self.nodes[id].bounds.h;
+        if let Widget::Page { content, scroll, .. } = &mut self.nodes[id].widget {
+            let v = y.clamp(0, (content.height - view_h).max(0));
+            if v != *scroll { *scroll = v; self.invalidate(id); }
+        }
+    }
+
+    fn page_hit_at(&self, id: NodeId, x: i32, y: i32) -> Option<usize> {
+        let b = self.nodes[id].bounds;
+        if let Widget::Page { content, scroll, .. } = &self.nodes[id].widget {
+            content.hit_at(x - b.x, y - b.y + scroll)
+        } else { None }
+    }
     pub fn editor(&mut self, parent: NodeId, text: &str) -> NodeId {
         let lines = split_lines(text);
         self.add(parent, Widget::Editor { lines, row: 0, col: 0, top: 0, scroll_x: 0 })
@@ -465,9 +508,42 @@ impl Ui {
         }
     }
 
+    pub fn clear_children(&mut self, id: NodeId) {
+        if id < self.nodes.len() {
+            self.nodes[id].children.clear();
+            self.needs_layout = true;
+            self.invalidate(id);
+        }
+    }
+
     pub fn set_style(&mut self, id: NodeId, s: BoxStyle) {
         if let Widget::Container { style, .. } = &mut self.nodes[id].widget { *style = s; }
         self.invalidate(id);
+    }
+
+    pub fn set_scroll(&mut self, id: NodeId, scroll: i32) {
+        if let Widget::Container { scroll: s, .. } = &mut self.nodes[id].widget {
+            *s = scroll;
+            self.needs_layout = true;
+            self.invalidate(id);
+        }
+    }
+
+    pub fn get_scroll(&self, id: NodeId) -> i32 {
+        if let Widget::Container { scroll, .. } = &self.nodes[id].widget { *scroll } else { 0 }
+    }
+
+    pub fn container_scroll_max(&self, id: NodeId) -> i32 {
+        let n = &self.nodes[id];
+        let Widget::Container { axis, .. } = &n.widget else { return 0; };
+        if *axis != Axis::Column { return 0; }
+        let kids: Vec<NodeId> = n.children.iter().copied().filter(|&c| self.nodes[c].visible).collect();
+        if kids.is_empty() { return 0; }
+        let mut total_h = 0;
+        for &c in &kids {
+            total_h += self.nodes[c].bounds.h + n.layout.gap;
+        }
+        (total_h - n.bounds.h + n.layout.padding.vertical()).max(0)
     }
 
     pub fn force_state(&mut self, id: NodeId, flags: u8) {
@@ -647,6 +723,7 @@ impl Ui {
                 Size::new(w + 4, m.control_h)
             }
             Widget::Progress { .. } => Size::new(120, 6),
+            Widget::Page { .. } => Size::new(320, 200),
         };
         s.w += pad.horizontal();
         s.h += pad.vertical();
@@ -755,12 +832,16 @@ impl Ui {
             Align::SpaceBetween if kids.len() > 1 => (0, rest / (kids.len() as i32 - 1)),
             _ => (0, 0),
         };
+        let scroll_off = match self.nodes[id].widget {
+            Widget::Container { scroll, .. } if !row => scroll,
+            _ => 0,
+        };
         for (i, &c) in kids.iter().enumerate() {
             let co = align_off(lay.cross, cross_len - cross[i]);
             let r = if row {
                 Rect::new(content.x + pos, content.y + co, mains[i], cross[i])
             } else {
-                Rect::new(content.x + co, content.y + pos, cross[i], mains[i])
+                Rect::new(content.x + co, content.y + pos - scroll_off, cross[i], mains[i])
             };
             self.arrange(c, r, text, theme);
             pos += mains[i] + lay.gap + extra_gap;
@@ -785,8 +866,16 @@ impl Ui {
     pub fn hit_test(&self, x: i32, y: i32) -> Option<NodeId> { self.hit(self.root, x, y) }
 
     pub fn cursor_at(&self, x: i32, y: i32) -> CursorShape {
-        match self.hit_test(x, y).map(|h| &self.nodes[h].widget) {
+        let h = self.hit_test(x, y);
+        match h.map(|h| &self.nodes[h].widget) {
             Some(Widget::TextField { .. }) | Some(Widget::Editor { .. }) => CursorShape::Text,
+            Some(Widget::Page { content, .. }) => {
+                let id = h.unwrap();
+                match self.page_hit_at(id, x, y).and_then(|i| content.hits.get(i)) {
+                    Some(hit) => hit.cursor,
+                    None => CursorShape::Arrow,
+                }
+            }
             _ => CursorShape::Arrow,
         }
     }
@@ -890,6 +979,14 @@ impl Ui {
                     Widget::List { .. } => self.list_row_at(id, y).map(|r| (id, r)),
                     _ => None,
                 });
+                if let Some(id) = h {
+                    if matches!(self.nodes[id].widget, Widget::Page { .. }) {
+                        let hi = self.page_hit_at(id, x, y);
+                        if let Widget::Page { hover, .. } = &mut self.nodes[id].widget {
+                            if *hover != hi { *hover = hi; self.invalidate(id); }
+                        }
+                    }
+                }
                 if row != self.hover_row {
                     if let Some((l, _)) = self.hover_row { self.invalidate(l); }
                     if let Some((l, _)) = row { self.invalidate(l); }
@@ -967,15 +1064,43 @@ impl Ui {
                 let p = self.pressed.take();
                 if let Some(id) = p {
                     self.invalidate(id);
-                    if self.hit_test(x, y) == Some(id) && self.nodes[id].enabled { self.activate(id); }
+                    if self.hit_test(x, y) == Some(id) && self.nodes[id].enabled {
+                        if matches!(self.nodes[id].widget, Widget::Page { .. }) {
+                            let hit = self.page_hit_at(id, x, y);
+                            if let Widget::Page { content, .. } = &self.nodes[id].widget {
+                                if let Some(hh) = hit.and_then(|i| content.hits.get(i)) {
+                                    let a = Action::Activated(id, hh.id as usize);
+                                    self.actions.push(a);
+                                }
+                            }
+                        } else {
+                            self.activate(id);
+                        }
+                    }
                 }
                 p.is_some()
             }
             Event::Wheel { x, y, dy } => {
                 let t = self.scroll_target(self.root, x, y);
                 if let Some(id) = t {
+                    let view_h = self.nodes[id].bounds.h;
                     let st = theme.text.mono;
                     match &mut self.nodes[id].widget {
+                        Widget::Container { .. } => {
+                            let max = self.container_scroll_max(id);
+                            if let Widget::Container { scroll, .. } = &mut self.nodes[id].widget {
+                                *scroll = (*scroll - dy * 40).clamp(0, max);
+                            }
+                            self.needs_layout = true;
+                            self.invalidate(id);
+                            return true;
+                        }
+                        Widget::Page { content, scroll, .. } => {
+                            let max = (content.height - view_h).max(0);
+                            *scroll = (*scroll - dy * 56).clamp(0, max);
+                            self.invalidate(id);
+                            return true;
+                        }
                         Widget::Terminal { lines, scroll, .. } => {
                             let n = lines.len();
                             *scroll = (*scroll as i32 + dy * 3).clamp(0, n.saturating_sub(1) as i32) as usize;
@@ -1039,7 +1164,8 @@ impl Ui {
             if let Some(t) = self.scroll_target(c, x, y) { return Some(t); }
         }
         match n.widget {
-            Widget::List { .. } | Widget::Terminal { .. } | Widget::Editor { .. } => Some(id),
+            Widget::Container { .. } => if self.container_scroll_max(id) > 0 { Some(id) } else { None },
+            Widget::List { .. } | Widget::Terminal { .. } | Widget::Editor { .. } | Widget::Page { .. } => Some(id),
             _ => None,
         }
     }
@@ -1412,7 +1538,31 @@ impl Ui {
         let n = &self.nodes[id];
         if !n.visible || !n.bounds.outset(FOCUS_OUTSET).intersects(&clip) { return; }
         self.paint_widget(id, c, text, theme);
+
+        let is_container = matches!(n.widget, Widget::Container { .. });
+        let saved = if is_container {
+            let s = c.save();
+            c.clip_to(n.bounds);
+            Some(s)
+        } else {
+            None
+        };
+
         for &ch in &n.children { self.paint_node(ch, c, text, theme, clip); }
+
+        if let Some(s) = saved {
+            c.restore(s);
+            if let Widget::Container { scroll, .. } = n.widget {
+                let max = self.container_scroll_max(id);
+                if max > 0 {
+                    let track_h = (n.bounds.h - 8).max(1);
+                    let thumb_h = ((track_h as i64 * n.bounds.h as i64) / (n.bounds.h + max) as i64).clamp(16, track_h as i64) as i32;
+                    let thumb_y = n.bounds.y + 4 + ((track_h - thumb_h) as i64 * scroll as i64 / max as i64) as i32;
+                    let thumb_r = Rect::new(n.bounds.right() - 5, thumb_y, 4, thumb_h);
+                    c.fill_round_rect(thumb_r, 2, theme.color.text_disabled.with_alpha(140));
+                }
+            }
+        }
     }
 
     fn state(&self, id: NodeId) -> (bool, bool, bool) {
@@ -1569,6 +1719,9 @@ impl Ui {
             Widget::Icon { icon, size, color } => {
                 let r = Rect::new(b.x + (b.w - size) / 2, b.y + (b.h - size) / 2, *size, *size);
                 icons::draw(c, *icon, r, color.unwrap_or(col.text_secondary));
+            }
+            Widget::Page { content, scroll, hover } => {
+                page::paint(c, text, content, b, *scroll, *hover, col.hover);
             }
             Widget::Terminal { lines, cursor, scroll } => {
                 let st = theme.text.mono;

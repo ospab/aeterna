@@ -12,13 +12,13 @@
 //! * [`ui`], [`menu`], [`window`] — retained widget tree with layout, input,
 //!   focus and damage tracking; client-side window chrome;
 //! * [`proto`], [`session`], [`desktop`] — the window-system protocol, the
-//!   session loop and the compositor / window manager;
-//! * [`demo`] — the reference desktop used by the PNG mockups and `guidemo`.
+//!   session loop and the compositor / window manager.
 //!
 //! The `std` feature is for host tools and tests only.
 
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![allow(clippy::too_many_arguments)]
+#![allow(static_mut_refs)]
 
 extern crate alloc;
 
@@ -28,7 +28,6 @@ pub mod canvas;
 pub mod color;
 pub mod cursor;
 pub mod damage;
-pub mod demo;
 pub mod desktop;
 pub mod event;
 pub mod fonts;
@@ -36,6 +35,7 @@ pub mod geom;
 pub mod icons;
 pub mod math;
 pub mod menu;
+pub mod page;
 pub mod proto;
 pub mod session;
 pub mod shadow;

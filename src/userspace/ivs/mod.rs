@@ -1,5 +1,5 @@
 /*
- * IVS — Internal Verification Suite for AETERNA microkernel
+ * IVS — Internal Verification Suite for æterna (ÆTERNA) microkernel
  *
  * Honest benchmarks, not pretty logs. Each verify_* command:
  *   - Runs a real test
@@ -27,19 +27,30 @@ fn fail(s: &str)  { crate::userspace::plum::io::set_status(1); crate::userspace:
 fn warn(s: &str)  { crate::userspace::plum::io::out_c("[WARN] ", FG_HL); crate::userspace::plum::io::out_c(s, FG); }
 fn step(s: &str)  { crate::userspace::plum::io::out_c("  ... ", FG_DIM); crate::userspace::plum::io::out_c(s, FG); }
 
-/// Dispatch IVS commands. Returns true if handled.
-pub fn dispatch(cmd: &str, args: &str) -> bool {
-    match cmd {
-        "verify_mem"   => { cmd_verify_mem(args); true }
-        "verify_sched" => { cmd_verify_sched(args); true }
-        "verify_net"   => { cmd_verify_net(args); true }
-        "verify_audio" => { cmd_verify_audio(args); true }
-        _              => false,
+/// Self-test entry point for the `selftest` syscall (360), used by the ring-3
+/// `testbox` program. `id`: 1 mem, 2 sched, 3 net, 4 audio, 5 bench (arg =
+/// iterations), 6 netdiag. Output goes to the console. Returns 0 on pass,
+/// 1 on fail, -1 for an unknown id.
+pub fn selftest(id: u64, arg: u64) -> i64 {
+    use crate::userspace::plum::io;
+    io::begin_command();
+    match id {
+        1 => cmd_verify_mem(""),
+        2 => cmd_verify_sched(""),
+        3 => cmd_verify_net(""),
+        4 => cmd_verify_audio(""),
+        5 => {
+            let a = if arg == 0 { alloc::string::String::new() } else { format!("{}", arg) };
+            crate::bench::run(&a);
+        }
+        6 => {
+            crate::net::diag::run_full_diagnostic();
+            crate::net::diag::run_screen_summary();
+        }
+        _ => return -1,
     }
+    if io::end_command() == 0 { 0 } else { 1 }
 }
-
-/// List of IVS command names (for Tab completion integration).
-pub const COMMANDS: &[&str] = &["verify_mem", "verify_sched", "verify_net", "verify_audio"];
 
 // ─── verify_mem ──────────────────────────────────────────────────────────────
 //

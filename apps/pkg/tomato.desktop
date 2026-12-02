@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Tomato Store
+Exec=/usr/bin/tomato-gui
+Icon=Store
+Categories=System;PackageManager;

@@ -45,6 +45,7 @@ impl Session {
 
     /// Deliver messages, update, tick and render every application.
     pub fn pump(&mut self, now: u64, text: &mut TextEngine, theme: &Theme) {
+        self.desktop.tick(now);
         for _round in 0..3 {
             self.desktop.apply(&mut self.bus, theme);
             let mut out = VecDeque::new();

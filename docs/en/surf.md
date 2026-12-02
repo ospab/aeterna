@@ -1,0 +1,60 @@
+# Surf
+
+Surf is the web browser of ospab.os. Version 0.3.0. It has its own engine (`apps/surf-engine`,
+`no_std`) and two front ends: the desktop application (`surf::Surf`, GUI) and the console
+program (`surf`, TUI). There is no JavaScript.
+
+The interface follows the owner's PyQt browser (`osas/surf`).
+
+## Python to Rust mapping
+
+| Python Surf | Rust |
+|---|---|
+| QtWebEngine (Chromium) | `surf-engine`: `url`, `html`, `css`, `layout`, `charset`, `inflate`, `png`. Cannot be ported: JavaScript, WebGL, video, plugins, PDF viewer, camera/microphone/geolocation permission prompts, certificate dialog |
+| `main.py` window, toolbar, menus, shortcuts | `apps/surf/src/gui.rs`: tab strip, toolbar (back, forward, reload, home, address, bookmark, menu), find bar, status line, popup menu |
+| `widgets/tab_bar.py`, tabs, private window | Tabs and private tabs in `gui.rs`. Tab sleep and tear-off are not ported |
+| `database.py` (SQLite) | `engine/profile.rs` data model, text files in `/home/surf/`: `settings.conf`, `history.tsv`, `bookmarks.tsv`, `session.tsv` |
+| `i18n.py` (ru, en) | `engine/i18n.rs`, same key names where they apply |
+| `utils/adblock.py` | `profile::BLOCKED_DOMAINS`, `find_blocked_domain` (same list, subdomains included) |
+| `utils/internal_pages.py` (`surf://...`) | `Profile::page`: HTML built by the engine, shown by the normal layout |
+| `widgets/reader_view.py` | `browser::reader_doc` (Ctrl+Alt+R) |
+| view source, zoom per site | `browser::source_doc` (Ctrl+U), `Settings::zoom` per host (Ctrl +, -, 0) |
+| speed dial | "Most visited" tiles on `surf://welcome` (top sites by visit count) |
+| downloads, save as PDF, screenshot, DNT header, proxy, user agent, tab audio, favicon service | Not ported (the kernel fetch call has no such options) |
+
+## Features
+
+- Tabs (Ctrl+T, Ctrl+W, Ctrl+Tab), private tabs (Ctrl+Shift+P: no history). The session is saved
+  and restored when "restore tabs" is on.
+- History (Ctrl+H), bookmarks (Ctrl+D), settings, protection, help and about pages:
+  `surf://history`, `surf://bookmarks`, `surf://settings`, `surf://protection`, `surf://help`,
+  `surf://about`, `surf://welcome`. Links of the form `surf://do/set/<key>/<value>` change settings.
+- Settings: language (ru, en), page theme (dark, light), accent colour, search engine (Google,
+  Yandex, DuckDuckGo, Bing), history, session restore, tracker blocking, image loading.
+- Tracker blocking: requests to the listed ad and analytics domains (page loads and images) are
+  refused and counted on `surf://protection`. Scripts never run.
+- Find in page (Ctrl+F), reader mode, page source, zoom per host.
+
+## Rendering
+
+- CSS: `margin`, `padding` (all forms), `width`, `max-width`, `line-height`, `margin: 0 auto`,
+  `display: inline`, `inline-block`, `block`, `flex` (row), `flex-direction`, `justify-content:
+  center`. Inline padding and margin separate links on one line. A flex row or a list with inline
+  items flows along the line and wraps; if its items contain blocks, they become the cells of a
+  table row. Combinators, attribute selectors, pseudo classes and `@media` are still ignored.
+- Forms: `<input type=search|text|password>`, `<textarea cols rows>`, placeholder text, CSS
+  width. GET forms only.
+- Responses: gzip is unpacked when a body starts with the gzip header; the engine has zlib and
+  raw inflate (`inflate.rs`). The kernel call does not send `Accept-Encoding`, so servers
+  normally send plain bodies.
+- Images: PNG (all colour types and bit depths, palette, `tRNS`, Adam7, own inflate), also from
+  `data:` URIs. Up to 12 images per page, one per frame after the page is shown. They are scaled
+  to the `width`/`height` attributes or CSS width. JPEG, GIF, WebP and SVG show the alt text.
+
+## Tests
+
+```
+cargo +stable-x86_64-pc-windows-gnu test --release --manifest-path apps/surf-engine/Cargo.toml
+```
+
+Run it from a directory outside `apps/` (the `apps/.cargo` target would be used otherwise).

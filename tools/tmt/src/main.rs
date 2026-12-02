@@ -152,6 +152,8 @@ struct Manifest {
     description: String,
     arch: String,
     depends: Vec<String>,
+    /// GUI flag: "true", "false", "both", "gui", "cli", etc.
+    gui: String,
     /// "" (ordinary package) or "system": files go to the EFI System Partition (kernel and
     /// loaders), dest is one of esp:kernel, esp:loader, esp:bios.
     kind: String,
@@ -284,6 +286,14 @@ fn parse_manifest(text: &str) -> Res<Manifest> {
                     }
                     if m.kind == "normal" {
                         m.kind.clear();
+                    }
+                }
+                "gui" => {
+                    let v = v.trim();
+                    if v == "true" || v == "false" {
+                        m.gui = v.to_string();
+                    } else {
+                        m.gui = unquote(v).map_err(ctx)?;
                     }
                 }
                 _ => return Err(ctx(format!("unknown key `{}`", k))),
@@ -515,6 +525,9 @@ fn cmd_pack(args: &[String]) -> Res<()> {
     }
     if !m.depends.is_empty() {
         meta.push(("depends", m.depends.join(",")));
+    }
+    if !m.gui.is_empty() {
+        meta.push(("gui", m.gui.clone()));
     }
     if !m.driver_match.is_empty() {
         meta.push(("driver_match", m.driver_match.join(",")));

@@ -34,5 +34,5 @@ Bump `version` in the manifest for every change: package files are cached as imm
 
 ## Testing locally
 `python -m http.server 8000 --bind 0.0.0.0 --directory repo`, then in the guest (QEMU user-net):
-`echo repo=http://10.0.2.2:8000/x86_64/ > /etc/tomato.conf; tomato -Sy; tomato -S calc`.
+`echo repo=http://10.0.2.2:8000/x86_64/ > /etc/tomato.conf; tomato update; tomato install calc`.
 `tools/tmt/e2e-qemu.ps1` automates this including tampered-index/package cases.

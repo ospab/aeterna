@@ -593,6 +593,7 @@ impl Field {
 struct Config {
     alongside: bool,
     upgrade:   bool,
+    custom:    bool,
     disk:     Option<usize>,
     esp_mb:   u64,
     host:     [u8; 32],
@@ -633,7 +634,7 @@ struct Images { efi: &'static [u8], kernel: &'static [u8], bios: &'static [u8], 
 enum Nav { Next, Back, Quit }
 
 #[derive(Clone, Copy)]
-enum Page { Welcome, Disk, Opt(usize), Confirm, Alongside, Upgrade }
+enum Page { Welcome, Disk, Opt(usize), Confirm, Alongside, Upgrade, Custom }
 
 // ════════════════════════════════════════════════════════════════════════════
 // Main entry point
@@ -662,10 +663,13 @@ pub fn run() {
             Page::Alongside => alongside::run(&disks[cfg.disk.unwrap_or(0)], &cfg, &img),
             Page::Confirm => page_confirm(&disks, &cfg, &img),
             Page::Upgrade => alongside::upgrade::run(&disks, &img),
+            Page::Custom => alongside::custom::run(&disks[cfg.disk.unwrap_or(0)], &cfg, &img),
         };
         page = match (page, nav) {
             (_, Nav::Quit) => { cancelled(); return; }
             (Page::Welcome, Nav::Next) => if cfg.upgrade { Page::Upgrade } else { Page::Disk },
+            (Page::Custom, Nav::Back) => Page::Opt(opts::last_page(&cfg, &img)),
+            (Page::Custom, Nav::Next) => { leave(); return; }
             (Page::Welcome, Nav::Back) => { cancelled(); return; }
             (Page::Upgrade, Nav::Back) => Page::Welcome,
             (Page::Upgrade, Nav::Next) => { leave(); return; }
@@ -673,7 +677,7 @@ pub fn run() {
             (Page::Disk, Nav::Back)    => Page::Welcome,
             (Page::Opt(n), Nav::Next)  => match opts::next_page(n, &cfg, &img) {
                 Some(p) => Page::Opt(p),
-                None => if cfg.alongside { Page::Alongside } else { Page::Confirm },
+                None => if cfg.custom { Page::Custom } else if cfg.alongside { Page::Alongside } else { Page::Confirm },
             },
             (Page::Opt(n), Nav::Back)  => match opts::prev_page(n, &cfg, &img) {
                 Some(p) => Page::Opt(p),
@@ -720,29 +724,30 @@ fn page_welcome(disks: &[VDisk], img: &Images, cfg: &mut Config) -> Nav {
     chrome(0, tr("Welcome to AETERNA"), FG_TITLE, tr("This wizard installs ospab.os onto a disk in this computer."), keys);
 
     t(2, R_BODY, tr("How do you want to install?"), FG);
-    let modes: [(&str, &str); 3] = [
+    let modes: [(&str, &str); 4] = [
         ("Erase entire disk and install", "new GPT, ESP and AETERNA partition; ALL data on the disk is lost"),
         ("Install alongside other systems", "keeps Windows/Linux: one new partition + \\EFI\\ospab on the ESP (UEFI only)"),
         ("Upgrade an existing installation", "replaces the loader, kernel and boot config only; your data is not touched"),
+        ("Custom partitioning (advanced)", "edit the GPT yourself: create, delete, choose the ESP and the AETERNA partition"),
     ];
 
-    t(2, R_BODY + 8, tr("System check"), FG_TITLE);
-    check_line(R_BODY + 9, !img.kernel.is_empty(), tr("Kernel image"),
+    t(2, R_BODY + 10, tr("System check"), FG_TITLE);
+    check_line(R_BODY + 11,!img.kernel.is_empty(), tr("Kernel image"),
         &if img.kernel.is_empty() { String::from(tr("not found \u{2014} boot the live ISO")) } else { fmt_bytes(img.kernel.len() as u64) });
-    check_line(R_BODY + 10, !img.efi.is_empty(), tr("ospab UEFI loader"),
+    check_line(R_BODY + 12, !img.efi.is_empty(), tr("ospab UEFI loader"),
         &if img.efi.is_empty() { String::from(tr("not found \u{2014} boot the live ISO")) } else { fmt_bytes(img.efi.len() as u64) });
-    check_line(R_BODY + 11, usable > 0, tr("Storage devices"),
+    check_line(R_BODY + 13, usable > 0, tr("Storage devices"),
         &if disks.is_empty() { String::from(tr("no disks detected")) }
          else if usable == 0 { String::from(tr("all disks are smaller than 100 MiB")) }
          else { format!("{} {}", disks.len(), tr("found")) });
-    check_line(R_BODY + 12, !img.bios.is_empty(), tr("ospab BIOS loader"),
+    check_line(R_BODY + 14, !img.bios.is_empty(), tr("ospab BIOS loader"),
         &if img.bios.is_empty() { String::from(tr("not found \u{2014} the disk will boot on UEFI only")) }
          else { fmt_bytes(img.bios.len() as u64) });
-    t(2, R_BODY + 13, &format!("{}: {}", tr("Packages on the medium"), img.pkgs.len()), FG_DIM);
+    t(2, R_BODY + 15, &format!("{}: {}", tr("Packages on the medium"), img.pkgs.len()), FG_DIM);
 
     // Alongside mode needs UEFI: on BIOS it would replace the MBR boot code of another system.
     let bios_boot = ospab_os::arch::x86_64::boot::is_bios();
-    let fr = R_BODY + 15;
+    let fr = R_BODY + 17;
     let draw_foot = |along: bool| {
         for r in fr..fr + 5 { clear_panel_row(r); }
         if ready && along && bios_boot {
@@ -761,10 +766,11 @@ fn page_welcome(disks: &[VDisk], img: &Images, cfg: &mut Config) -> Nav {
         Pen::at(3, fr + 2).on(ERR_BG).put(tr("ospab.os live ISO with a disk of at least 100 MiB attached."), FG);
     }
 
-    let mut mode = if cfg.upgrade { 2 } else if cfg.alongside { 1 } else { 0 };
+    let mut mode = if cfg.custom { 3 } else if cfg.upgrade { 2 } else if cfg.alongside { 1 } else { 0 };
     loop {
         cfg.alongside = mode == 1;
         cfg.upgrade = mode == 2;
+        cfg.custom = mode == 3;
         if ready { draw_foot(cfg.alongside); }
         for (i, (name, desc)) in modes.iter().enumerate() {
             let selb = i == mode;
@@ -776,8 +782,9 @@ fn page_welcome(disks: &[VDisk], img: &Images, cfg: &mut Config) -> Nav {
             Pen::at(4, r + 1).put(&truncate(tr(desc), (width() as usize).saturating_sub(6)), FG_DIM);
         }
         match key() {
-            keyboard::KEY_UP => mode = (mode + 2) % 3,
-            keyboard::KEY_DOWN | '\t' => mode = (mode + 1) % 3,
+            keyboard::KEY_UP => mode = (mode + 3) % 4,
+            keyboard::KEY_DOWN | '\t' => mode = (mode + 1) % 4,
+            '4' => mode = 3,
             '1' => mode = 0,
             '2' => mode = 1,
             '3' => mode = 2,
@@ -802,7 +809,8 @@ fn page_disk(disks: &[VDisk], cfg: &mut Config) -> Nav {
     let mut sel = cfg.disk.unwrap_or(0).min(disks.len().saturating_sub(1));
     let mut msg: Option<String> = None;
     chrome(1, tr("Choose the target disk"), FG_TITLE,
-           tr(if cfg.alongside { "Existing systems are kept; only free space on this disk is used." }
+           tr(if cfg.custom { "You edit the partition table of this disk on the next pages." }
+           else if cfg.alongside { "Existing systems are kept; only free space on this disk is used." }
            else { "The whole disk is used. Everything on it will be erased." }),
            &[("\u{2191}\u{2193}", "Select"), ("Enter", "Use this disk"), ("Esc", "Back"), ("Q", "Quit")]);
     Pen::at(2, R_BODY).put(tr("DEVICE"), FG_DIM).pad(18).put(tr("SIZE"), FG_DIM).pad(30).put("BUS", FG_DIM).pad(38).put(tr("MODEL"), FG_DIM);
@@ -996,7 +1004,19 @@ const ALONG_LABELS: [&str; 7] = [
     "Adding the AETERNA GPT entry",
     "Verifying (read-back)",
 ];
-fn labels() -> &'static [&'static str; 7] { if is_alongside() { &ALONG_LABELS } else { &STEP_LABELS } }
+static CUSTOM_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+fn set_custom(on: bool) { CUSTOM_MODE.store(on, Ordering::Relaxed); }
+fn is_custom() -> bool { CUSTOM_MODE.load(Ordering::Relaxed) }
+const CUSTOM_LABELS: [&str; 7] = [
+    "Re-checking the partition table",
+    "Formatting the ESP (FAT32)",
+    "Copying loader, config and kernel",
+    "Preparing the AETERNA partition",
+    "Installing the BIOS loader",
+    "Writing the partition table",
+    "Verifying (read-back)",
+];
+fn labels() -> &'static [&'static str; 7] { if is_custom() { &CUSTOM_LABELS } else if is_alongside() { &ALONG_LABELS } else { &STEP_LABELS } }
 const STEP_LABELS: [&str; 7] = [
     "Creating partition table (GPT)",
     "Formatting EFI partition (FAT32)",
@@ -1050,7 +1070,10 @@ fn install_failed(i: usize, why: &str) {
     let r = R_CHECKS;
     draw_box(r, 6, FG_ERR, ERR_BG, "Installation failed");
     Pen::at(3, r + 1).on(ERR_BG).put(&format!("{} {} {} {}: ", tr("Step"), i + 1, tr("of"), labels().len()), FG_DIM).put(why, FG_ERR);
-    if is_alongside() {
+    if is_custom() {
+        Pen::at(3, r + 2).on(ERR_BG).put("The partition table is written last; other partitions were not modified.", FG);
+        Pen::at(3, r + 3).on(ERR_BG).put("Check the install log on the serial console and run the installer again.", FG);
+    } else if is_alongside() {
         Pen::at(3, r + 2).on(ERR_BG).put("Existing partitions were not modified. Files may remain in \\EFI\\ospab.", FG);
         Pen::at(3, r + 3).on(ERR_BG).put("Remove that folder from Windows/Linux before trying again.", FG);
     } else {

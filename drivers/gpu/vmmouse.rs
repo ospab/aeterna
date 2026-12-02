@@ -42,8 +42,8 @@ const VMWARE_PORT_HB:       u16 = 0x5659;     // High-bandwidth port (not used h
 // ─── Backdoor command numbers ─────────────────────────────────────────────────
 const CMD_GETVERSION:       u32 = 0x0A;
 const CMD_MESSAGE:          u32 = 0x1E;       // RPC messaging
-const CMD_ABSPOINTER_STATUS:u32 = 0x27;       // query pending packet count
-const CMD_ABSPOINTER_DATA:  u32 = 0x28;       // read next u32 from packet queue
+const CMD_ABSPOINTER_DATA:  u32 = 0x27;       // read packet data
+const CMD_ABSPOINTER_STATUS:u32 = 0x28;       // query pending packet count
 const CMD_ABSPOINTER_COMMAND:u32 = 0x29;      // send mouse command
 
 // ─── ABSPOINTER_COMMAND payloads ──────────────────────────────────────────────
@@ -85,6 +85,7 @@ pub struct MouseEvent {
 /// We manually save/restore rbx via push/pop.
 #[inline(always)]
 pub(crate) unsafe fn backdoor(cmd: u32, ebx_in: u32) -> (u32, u32, u32, u32) {
+    let tmp: u64;
     let mut rax: u32 = VMWARE_MAGIC;
     let mut rcx: u32 = cmd;
     let mut rdx: u32 = VMWARE_PORT as u32;
@@ -93,17 +94,18 @@ pub(crate) unsafe fn backdoor(cmd: u32, ebx_in: u32) -> (u32, u32, u32, u32) {
     core::arch::asm!(
         // Manually save/restore rbx because LLVM uses it as a base pointer
         // and forbids using it as an asm operand directly.
-        "push rbx",
+        "mov {tmp}, rbx",
         "mov ebx, {ebx_in:e}",
         "in eax, dx",
         "mov {rbx_out:e}, ebx",
-        "pop rbx",
+        "mov rbx, {tmp}",
+        tmp     = out(reg) tmp,
         ebx_in  = in(reg)  ebx_in,
         rbx_out = out(reg) rbx_out,
         inout("eax") rax,
         inout("ecx") rcx,
         inout("edx") rdx,
-        // nostack REMOVED — push/pop modifies the stack
+        // Preserves RSP and registers
         options(nomem),
     );
 
@@ -126,21 +128,21 @@ pub fn poll() -> Option<MouseEvent> {
 
     unsafe {
         // Query how many u32 words are pending
-        let (_ax, bx, _cx, _dx) = backdoor(CMD_ABSPOINTER_STATUS, 0);
-        let count = bx & 0xFFFF;
+        let (ax, _bx, _cx, _dx) = backdoor(CMD_ABSPOINTER_STATUS, 0);
+        let count = ax & 0xFFFF;
         if count < 4 {
             return None; // Not a full packet yet
         }
 
         // Read 4 words: [buttons_flags, x, y, z]
         // EBX=1 per call: request exactly 1 word from the queue each time
-        let (_ax, buttons_raw, _cx, _dx) = backdoor(CMD_ABSPOINTER_DATA, 1);
-        let (_ax, x,           _cx, _dx) = backdoor(CMD_ABSPOINTER_DATA, 1);
-        let (_ax, y,           _cx, _dx) = backdoor(CMD_ABSPOINTER_DATA, 1);
-        let (_ax, z_raw,       _cx, _dx) = backdoor(CMD_ABSPOINTER_DATA, 1);
+        let (flags, x, y, z) = backdoor(CMD_ABSPOINTER_DATA, 4);
 
-        let buttons = (buttons_raw & 0x07) as u8;
-        let scroll  = (z_raw as i32) as i8;
+
+
+
+        let buttons = (flags & 0x07) as u8;
+        let scroll  = (z as i32) as i8;
 
         LAST_X       = x;
         LAST_Y       = y;
@@ -178,8 +180,8 @@ pub fn init() -> bool {
         let (_ax, bx, _cx, _dx) = backdoor(CMD_ABSPOINTER_COMMAND, VMMOUSE_CMD_REQUEST_ABSOLUTE);
 
         // 3. Verify it worked: read status — expect non-error response
-        let (_ax, bx_status, _cx, _dx) = backdoor(CMD_ABSPOINTER_STATUS, 0);
-        if bx_status == 0xFFFF0000 {
+        let (ax_status, _bx, _cx, _dx) = backdoor(CMD_ABSPOINTER_STATUS, 0);
+        if ax_status == 0xFFFF0000 {
             serial::write_str("[VMMOUSE] Absolute mode request rejected by hypervisor\r\n");
             return false;
         }

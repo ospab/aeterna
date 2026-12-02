@@ -24,6 +24,8 @@ in `user/liboos/src/ipc.rs` (IPC), `user/liboos/src/mem.rs` (memory regions) and
 | -13 | PeerClosed | the other side is gone (channel closed, Reply dropped) |
 | -14 | TableFull | the process handle table is full (256) |
 | -15 | Timeout | the wait timed out |
+| -16 | WouldBlock | a non-blocking pipe call could not proceed |
+| -17 | NoChild | `wait`: the caller has no such child |
 
 ## Handles and rights
 
@@ -93,15 +95,122 @@ unchanged:
 | 0 | exit | code |
 | 1 | write | fd, buf*, len → bytes written |
 | 2 | read | fd, buf*, len → bytes read, 0 at end of input |
-| 3 | open | path*, path_len, flags (0 read, 1 write: create or empty, 2 read+write: create, keep; +4 append) → fd ≥ 3 |
+| 3 | open | path*, path_len, flags (0 read, 1 write: create or empty, 2 read+write: create, keep; +4 append; +8 close-on-exec) → lowest free fd |
 | 4 | close | fd → 0 |
-| 5 | seek | fd, offset, whence (0 set, 1 current, 2 end) → new offset |
+| 5 | seek | fd, offset, whence (0 set, 1 current, 2 end) → new offset; NotSupported for the console and pipes |
 
-fd 0, 1 and 2 exist in every process and cannot be closed. Descriptors are private to the
-process and are closed when it exits; at most 64 per process. `read(0)` on the console blocks
-for a typed line (echo, Backspace, Ctrl+D = end of input; Ctrl+C makes the shell kill the
-program). A closed or unknown descriptor returns -1. The filesystem calls need the FsRead and
-FsWrite capabilities.
+Every process has a table of at most 64 descriptors. A descriptor points to an open-file
+object; `dup`, `dup3`, `fcntl(F_DUPFD)` and `spawn` make more descriptors that point to the
+same object, so they share the file offset (and, for a pipe, the same end). The object goes
+away when the last descriptor to it is closed, and a process's descriptors are closed when it
+exits. A process that the kernel starts without a descriptor map has the console on 0 (stdin),
+1 (stdout) and 2 (stderr); they can be closed and replaced like any other. `read` on the
+console blocks for a typed line (echo, Backspace, Ctrl+D = end of input; Ctrl+C makes the
+shell kill the program). `open` returns the lowest free number, so after `close(0)` a new file
+becomes fd 0. A closed or unknown descriptor gives BadHandle (-11; it was -1 before). Reading
+a write end, writing a read end or the console's stdin, and so on, give BadHandle too. The
+file calls need the FsRead and FsWrite capabilities; pipes need none.
+
+## Paths, tasks, memory and system information
+
+Implementation: `core/syscall/mod.rs`. A path is a pointer and a length (at most 256 bytes).
+
+| No. | Call | Arguments → result |
+|---|---|---|
+| 6 | mkdir | path*, length → 0 (needs FsWrite) |
+| 7 | remove | path*, length → 0, NotFound if it cannot be removed (needs FsWrite) |
+| 8 | rename | from*, from length, to*, to length → 0 (needs FsWrite) |
+| 9 | stat | path*, length, out* → 0; 16 bytes: size (u64), 1 for a directory else 0 (u8), 7 zero bytes (needs FsRead) |
+| 20 | yield | → 0 |
+| 22 | getpid | → pid |
+| 23 | spawn (legacy) | name*, length, priority → pid of a task with no code. Needs Spawn or System. Use 404 to start programs |
+| 24 | preempt_control | disable (0 or 1) → 0; switches preemption off or on for the caller. No capability is checked |
+| 32 | waitpid (legacy) | pid → 0 after the task has finished; the exit status is not returned. Use 405 |
+| 40 | mmap | hint (ignored), size, flags (ignored) → address of new zeroed, writable pages |
+| 41 | munmap | address (page aligned), size → 0 |
+| 50 | sysinfo | what → value: 0 total memory, 1 usable memory (bytes), 2 number of tasks |
+| 51 | uptime | → 100 Hz ticks since boot |
+| 52 | get_tasks | → number of tasks |
+| 70 | cap_delegate | pid, capability (31 FsRead, 32 FsWrite, 37 Net, 38 System, 39 Device) → 0. The caller must hold the capability, and only a caller with System can grant it |
+| 80 | med_assign | id → 0; stores a number in the task. Needs System or MemHuge. Nothing reads it for scheduling (not tested) |
+| 110 | dev_detach | device (0 RTL8139, 1 NVMe) → 0; the in-kernel driver lets go. Needs Device |
+
+The numbers 60 to 62, 100, 120 to 122 and 130 (raw port I/O, `irq_wait`, `vfs_register`, shared
+memory by physical address, `dma_alloc`) are removed. Hardware is reached through handles
+(240 to 254).
+
+## Processes and descriptors (stage 0 item 5, stage 3 item 14)
+
+There is no `fork`. A process starts another with `spawn`: the kernel loads an ELF file from
+the VFS and gives the child exactly the descriptors the caller lists, and nothing else.
+Implementation: `core/proc.rs` (parent and child, wait), `core/pipe.rs`, `core/fd.rs`,
+`core/syscall/process.rs`. Safe wrappers: `user/liboos/src/process.rs`; the C library builds
+`posix_spawn`, `popen`, `pipe`, `dup2` and `waitpid` on them.
+
+| No. | Call | Arguments → result |
+|---|---|---|
+| 400 | pipe | fds_out* (two u32: read end, write end), flags (1 close-on-exec, 2 non-blocking) → 0 |
+| 401 | dup | fd → lowest free descriptor for the same open file (close-on-exec off) |
+| 402 | dup3 | old, new, flags (1 close-on-exec) → new. `new` is closed first if it is open. `old == new` is InvalidArgument (the C library's `dup2` handles it) |
+| 403 | fcntl | fd, cmd, arg → value. 0 F_DUPFD (arg = lowest number), 1030 F_DUPFD_CLOEXEC, 1 F_GETFD (1 = close-on-exec), 2 F_SETFD, 3 F_GETFL (access mode 0/1/2, plus 04000 if non-blocking), 4 F_SETFL (only 04000 counts), 1024 what the descriptor is: 1 console, 2 file, 3 pipe read end, 4 pipe write end |
+| 404 | spawn | req* → pid of the child. Needs the Spawn (or System) and FsRead capabilities |
+| 405 | wait | pid, status*, flags → pid of the child collected. `pid` -1 or 0: any child. flags 1 = WNOHANG (returns 0 if no child has finished). `status*` (0 = not wanted) gets an i32 |
+| 406 | getppid | → pid of the parent, 0 if none |
+
+New error codes: -16 WouldBlock (non-blocking read or write of an empty or full pipe; the
+C library maps it to EAGAIN), -17 NoChild (`wait`: the caller has no such child; ECHILD).
+
+### Pipes
+
+A pipe holds 16 KiB. `read` returns what is there (at most the length asked for) and sleeps
+while the pipe is empty and some write end is open; it returns 0 (end of input) when it is
+empty and every write end is closed, including the write ends of a process that has just
+died. `write` copies all the bytes, sleeping while the pipe is full; when every read end is
+closed it returns PeerClosed (-13; EPIPE), or the number of bytes already written. There are
+no signals, so no SIGPIPE. A process that is killed while it sleeps in a pipe call releases its
+descriptors like any other. Rule of thumb: close the ends you do not use, in every process
+that holds them, or the other side never sees the end of input.
+
+### spawn
+
+The request is twelve u64 fields (in this order):
+
+| Field | Meaning |
+|---|---|
+| path_ptr, path_len | absolute path of an ELF file (at most 256 bytes) |
+| argv_ptr, argv_len, argc | `argc` strings, each ended by a NUL byte, one after another (at most 16 KiB, 512 strings). They become argv; the program name is argv[0] and is not added |
+| envp_ptr, envp_len, envc | the same for the environment ("NAME=value"; at most 32 KiB) |
+| fdmap_ptr, fdmap_count | `count` pairs of i32 (descriptor in the child, descriptor in the caller), at most 64. The child gets these and nothing else; close-on-exec flags of the caller do not matter and the child's copies have the flag off |
+| flags | bit 0: also pass every descriptor of the caller that is not close-on-exec, under the same number (the map entries win) |
+| caps | capabilities of the child as a bit mask: 1 Serial, 2 FsRead, 4 FsWrite, 8 Framebuf, 16 Net, 32 Spawn, 64 Device, 128 System. The child gets those of the mask the caller holds (a caller with System can give any). 0 = the caller's own, without Device and System. Serial is always there |
+
+The child has no handles and starts in a new address space with the stack set up as for a
+program the kernel starts: argc, argv, envp, auxv. Errors: NotFound (no such file),
+InvalidArgument (not a static x86-64 ELF, or a bad request), BadHandle (a descriptor in the
+map is not open), PermissionDenied, OutOfMemory (also: no free task slot), TableFull (the
+process table, 256 children and uncollected zombies, is full), BadAddress.
+
+### wait
+
+`wait` collects a child that was started with `spawn` by the calling process. The status is
+the one POSIX programs expect: `(exit code & 0xFF) << 8` when the child called `exit`, and
+the signal number (9) in the low bits when the kernel ended it (a fault, `proc_signal`,
+`kill`). `exit(-1)` is reported as exit code 255. Without `WNOHANG` the call sleeps until a
+child has finished. A child that nobody collects stays as a small entry (a zombie) until the
+parent exits.
+
+When a process exits, its children get a new parent: `seed` once it runs (it is the
+"subreaper"), or nobody. A child without a parent is forgotten when it exits and cannot be
+waited for. Processes that the kernel itself starts (boot tests, the shell's programs,
+drivers) have no parent entry; use `process_wait` on a Process handle or the old `waitpid`
+(32) for those.
+
+### Not done
+
+`execve` (replace the image of the current process): not implemented. The kernel call 404
+covers what `fork` plus `exec` is used for. There are no signals; `proc_signal` (300) kills.
+The child's working directory is not inherited (the kernel has none; the C library keeps one
+per process and the child starts in "/").
 
 ## Shared memory (stage 2, item 12)
 
@@ -180,7 +289,10 @@ needs the Framebuf capability (the shell gives it to every program it starts).
 | 262 | screen_flush | → 0; the caller must own the screen |
 | 263 | kbd_mode | raw (0 or 1) → 0 |
 | 264 | kbd_event | → event, 0 if the queue is empty |
+| 265 | mouse_poll | packet* → 1 if a packet was written, 0 if there is no event; the caller must own the screen. The packet is 24 bytes: `dx`, `dy` (i32), `abs_x`, `abs_y` (u32), `buttons`, `is_absolute` (u8), `scroll` (i8), padding |
+| 266 | screen_flush_rect | x \| y << 32, w \| h << 32 → 0; as screen_flush, for one rectangle |
 | 270 | clock_ns | → monotonic nanoseconds since boot |
+| 310 | screen_wait_vblank | → 0 after the start of a vertical blank, -7 if not supported |
 
 screen_acquire: maps the boot framebuffer into the caller (read/write, no-execute, uncached,
 as an MmioRegion mapping) and writes 32 bytes to `info*`: `addr: u64`, `width: u32`,
@@ -209,6 +321,13 @@ the screen and the keyboard. Text pasted with Ctrl+V and serial input are not de
 mode.
 
 clock_ns: monotonic, from the TSC when it is calibrated (otherwise the 100 Hz tick).
+
+screen_wait_vblank (310): the caller must own the screen (else -3 permission denied). Blocks
+(polling, at most 40 ms per phase) until the next vertical blank begins. Returns 0 on success.
+Returns -7 when there is no vblank source: every GPU except AMD DCN 2.1 APUs (Renoir, Cezanne,
+Lucienne, Barcelo), all virtual machines, and a timeout. On -7 the program keeps its own 60 Hz
+pacing. Intended use in the desktop: call it before `screen_flush_rect` in the frame loop and
+fall back to software pacing the first time it returns -7. liboos: `screen::wait_vblank()`.
 
 ## Audio (sound output)
 
@@ -270,7 +389,7 @@ New Resource kind `PCI` (2): list and claim PCI functions. Only the kernel creat
 | No. | Call | Arguments → result |
 |---|---|---|
 | 290 | pci_enum | resource (PCI, READ), index, out* → 0; fills a 168-byte `PciInfo` (bdf, ids, class, IRQ line and pin, owner 0 free / 1 kernel / 2 ring 3, MSI and MSI-X capability offsets, 6 BARs: base, size, flags 1 present, 2 I/O, 4 64-bit, 8 prefetchable). NotFound past the last function |
-| 291 | pci_claim | resource (PCI, WRITE), bdf (bus<<8 \| dev<<3 \| func), flags → PciDevice handle. Flag 1: take the function from an in-kernel driver (it must support release, today the e1000). Busy if owned; NotSupported if the kernel driver cannot let go |
+| 291 | pci_claim | resource (PCI, WRITE), bdf (bus<<8 \| dev<<3 \| func), flags → PciDevice handle. Flag 1: take the function from an in-kernel driver (it must support release, today the e1000 and the RTL8139). Busy if owned; NotSupported if the kernel driver cannot let go |
 | 292 | pci_open | device (WRITE), kind, index → handle. Kind 0: memory BAR `index` as MmioRegion (the BAR must be page aligned, not in RAM); 1: I/O BAR as IoPortRange; 2: the legacy interrupt line as Interrupt (Busy if an in-kernel driver of another function shares the line) |
 | 293 | pci_cfg_read | device (READ), offset, size (1, 2, 4) → value |
 | 294 | pci_cfg_write | device (WRITE), offset, size, value → 0. Refused (PermissionDenied) for offsets 0..3, the BARs (0x10..0x27) and the ROM base and capability pointer (0x30..0x34) |
@@ -278,6 +397,7 @@ New Resource kind `PCI` (2): list and claim PCI functions. Only the kernel creat
 | 296 | proc_spawn | req* → Process handle (READ, WRITE) of the child. `req` is 10 u64 words: path ptr and length, arguments (NUL-separated strings) ptr and length, number of handles (at most 4), 4 handle values, and the child pid written back at offset 72. Needs the Spawn (or System) and FsRead capabilities. The child gets copies of the handles (each needs TRANSFER) as its handles 1, 2, ... and only the Serial capability |
 | 297 | fs_readdir | path*, length, buf*, buf length → bytes; names separated by `\n`, `/` after a directory. Needs FsRead |
 | 298 | klog_write | level, msg*, length (at most 160) → 0; the line goes to the serial log (`[drv] ...`) and to the kernel event log that `dmesg` shows. Needs Serial |
+| 300 | proc_signal | pid, signal. Same effect as the shell's `kill`, for ring-3 processes only. Needs Framebuf or System. 0 = done, -2 = no capability, -1 = kernel thread, pid 0/1 or unknown pid. liboos: `sys::proc_signal` |
 | 299 | netdrv_ctl | op, a, b, c. Op 0: attach (a device, b notification WRITE, c MemoryRegion that is contiguous DMA memory) the packet ring to the kernel network stack; 1: poll, run the stack's receive path now; 2: detach; 3: status. Ring layout: `net/ext.rs` |
 
 Changed: `mem_create_contig` (243) takes a third argument, `flags` (bit 0: map uncached), and
@@ -287,3 +407,90 @@ memory for its own device. `irq_alloc_msi` (254) also takes the `PciDevice` hand
 When the last handle to a `PciDevice` is closed (or its holder exits), the function is
 released: bus master is switched off and the owner is "free" again. The claim table marks storage,
 display, audio, bridge and USB functions as kernel-owned, and the NIC the kernel network stack uses.
+
+## Sockets
+
+Implementation: `core/syscall/net.rs` over the kernel stack in `net/` (UDP in `net/udp.rs`, TCP in
+`net/tcp.rs`); wrapper `user/liboos/src/net.rs` (`Socket`, `Addr`, `poll`, `resolve`); user: the
+OSTP client `apps/ostp`. Every call except 352 and 353 needs the Net (or System) capability; the
+shell gives it to every program it starts.
+
+IPv4 only. `ip` is the address as a big-endian u32 (`10.0.2.2` = `0x0A000202`), `port` a plain
+number. A socket id is a small integer that belongs to the process that opened it; another
+process gets BadHandle (-11) for it. An address record (`addr_out`, `from`) is 8 bytes: the IP
+address, the port big-endian, 2 zero bytes.
+
+| No. | Call | Arguments → result |
+|---|---|---|
+| 340 | sock_open | kind (1 UDP, 2 TCP) → socket id. TableFull (-14) when 64 sockets are open in all |
+| 341 | sock_bind | id, ip, port → 0. UDP: port 0 picks a free port from 32768..49151; a port another socket has gives Busy (-5). TCP: the port for sock_listen |
+| 342 | sock_connect | id, ip, port → 0. UDP: sets the peer (sock_send goes there, datagrams from others are not delivered), binds a port first if needed. TCP: connects, waits up to 10 s; Timeout (-15), PeerClosed (-13) when refused |
+| 343 | sock_listen | id → 0. TCP socket bound to a port; Busy if the port has a listener |
+| 344 | sock_accept | id, addr_out*, timeout_ms → new socket id; the peer's address to addr_out (0: not wanted). Timeout (-15) if no connection came |
+| 345 | sock_send | id, buf*, len, flags → bytes. UDP: one datagram to the peer, at most 1472 bytes (larger: InvalidArgument). TCP: queues all of it, waiting for room; flag 1 (non-blocking): queues what fits, Timeout if nothing does |
+| 346 | sock_sendto | id, buf*, len, ip, port → bytes. UDP only |
+| 347 | sock_recv | id, buf*, len, timeout_ms → bytes. Waits up to timeout_ms (0: does not wait). UDP: one datagram, cut to len. TCP: what is there; 0 = the peer closed (end of stream); PeerClosed after a reset; Timeout if nothing came |
+| 348 | sock_recvfrom | id, buf*, len, timeout_ms, from* → bytes; as sock_recv, and the sender's address to from |
+| 349 | sock_close | id → 0. TCP: sends what is queued and a FIN, waits up to 3 s for the peer's ACK |
+| 350 | sock_poll | fds*, count (at most 64), timeout_ms → entries with events. Each entry is 8 bytes: id (u32), events (u16), revents (u16, written back). Events: 1 IN (data, a connection to accept, or end of stream), 2 OUT (room to send); always reported: 4 HUP (reset or refused), 8 INVALID (not an open socket of this process) |
+| 351 | sock_info | id, out* → 0; 20 bytes: kind (1 UDP, 2 TCP), state (1 open, 2 listening, 3 connected, 4 peer closed, 5 closed), 2 zero bytes, local ip, local port (u16 LE), remote port (u16 LE), remote ip, 4 zero bytes |
+| 352 | clock_unix | → seconds since 1970-01-01 UTC (RTC, or NTP after `ntpdate`). No capability needed |
+| 353 | getrandom | buf*, len (at most 4096) → 0; bytes from RDRAND. NotSupported (-7) on a CPU without RDRAND (QEMU: `-cpu max`); there is no weaker fallback. No capability needed |
+| 354 | net_resolve | name*, len, out* → 0; the IPv4 address (4 bytes) as the kernel resolves the name: a literal, /etc/hosts, the DNS cache, then the servers of /etc/resolv.conf and DHCP. NotFound (-4) without an answer |
+
+Waiting: sock_recv, sock_recvfrom, sock_accept and sock_poll poll the network card, then sleep
+one timer tick (10 ms) at a time until the condition holds or the timeout passes, so a waiting
+program leaves the CPU to the shell and other programs. sock_poll is how one loop serves many
+sockets: wait on all of them, then call the non-waiting forms (timeout 0, flag 1).
+
+TCP sockets that are never read keep the kernel's retransmit timers running through sock_poll
+and sock_recv. The kernel has 16 TCP connections in all (a loopback connection uses two) with
+16 KiB buffers each way.
+
+Loopback: packets to 127/8 and to the machine's own address go through a queue that the next
+receive poll delivers (before 2026-11 they were handed to the receive path inside the sender,
+and packets to 127.0.0.1 were dropped). A program can serve other programs on 127.0.0.1, for
+example a local proxy.
+
+Cleanup: when a process exits or is killed, its UDP sockets are freed at once; its TCP
+connections are reset (RST) by the next socket call of any program, because the exit path must
+not wait on the network.
+
+Example: `apps/ostp` (the OSTP client: a UDP or TCP carrier to the server, a SOCKS5 and HTTP
+CONNECT proxy on 127.0.0.1:1088 and a control socket on UDP 127.0.0.1:1089, all in one sock_poll
+loop).
+
+## Kernel HTTP client (280)
+
+Implementation: `core/syscall/ostp.rs`; wrappers `http_get` and `http_fetch` in
+`user/liboos/src/ostp.rs`. Needs Net or System. The number is historical: it used to control an
+OSTP client inside the kernel. That client is removed.
+
+| No. | Call | Arguments → result |
+|---|---|---|
+| 280 | op 6, http_get | request* (url pointer u64, url length u32, output pointer u64, maximum u32) → body bytes, at most 512 KiB |
+| 280 | op 9, http_fetch | request* (the same four fields, then a pointer to the reply record) → body bytes, at most 1 MiB. The record holds status (u32), truncated (u32), content type length, URL length (u32), content type (64 bytes), final URL (512 bytes) |
+
+The first argument is the operation, the second the request. Other operations give
+InvalidArgument. The client follows `/etc/proxy.conf` ([Networking](networking.md)).
+
+## Kernel self-tests (360)
+
+`selftest` (id, argument) → 0 pass, 1 fail, -1 unknown id. Ids: 1 memory, 2 scheduler, 3 network,
+4 audio, 5 benchmark (argument: iterations), 6 network diagnostics. The output goes to the
+console. It is used by the `testbox` package. No capability is checked.
+
+## C library support (380 to 399)
+
+Used by the C library ([C programs](dev/c-programs.md)); the range 380 to 399 is reserved for
+such calls. No capability is needed.
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 380 | `set_fs_base` | RDI = address | 0, or -3 if the address is not in user space. Sets IA32_FS_BASE of the calling process; the scheduler loads it on every switch to the process. It starts as 0 |
+| 381 | `clock_real_ns` | none | Unix time in nanoseconds (wall clock, same source as `date`) |
+
+Start-up: besides `AT_PAGESZ` and `AT_ENTRY`, the auxiliary vector has `AT_PHDR`, `AT_PHENT` and
+`AT_PHNUM` when the program headers lie inside a loaded segment (the linker script
+`libc/oos.ld` puts them there; `user/link.ld` does not, then the three entries are absent).
+Without them the C library does not find the thread-local segment (`PT_TLS`).

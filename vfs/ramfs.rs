@@ -112,8 +112,8 @@ impl RamFs {
                         "ID=ospab\n",
                         "VERSION=\"", env!("OSPAB_VERSION"), "\"\n",
                         "VERSION_ID=", env!("OSPAB_VERSION"), "\n",
-                        "PRETTY_NAME=\"ospab.os ", env!("OSPAB_VERSION"), " (kernel AETERNA)\"\n",
-                        "KERNEL=AETERNA\n",
+                        "PRETTY_NAME=\"ospab.os ", env!("OSPAB_VERSION"), " (kernel æterna)\"\n",
+                        "KERNEL=æterna\n",
                         "LICENSE=AGPL-3.0-only\n",
                     ).as_bytes() as &[u8],
                 )),
@@ -123,7 +123,7 @@ impl RamFs {
             tree.insert(
                 String::from("/etc/motd"),
                 RamNode::File(Vec::from(
-                    b"Welcome to ospab.os (AETERNA Microkernel)\nType 'help' for available commands.\n" as &[u8],
+                    "Welcome to ospab.os (æterna Microkernel)\nType 'help' for available commands.\n".as_bytes(),
                 )),
             );
 
