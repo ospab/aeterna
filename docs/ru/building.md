@@ -41,8 +41,9 @@ wsl.exe -d Debian -e bash -lc 'cd /mnt/d/ospab-projects/ospab.os-v2 && ./build.s
 
 ## Пакеты на ISO
 
-`ISO_PACKAGES` — список имён файлов из `apps/dist/` через пробел. Установщик предлагает эти
-пакеты без сети.
+`ISO_PACKAGES` — список имён файлов из `apps/dist/` через пробел. Live-система устанавливает эти
+пакеты при загрузке (строка лога `Packages: N from the boot medium installed`), а установщик
+предлагает их без сети.
 
 ```bash
 ISO_PACKAGES="desktop-0.1.2.tmt testbox-0.2.0.tmt ostp-0.2.0.tmt" ./build.sh

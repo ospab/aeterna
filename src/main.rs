@@ -370,6 +370,16 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     // ══════════════════════════════════════════════
     // Phase 4.5: Userland
     // ══════════════════════════════════════════════
+    // Packages on the boot medium (ISO): usable in the live system right away. The installer
+    // entry leaves them to the installer, which copies them to the disk.
+    if ospab_os::arch::x86_64::boot::cmdline_get("mode") != "installer" {
+        let (ok, bad) = installer::install_bundled_live();
+        if bad > 0 {
+            boot_log!(Status::Warn, "Packages", "{} from the boot medium installed, {} failed", ok, bad);
+        } else if ok > 0 {
+            boot_log!(Status::Ok, "Packages", "{} from the boot medium installed", ok);
+        }
+    }
     ospab_os::userspace::seed::init();
     ospab_os::plum::init();
     boot_log!(Status::Ok, "Shell", "plum");

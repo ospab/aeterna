@@ -478,6 +478,38 @@ fn get_bios_binary() -> &'static [u8] {
     &[]
 }
 
+/// Live system: install the packages on the boot medium into the RAM file system, the way
+/// `tomato install <file.tmt>` does, so they work without installing to disk. Packages that
+/// are already installed are left alone. Returns (installed, failed).
+pub fn install_bundled_live() -> (usize, usize) {
+    use ospab_os::plum::io;
+    let pkgs = get_packages();
+    if pkgs.is_empty() {
+        return (0, 0);
+    }
+    // tomato prints progress; keep it off the boot screen.
+    let depth = io::depth();
+    io::push(io::Sink::Null, io::ErrSink::Null, io::Stdin::Console);
+    let (mut ok, mut bad) = (0usize, 0usize);
+    for p in &pkgs {
+        let name = match ospab_os::userspace::tomato::tmt_parse_header(p.data) {
+            Some(h) => h.name,
+            None => { bad += 1; continue; }
+        };
+        if ospab_os::fs::exists(&format!("/var/lib/tomato/local/{}", name)) {
+            continue;
+        }
+        if ospab_os::userspace::tomato::install_package_bytes(p.data, &format!("/packages/{}", p.file)) {
+            ok += 1;
+        } else {
+            slog("[PKG] could not install "); slog(&p.file); slog("\r\n");
+            bad += 1;
+        }
+    }
+    io::truncate(depth);
+    (ok, bad)
+}
+
 /// Packages on the medium: boot modules whose path is /packages/<name>.tmt (scripts/mkiso.sh
 /// copies apps/dist/*.tmt there and lists them as modules in ospab.cfg).
 fn get_packages() -> Vec<Pkg> {

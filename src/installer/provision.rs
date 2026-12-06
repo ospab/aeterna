@@ -124,12 +124,15 @@ pub fn add_packages(cfg: &Config, img: &Images, tree: &mut BTreeMap<String, RamN
         };
         let source = format!("/packages/{}", p.file);
         slog("[INSTALLER] preinstall "); slog(&p.file); slog("\r\n");
+        let rec_path = format!("/var/lib/tomato/local/{}", hdr.name);
+        // The live system may have installed it already at boot (install_bundled_live): then
+        // only copy its files and leave them in the live system.
+        let pre = ospab_os::fs::exists(&rec_path);
         // tomato writes into the live file system; nothing of it must reach the live disk copy.
-        if !ospab_os::userspace::tomato::install_package_bytes(p.data, &source) {
+        if !pre && !ospab_os::userspace::tomato::install_package_bytes(p.data, &source) {
             bad.push(format!("{}: tomato refused it", p.file));
             continue;
         }
-        let rec_path = format!("/var/lib/tomato/local/{}", hdr.name);
         let rec = ospab_os::fs::read_file(&rec_path).unwrap_or_default();
         let mut paths: Vec<String> = Vec::new();
         for line in core::str::from_utf8(&rec).unwrap_or("").lines() {
@@ -149,9 +152,11 @@ pub fn add_packages(cfg: &Config, img: &Images, tree: &mut BTreeMap<String, RamN
         tree.insert(rec_path.clone(), RamNode::File(rec));
         if ok { done.push(format!("{} {}", hdr.name, hdr.pkg_version)); }
         else { bad.push(format!("{}: some files could not be read back", p.file)); }
-        // Undo in the live system
-        for path in &paths { ospab_os::fs::remove(path); }
-        ospab_os::fs::remove(&rec_path);
+        // Undo in the live system (only what was installed here)
+        if !pre {
+            for path in &paths { ospab_os::fs::remove(path); }
+            ospab_os::fs::remove(&rec_path);
+        }
     }
     io::truncate(depth);
     (done, bad)

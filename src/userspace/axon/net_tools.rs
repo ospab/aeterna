@@ -1171,6 +1171,8 @@ pub struct HttpReply {
     pub body: alloc::vec::Vec<u8>,
     /// The body is shorter than announced or was cut at the size limit.
     pub truncated: bool,
+    /// Why the body is truncated ("got X of Y bytes, TimedOut"), empty otherwise.
+    pub detail: alloc::string::String,
 }
 
 /// GET `url` (http:// or https://) and return the response body. Follows up to 5
@@ -1179,7 +1181,7 @@ pub struct HttpReply {
 pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
     let r = http_fetch(url, max_bytes)?;
     if r.status != 200 { return Err(format!("{}: HTTP {}", url, r.status)); }
-    if r.truncated { return Err(format!("{}: truncated or larger than {} bytes", url, max_bytes)); }
+    if r.truncated { return Err(format!("{}: download incomplete: {}", url, r.detail)); }
     Ok(r.body)
 }
 
@@ -1201,6 +1203,12 @@ pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, alloc::strin
 
         let mut acc: Vec<u8> = Vec::with_capacity(16 * 1024);
         let mut buf = [0u8; 4096];
+        // Receive in steps of RECV_STEP ticks (100 Hz); give up after RECV_IDLE_MAX steps
+        // in a row without data. `why` keeps the error that ended the transfer.
+        const RECV_STEP: u64 = 500;
+        const RECV_IDLE_MAX: u32 = 6;
+        let mut idle = 0u32;
+        let mut why: Option<String> = None;
         // Headers + body are read until complete; body limit applies to the whole buffer.
         let limit = max_bytes.saturating_add(16 * 1024);
         if use_tls {
@@ -1214,10 +1222,13 @@ pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, alloc::strin
             if tls.send(req.as_bytes()).is_err() { tls.close(); return Err(String::from("TLS send failed")); }
             loop {
                 if check_ctrl_c() { tls.close(); return Err(String::from("interrupted")); }
-                match tls.recv(&mut buf, 1000) {
+                match tls.recv(&mut buf, RECV_STEP) {
                     Ok(0) => break,
-                    Ok(n) => acc.extend_from_slice(&buf[..n]),
-                    Err(_) => break,
+                    Ok(n) => { acc.extend_from_slice(&buf[..n]); idle = 0; }
+                    // A pause is normal on mobile links (loss, retransmission): keep
+                    // waiting up to RECV_IDLE_MAX steps without data.
+                    Err(e) if e == "TLS: receive timeout" && idle + 1 < RECV_IDLE_MAX => idle += 1,
+                    Err(e) => { why = Some(String::from(e)); break; }
                 }
                 if http_response_complete(&acc, false) || acc.len() > limit { break; }
             }
@@ -1229,10 +1240,11 @@ pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, alloc::strin
             }
             loop {
                 if check_ctrl_c() { crate::userspace::net::tcp::tcp_close(conn); return Err(String::from("interrupted")); }
-                match crate::userspace::net::tcp::tcp_recv(conn, &mut buf, 1000) {
+                match crate::userspace::net::tcp::tcp_recv(conn, &mut buf, RECV_STEP) {
                     Ok(0) => break,
-                    Ok(n) => acc.extend_from_slice(&buf[..n]),
-                    Err(_) => break,
+                    Ok(n) => { acc.extend_from_slice(&buf[..n]); idle = 0; }
+                    Err(crate::userspace::net::tcp::TcpError::TimedOut) if idle + 1 < RECV_IDLE_MAX => idle += 1,
+                    Err(e) => { why = Some(format!("{:?}", e)); break; }
                 }
                 if http_response_complete(&acc, false) || acc.len() > limit { break; }
             }
@@ -1272,11 +1284,23 @@ pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, alloc::strin
         let body_raw = &acc[sep + 4..];
         let mut body = if chunked { decode_chunked(body_raw) } else { body_raw.to_vec() };
         let mut truncated = false;
+        let mut detail = String::new();
         if let Some(cl) = clen {
-            if !chunked && body.len() < cl { truncated = true; }
+            if !chunked && body.len() < cl {
+                truncated = true;
+                detail = format!("got {} of {} bytes", body.len(), cl);
+            }
         }
-        if body.len() > max_bytes { body.truncate(max_bytes); truncated = true; }
-        return Ok(HttpReply { status, content_type: ctype, final_url: cur, body, truncated });
+        if body.len() > max_bytes {
+            body.truncate(max_bytes);
+            truncated = true;
+            detail = format!("larger than {} bytes", max_bytes);
+        }
+        if truncated {
+            if let Some(w) = why { detail = format!("{}, {}", detail, w); }
+            crate::arch::x86_64::serial::write_str(&format!("[HTTP] {}: truncated: {}\r\n", cur, detail));
+        }
+        return Ok(HttpReply { status, content_type: ctype, final_url: cur, body, truncated, detail });
     }
     Err(String::from("too many redirects"))
 }
