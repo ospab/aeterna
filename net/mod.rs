@@ -30,6 +30,7 @@ pub mod dns;
 pub mod sntp;
 pub mod tls;
 pub mod resolver;
+pub mod netconsole;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -202,6 +203,7 @@ pub fn usb_link_changed() {
         crate::klog::boot("USB network adapter up");
     }
     RUNNING.store(false, Ordering::Release);
+    netconsole::flush();
 }
 
 /// Switch the stack to the ring-3 NIC driver (net/ext.rs).
@@ -399,6 +401,7 @@ pub fn init() -> bool {
     }
     crate::arch::x86_64::serial::write_str("\r\n");
     configure_ip();
+    netconsole::flush();
     true
 }
 

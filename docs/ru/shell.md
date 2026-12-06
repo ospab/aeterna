@@ -50,7 +50,7 @@
 |---|---|
 | файлы | `du df tree find xxd diff awk` |
 | система | `ps kill help version uname whoami hostname date free lsmem uptime dmesg sync changelog reboot shutdown` |
-| диски, сеть | `lsblk fdisk mkfs mount fsck snap ip ping nslookup curl traceroute netstat ntpdate lspci irqstat` |
+| диски, сеть | `lsblk fdisk mkfs mount fsck snap ip ping nslookup curl traceroute netstat ntpdate netconsole lspci irqstat` |
 | приложения | `tomato seed clip display soundtest vol mute dump_disk` |
 
 `grape`, `doom`, `top`, `install` и `tutor` рисуют на всём экране или сами читают клавиатуру; под
@@ -101,7 +101,8 @@
   `sort`, `uniq`, `cut`, `tr`, `rev`, `nl`, `xxd`, `diff`, `awk` (подмножество), `seq`, `printf`,
   `xargs`, `yes`.
 - Система: `version [-a]`, `uname`, `date`, `uptime`, `hostname`, `free`, `lsmem`, `ps [aux]`,
-  `top`, `kill`, `dmesg`, `lspci`, `irqstat`, `shutdown`, `reboot`.
+  `top`, `kill`, `dmesg` (весь журнал ядра; см. [Сеть](networking.md#журнал-ядра-dmesg-и-netconsole)),
+  `lspci`, `irqstat`, `shutdown`, `reboot`.
 - Диски: `lsblk`, `fdisk -l`, `mkfs`, `mount`, `fsck`, `snap`, `install`.
 - Сеть: `ip` (`ip a`, `ip link`, `ip r`), `ping`, `nslookup`, `curl`, `traceroute`, `netstat`,
   `ntpdate`. См. [Сеть и OSTP](networking.md); `ostp` - это пакет.

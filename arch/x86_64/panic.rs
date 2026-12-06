@@ -88,6 +88,9 @@ fn panic(info: &PanicInfo) -> ! {
     let location = info.location().map(|l| (l.file(), l.line(), l.column()));
     render_panic_screen(location, &info.message(), exception.as_ref(), false);
 
+    // Best effort: the report to netconsole (after the screen, so a hang here costs nothing).
+    crate::net::netconsole::flush_panic();
+
     // Safe halt loop — low power, never returns
     loop {
         unsafe { asm!("hlt"); }

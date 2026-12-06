@@ -168,6 +168,7 @@ pub fn try_read_key() -> Option<char> {
     if let Some(c) = pop_pasted() { return Some(c); }
     if let Some(c) = serial_key() { return Some(c); }
     crate::xhci::poll(true); // USB HID keyboards inject set-1 scancodes into the same buffer
+    crate::net::netconsole::flush(); // the console waits for input: send new log text
     let scancode = crate::arch::x86_64::idt::kb_irq_read()?;
 
     // Extended scancode prefix
@@ -443,6 +444,7 @@ pub fn raw_release(pid: u32) -> bool {
 /// 0 when the queue is empty.
 pub fn raw_event() -> i64 {
     crate::xhci::poll(true);
+    crate::net::netconsole::flush();
     while let Some(sc) = crate::arch::x86_64::idt::kb_irq_read() {
         if sc == 0xE0 {
             RAW_EXT.store(true, Ordering::Relaxed);

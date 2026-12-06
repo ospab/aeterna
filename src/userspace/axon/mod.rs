@@ -30,6 +30,7 @@ use crate::userspace::plum::io;
 
 pub mod disk_tools;
 pub mod lspci;
+pub mod log_tools;
 pub mod net_tools;
 pub mod netstat;
 pub mod clip;
@@ -121,6 +122,8 @@ pub fn run(name: &str, args: &[String]) -> bool {
         "fsck" => disk_tools::run_fsck(&joined()),
         "snap" => disk_tools::run_snap(&joined()),
         "mount" => disk_tools::run_mount(&joined()),
+        "dmesg" => log_tools::cmd_dmesg(&joined()),
+        "netconsole" => log_tools::cmd_netconsole(&joined()),
         _ => return false,
     }
     true
@@ -134,6 +137,7 @@ pub fn command_list() -> &'static [&'static str] {
         "nl", "xxd", "diff", "awk", "basename", "dirname", "seq", "yes", "printf", "xargs",
         "sleep", "ps", "top", "kill", "netstat", "ping", "traceroute", "ip", "curl", "nslookup",
         "lspci", "irqstat", "fdisk", "lsblk", "mkfs", "mount", "fsck", "snap", "clip", "display",
+        "dmesg", "netconsole",
     ]
 }
 

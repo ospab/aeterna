@@ -54,6 +54,55 @@ Notes:
 - QEMU: `-device qemu-xhci,id=x -netdev user,id=n0 -device usb-net,netdev=n0,bus=x.0` (RNDIS).
   `device_add` / `device_del` in the monitor test plugging and unplugging.
 
+## Kernel log: dmesg and netconsole
+
+Everything the kernel writes to the serial console also goes into a 1 MiB ring in memory. This
+works without a serial port, so it is the log to use on laptops.
+
+```
+# dmesg                    the whole log since boot (the last 1 MiB)
+# dmesg | grep USB-NET     filter it
+# dmesg | tail -40         the end
+# dmesg > /tmp/boot.log    save it
+# dmesg -e                 the short event list (the old dmesg)
+```
+
+netconsole sends the same log to another computer over UDP: first everything logged since boot,
+then new lines while the console waits for input. The target must be on the same network, for
+example a PC on the Wi-Fi of the phone that gives the USB tethering.
+
+On the PC (Windows), in the repository folder:
+
+```
+powershell -ExecutionPolicy Bypass -File tools\netconsole.ps1
+```
+
+The script prints the PC's IPv4 addresses, shows what arrives and appends it to
+`netconsole-<date>.log`. Windows Firewall must allow inbound UDP 6666; Windows may ask on the
+first run, or as administrator:
+
+```
+New-NetFirewallRule -DisplayName "ospab netconsole" -Direction Inbound -Protocol UDP -LocalPort 6666 -Action Allow
+```
+
+On Linux or macOS: `nc -klu 6666`.
+
+On ospab.os:
+
+```
+# netconsole 192.168.1.50        send to this address, port 6666
+# netconsole 192.168.1.50:7000   another port
+# netconsole                     status: target, bytes and packets sent
+# netconsole off
+```
+
+The target is kept in `/etc/netconsole.conf`. The kernel command line option
+`netconsole=IP[:PORT]` turns it on from boot; the log is sent as soon as the network is up.
+At a kernel panic the part not sent yet goes out before the halt. Packets go from UDP port 6665. If more
+than 1 MiB is logged before it is sent, the oldest part is lost and a
+`[netconsole] N bytes lost` line says so. Use the PC's address on the local network, not
+a public one.
+
 ## OSTP
 
 [OSTP](https://github.com/ospab/ostp) is the ospab stealth transport. The client is the package

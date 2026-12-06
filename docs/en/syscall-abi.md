@@ -428,7 +428,7 @@ New Resource kind `PCI` (2): list and claim PCI functions. Only the kernel creat
 | 295 | pci_info | device (READ), out* → 0; same `PciInfo` |
 | 296 | proc_spawn | req* → Process handle (READ, WRITE) of the child. `req` is 10 u64 words: path ptr and length, arguments (NUL-separated strings) ptr and length, number of handles (at most 4), 4 handle values, and the child pid written back at offset 72. Needs the Spawn (or System) and FsRead capabilities. The child gets copies of the handles (each needs TRANSFER) as its handles 1, 2, ... and only the Serial capability |
 | 297 | fs_readdir | path*, length, buf*, buf length → bytes; names separated by `\n`, `/` after a directory. Needs FsRead |
-| 298 | klog_write | level, msg*, length (at most 160) → 0; the line goes to the serial log (`[drv] ...`) and to the kernel event log that `dmesg` shows. Needs Serial |
+| 298 | klog_write | level, msg*, length (at most 160) → 0; the line goes to the serial log (`[drv] ...`) and to the kernel event log (`dmesg` and `dmesg -e` show it). Needs Serial |
 | 300 | proc_signal | pid, signal. Same effect as the shell's `kill`, for ring-3 processes only. Needs Framebuf or System. 0 = done, -2 = no capability, -1 = kernel thread, pid 0/1 or unknown pid. liboos: `sys::proc_signal` |
 | 299 | netdrv_ctl | op, a, b, c. Op 0: attach (a device, b notification WRITE, c MemoryRegion that is contiguous DMA memory) the packet ring to the kernel network stack; 1: poll, run the stack's receive path now; 2: detach; 3: status. Ring layout: `net/ext.rs` |
 

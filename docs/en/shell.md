@@ -52,7 +52,7 @@ arrives when the command has finished.
 |---|---|
 | files | `du df tree find xxd diff awk` |
 | system | `ps kill help version uname whoami hostname date free lsmem uptime dmesg sync changelog reboot shutdown` |
-| disks, network | `lsblk fdisk mkfs mount fsck snap ip ping nslookup curl traceroute netstat ntpdate lspci irqstat` |
+| disks, network | `lsblk fdisk mkfs mount fsck snap ip ping nslookup curl traceroute netstat ntpdate netconsole lspci irqstat` |
 | apps | `tomato seed clip display soundtest vol mute dump_disk` |
 
 `grape`, `doom`, `top`, `install` and `tutor` draw on the whole screen or read the keyboard
@@ -103,7 +103,8 @@ after another. Not yet in either: job control (`fg`), here-documents, arrays.
   `sort`, `uniq`, `cut`, `tr`, `rev`, `nl`, `xxd`, `diff`, `awk` (subset), `seq`, `printf`,
   `xargs`, `yes`.
 - System: `version [-a]`, `uname`, `date`, `uptime`, `hostname`, `free`, `lsmem`, `ps [aux]`,
-  `top`, `kill`, `dmesg`, `lspci`, `irqstat`, `shutdown`, `reboot`.
+  `top`, `kill`, `dmesg` (the whole kernel log; see [Networking](networking.md#kernel-log-dmesg-and-netconsole)),
+  `lspci`, `irqstat`, `shutdown`, `reboot`.
 - Disks: `lsblk`, `fdisk -l`, `mkfs`, `mount`, `fsck`, `snap`, `install`.
 - Network: `ip` (`ip a`, `ip link`, `ip r`), `ping`, `nslookup`, `curl`, `traceroute`,
   `netstat`, `ntpdate`. See [Networking](networking.md); `ostp` is a package.

@@ -421,7 +421,7 @@ const COREUTILS_NAMES: &[&str] = &[
     // Commands that run in the kernel and are reached through the bridge.
     "du", "df", "tree", "find", "xxd", "diff", "awk", "ps", "kill", "netstat", "clip", "display", "ping",
     "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "mkfs", "fsck", "snap", "mount",
-    "help", "version", "uname", "whoami", "hostname", "date", "free", "lsmem", "uptime", "dmesg", "ntpdate",
+    "help", "version", "uname", "whoami", "hostname", "date", "free", "lsmem", "uptime", "dmesg", "ntpdate", "netconsole",
     "soundtest", "vol", "mute", "sync", "dump_disk", "changelog", "reboot", "shutdown", "poweroff", "halt",
     "tomato", "seed", "grape", "doom", "top", "install", "tutor",
 ];

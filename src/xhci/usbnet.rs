@@ -808,7 +808,18 @@ fn send_locked(frame: &[u8]) {
     if !n.active {
         return;
     }
-    let b = match n.tx_free.pop() {
+    // All buffers in flight (a burst, e.g. the netconsole backlog): wait up to 20 ms for
+    // the device to take one.
+    let mut b = n.tx_free.pop();
+    if b.is_none() {
+        let start = super::now();
+        while b.is_none() && super::now().wrapping_sub(start) < 20_000 {
+            h.pump();
+            b = net().tx_free.pop();
+        }
+    }
+    let n = net();
+    let b = match b {
         Some(b) => b,
         None => {
             TX_DROP.fetch_add(1, Ordering::Relaxed);
@@ -863,8 +874,13 @@ fn send_locked(frame: &[u8]) {
         // SAFETY: still inside the 2 KiB buffer.
         unsafe { write_volatile((v + total as u64) as *mut u8, 0) };
         total += 1;
-        if n.proto == PROTO_NCM {
-            put16(v, 8, total as u16);
+        match n.proto {
+            PROTO_NCM => put16(v, 8, total as u16),
+            // The pad byte belongs to the message: a device that reads messages by
+            // MessageLength (QEMU) would otherwise take it as the start of the next one
+            // and lose the following frames.
+            PROTO_RNDIS => put32(v, 4, total as u32),
+            _ => {}
         }
     }
     let phys = n.tx_p + b as u64 * TX_SZ as u64;

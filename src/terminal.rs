@@ -25,7 +25,7 @@ extern crate alloc;
 /// Commands implemented in this file.
 const TERMINAL_COMMANDS: &[&str] = &[
     "help", "clear", "version", "uname", "whoami", "hostname",
-    "date", "free", "lsmem", "uptime", "dmesg", "ntpdate",
+    "date", "free", "lsmem", "uptime", "ntpdate",
     "soundtest", "vol", "mute", "sync", "dump_disk", "changelog",
     "reboot", "shutdown", "install", "history", "tutor",
     "grape", "tomato", "seed", "doom",
@@ -785,7 +785,6 @@ fn dispatch_console(command: &str, args: &str) -> bool {
         "date"    => cmd_date(args),
         "free"    => cmd_free(),
         "uptime"  => cmd_uptime(),
-        "dmesg"   => cmd_dmesg(),
         "lsmem"   => cmd_lsmem(),
         "soundtest" => cmd_soundtest(),
         "vol"     => cmd_vol(args),
@@ -864,7 +863,7 @@ const HELP: &[HelpSection] = &[
         ("lsmem",            "physical memory regions"),
         ("ps [aux] / top",   "tasks; aux adds priority and memory"),
         ("kill <pid>",       "stop a task"),
-        ("dmesg",            "kernel event log"),
+        ("dmesg [-e]",       "kernel log since boot; -e: event list"),
         ("lspci",            "PCI devices"),
         ("irqstat",          "interrupt vectors, sources and counts"),
         ("changelog",        "release notes"),
@@ -885,6 +884,7 @@ const HELP: &[HelpSection] = &[
         ("netstat",          "sockets"),
         ("ntpdate [srv]",    "set clock via SNTP"),
         ("help net",         "internet via a phone (USB tethering)"),
+        ("netconsole <ip>",  "send the kernel log to a PC over UDP"),
     ]},
     HelpSection { title: "Apps", cmds: &[
         ("grape [file]",     "text editor"),
@@ -1129,9 +1129,21 @@ fn help_detail(topic: &str) {
             "'ntpdate' corrects it. System time counts from the ospab epoch,",
             "2012-08-09 00:00:00 UTC: -e seconds, -n nanoseconds, --unix Unix seconds.",
         ]),
-        "dmesg" => help_line("dmesg", &[
-            "The last 32 kernel events (boot, faults, commands). Full boot",
-            "log is on serial COM1.",
+        "dmesg" => help_line("dmesg [-e]", &[
+            "The kernel log: everything the kernel wrote to the serial console since",
+            "boot (the last 1 MiB), also on machines without COM1.",
+            "-e: the short event list (boot steps, faults, commands).",
+            "Examples: dmesg | grep XHCI, dmesg | tail -40, dmesg > /tmp/log.txt",
+        ]),
+        "netconsole" => help_line("netconsole [<IP>[:PORT] | off]", &[
+            "Send the kernel log over UDP to another computer (port 6666 by default),",
+            "starting with the log from boot. New lines follow while the console waits",
+            "for input; a kernel panic report is sent too.",
+            "On the PC (Windows): tools\\netconsole.ps1, or Linux: nc -klu 6666.",
+            "The setting is kept in /etc/netconsole.conf; kernel parameter",
+            "netconsole=IP[:PORT] sets it at boot. Without arguments: status.",
+            "Tethering: the phone must be on the same Wi-Fi as the PC; use the PC's",
+            "LAN address (ipconfig on Windows) and allow UDP 6666 in its firewall.",
         ]),
         "testbox" => help_line("testbox <test> | list | all", &[
             "Test suite and benchmark (package testbox, install with tomato).",
@@ -1371,38 +1383,6 @@ fn count_tasks() -> usize {
     // SAFETY: plain data; get_tasks fills the prefix it reports.
     let mut snaps: [TaskSnapshot; 64] = unsafe { core::mem::zeroed() };
     ospab_os::core::scheduler::get_tasks(&mut snaps)
-}
-
-fn cmd_dmesg() {
-    let mut buf = [klog::Event::empty_pub(); 128];
-    let count = klog::last_events(&mut buf, 128);
-    if count == 0 {
-        dim_print("(no events recorded)\n");
-        return;
-    }
-    let total = klog::total_count();
-    if total > count {
-        dim_print("(last ");
-        print_dec(count as u64);
-        dim_print(" of ");
-        print_dec(total as u64);
-        dim_print(" events; full boot log is on serial COM1)\n");
-    }
-    for ev in &buf[..count] {
-        let label = ev.source.label().trim_end();
-        let color = match ev.source {
-            klog::EventSource::Boot => FG_OK,
-            klog::EventSource::Fault | klog::EventSource::Panic => FG_ERR,
-            klog::EventSource::Terminal => FG_HL,
-            _ => FG_DIM,
-        };
-        framebuffer::draw_string("[", FG_DIM, BG);
-        framebuffer::draw_string(label, color, BG);
-        framebuffer::draw_string("]", FG_DIM, BG);
-        pad(label.len() + 2, 8);
-        puts(ev.message());
-        puts("\n");
-    }
 }
 
 fn cmd_lsmem() {
@@ -1989,7 +1969,7 @@ fn tutor_intro() {
     tutor_try("ip a  ;  ping -c 3 10.0.2.2", "network (needs a NIC)");
     tutor_try("ntpdate  ;  date", "set the clock from the internet");
     tutor_try("grape /tmp/notes.txt", "text editor");
-    tutor_try("dmesg", "kernel event log");
+    tutor_try("dmesg | tail -20", "end of the kernel log");
 
     tutor_head("More");
     puts("'help' lists every command, 'tutor topics' lists the other lessons.\n");

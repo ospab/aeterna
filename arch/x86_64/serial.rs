@@ -62,6 +62,7 @@ pub fn try_read_byte() -> Option<u8> {
 }
 
 pub fn write_byte(b: u8) {
+    crate::klog::log_byte(b);
     if !present() {
         return;
     }
