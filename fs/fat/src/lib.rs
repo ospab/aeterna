@@ -82,6 +82,9 @@ pub struct Info {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
+    /// Last change (`civil_time`); the root directory has none: 0.
+    pub date: u16,
+    pub time: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +156,12 @@ pub(crate) fn le32(b: &[u8], o: usize) -> u32 {
 pub fn dos_time(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> (u16, u16) {
     let y = (year.clamp(1980, 2107) - 1980) as u16;
     (y << 9 | (month as u16) << 5 | day as u16, (hour as u16) << 11 | (minute as u16) << 5 | (second / 2) as u16)
+}
+
+/// The reverse of `dos_time`: year, month, day, hour, minute, second.
+pub fn civil_time(date: u16, time: u16) -> (i64, u32, u32, u32, u32, u32) {
+    let (d, t) = (date as u32, time as u32);
+    (1980 + (d >> 9) as i64, (d >> 5 & 15).clamp(1, 12), (d & 31).max(1), (t >> 11).min(23), (t >> 5 & 63).min(59), ((t & 31) * 2).min(59))
 }
 
 enum Node {
@@ -525,7 +534,7 @@ impl<D: Disk> Fat<D> {
 
     pub fn stat(&mut self, path: &str) -> Result<Info> {
         Ok(match self.find(path)? {
-            Node::Root => Info { name: String::new(), is_dir: true, size: 0 },
+            Node::Root => Info { name: String::new(), is_dir: true, size: 0, date: 0, time: 0 },
             Node::Ent(_, e) => e.info(),
         })
     }
@@ -623,6 +632,42 @@ impl<D: Disk> Fat<D> {
         self.wr_chain(e.cluster, off, data)?;
         self.write_table()?;
         self.update(d, &e)
+    }
+
+    /// Cut the file to `size` bytes or extend it with zeros. The file must exist.
+    pub fn truncate(&mut self, path: &str, size: u64) -> Result<()> {
+        if size > u32::MAX as u64 { return Err(Error::TooBig); }
+        let (d, mut e) = self.find_file(path)?;
+        if e.read_only() { return Err(Error::ReadOnly); }
+        let (old, need) = (e.size as u64, size.div_ceil(self.cb) as u32);
+        let mut gone = None;
+        if size > old {
+            if e.cluster == 0 {
+                e.cluster = self.alloc(need, None)?;
+            } else {
+                let (last, tail) = self.walk(e.cluster, need - 1)?;
+                if last + 1 < need { self.alloc(need - last - 1, Some(tail))?; }
+            }
+            self.zero_chain(e.cluster, old, size - old)?;
+            self.write_table()?;
+        } else if need == 0 {
+            gone = Some(e.cluster).filter(|&c| c != 0);
+            e.cluster = 0;
+        } else {
+            let (last, tail) = self.walk(e.cluster, need - 1)?;
+            if last + 1 == need { gone = self.next(tail)?; }
+            if gone.is_some() { self.set(tail, 0x0FFF_FFFF)?; }
+        }
+        e.size = size as u32;
+        self.update(d, &e)?;
+        if let Some(c) = gone { self.free_chain(c)?; }
+        self.write_table()
+    }
+
+    /// Set the time of the last change (`dos_time`).
+    pub fn set_mtime(&mut self, path: &str, (date, time): (u16, u16)) -> Result<()> {
+        let Node::Ent(d, e) = self.find(path)? else { return Err(Error::IsDir) };
+        self.stamp(d, &e, date, time)
     }
 
     /// Give the file new contents. The old ones stay until the new ones are on the disk,

@@ -19,6 +19,9 @@ pub struct Ent {
     pub attr: u8,
     pub cluster: u32,
     pub size: u32,
+    /// Last change.
+    pub date: u16,
+    pub time: u16,
     /// First entry of the long name, and the short entry.
     pub start: usize,
     pub slot: usize,
@@ -28,7 +31,8 @@ impl Ent {
     pub fn is_dir(&self) -> bool { self.attr & 0x10 != 0 }
     pub fn read_only(&self) -> bool { self.attr & 0x01 != 0 }
     pub fn info(&self) -> Info {
-        Info { name: self.name.clone(), is_dir: self.is_dir(), size: if self.is_dir() { 0 } else { self.size as u64 } }
+        let size = if self.is_dir() { 0 } else { self.size as u64 };
+        Info { name: self.name.clone(), is_dir: self.is_dir(), size, date: self.date, time: self.time }
     }
 }
 
@@ -94,6 +98,7 @@ fn parse(data: &[u8]) -> Vec<Ent> {
         out.push(Ent {
             name, sfn: e[..11].try_into().unwrap(), attr: e[11],
             cluster: (le16(e, 20) as u32) << 16 | le16(e, 26) as u32, size: le32(e, 28),
+            date: le16(e, 24), time: le16(e, 22),
             start: if whole { start } else { i }, slot: i,
         });
     }
@@ -205,6 +210,14 @@ impl<D: Disk> Fat<D> {
         self.change(d, e.slot..e.slot + 1, |s| {
             s[11] = n[11];
             s[18..].copy_from_slice(&n[18..]);
+        })
+    }
+
+    /// Write another time of change.
+    pub(crate) fn stamp(&mut self, d: u32, e: &Ent, date: u16, time: u16) -> Result<()> {
+        self.change(d, e.slot..e.slot + 1, |s| {
+            s[22..24].copy_from_slice(&time.to_le_bytes());
+            s[24..26].copy_from_slice(&date.to_le_bytes());
         })
     }
 

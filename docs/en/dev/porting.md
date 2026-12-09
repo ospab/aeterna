@@ -11,8 +11,9 @@ few minutes whether the port is a day of work or is blocked.
 | Rust with `no_std` and `alloc` | works | [liboos](liboos.md) |
 | To start other programs, pipes | works | `posix_spawn`, `popen`. Replace `fork` + `exec` |
 | Rust with `std` | no target yet | Port the `no_std` part, put the rest behind a trait |
-| Sockets from C | the kernel has them, the C library does not | Call them through `<oos/sys.h>` ([ABI](../syscall-abi.md), "Sockets"), or add the wrappers |
-| Threads, signals, `poll`, `select` | missing | Build without them if the program has such an option |
+| Sockets from C, names, `poll`, `select` | works, IPv4 only | [C programs](c-programs.md), "Network" |
+| `epoll`, `kqueue` | missing | Most programs can use `poll` or `select` instead |
+| Threads, signals | missing | Build without them if the program has such an option |
 | `fork` without `exec` | will not come | Change the design: start a second copy with `posix_spawn` |
 | `dlopen`, plugins, shared libraries | missing | Link everything statically |
 | C++ | no libstdc++ or libc++ yet | Only code that needs neither library nor exceptions |
@@ -24,7 +25,7 @@ few minutes whether the port is a day of work or is blocked.
 To find out what a program needs, search its source:
 
 ```
-grep -rlE 'fork\(|pthread_create|dlopen|epoll|select\(|sigaction' src/
+grep -rlE 'fork\(|pthread_create|dlopen|epoll|sigaction' src/
 ldd ./program          # on Linux: which libraries it uses
 ```
 
@@ -57,8 +58,8 @@ In WSL or Linux:
    command line (`ac_cv_...=yes`). For small programs skip `configure` and compile the files directly, as
    `ports/lua/recipe.sh` does.
 4. Fix what does not compile. Put changes behind `#ifdef __ospab__` and pass `-D__ospab__`.
-5. Look for functions that compile and then fail. `pthread_create`, `socket`, `select`, `poll` and
-   `fork` exist in the library, but return an error. `ports/port.sh scan <name>` lists them.
+5. Look for functions that compile and then fail. `pthread_create`, `symlink`, `setitimer`
+   and `fork` exist in the library, but return an error. `ports/port.sh scan <name>` lists them.
 6. Check the stack. It is 64 KiB. Move large local arrays to `malloc`.
 7. Write it down as a recipe, `ports/<name>/recipe.sh`: source with its SHA-256, build, files of the
    package. Then anyone can repeat the port with one command. See [Port recipes](ports.md).
@@ -115,8 +116,8 @@ What each level of Python needs:
 
 | Level | Missing today |
 |---|---|
-| CPython: scripts, console, most of the standard library | Not tried yet. A static build without threads, as for WebAssembly; a larger stack; `ftruncate`, file times |
-| `threading`, `socket`, `asyncio`, `subprocess` | threads, signals, sockets and `poll` in the C library |
+| CPython: scripts, console, `socket`, most of the standard library | Not tried yet. A static build without threads, as for WebAssembly; a larger stack |
+| `threading`, `asyncio`, `subprocess` | threads and signals |
 | Packages with C modules (`pip`) | `dlopen`; until then they are linked into the interpreter |
 | PyQt6 | all of the above, libstdc++, Qt and its platform plugin for the desktop |
 | PyQt6-WebEngine | all of the above and Chromium. Out of reach; use a virtual machine |

@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ::aeternafs::{BlockDevice, Error, Fs, FsckReport, IoError, BLOCK_SIZE};
 
-use super::{DirEntry, FileSystem, NodeType};
+use super::{DirEntry, FileSystem, NodeType, Times};
 use crate::core::sync::Mutex;
 
 type AResult<T> = core::result::Result<T, Error>;
@@ -465,6 +465,31 @@ impl FileSystem for AeFs {
                 size: if st.is_dir() { 0 } else { st.size as usize },
             })
         }).ok()
+    }
+
+    fn truncate(&self, path: &str, size: usize) -> bool {
+        let p = norm(path);
+        self.run(true, |v| {
+            let i = v.resolve(&p)?;
+            v.truncate(i, size as u64)
+        }).is_ok()
+    }
+
+    fn times(&self, path: &str) -> Option<Times> {
+        let p = norm(path);
+        self.run(false, |v| {
+            let i = v.resolve(&p)?;
+            let st = v.stat(i)?;
+            Ok(Times { atime: st.atime, mtime: st.mtime, ctime: st.ctime })
+        }).ok()
+    }
+
+    fn set_times(&self, path: &str, atime: i64, mtime: i64) -> bool {
+        let p = norm(path);
+        self.run(true, |v| {
+            let i = v.resolve(&p)?;
+            v.set_times(i, atime, mtime)
+        }).is_ok()
     }
 
     fn remove(&self, path: &str) -> bool {

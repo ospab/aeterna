@@ -214,7 +214,7 @@ pub(crate) fn switch_to_ext() {
 /// (it polls on its own when it resumes). Used by netdrv_ctl(POLL) with interrupts off.
 pub(crate) fn poll_if_idle() {
     if NET_BUSY.load(Ordering::Acquire) == 0 {
-        poll_rx();
+        drain_rx();
     }
 }
 
@@ -510,8 +510,17 @@ impl Drop for BusyGuard {
 }
 
 /// Poll for received packets — dispatches to the active NIC, then delivers
-/// packets queued on the loopback path (127/8 and our own address)
+/// packets queued on the loopback path (127/8 and our own address). Also runs the timers of
+/// TCP connections that no call waits for.
 pub fn poll_rx() {
+    NET_BUSY.fetch_add(1, Ordering::Acquire);
+    drain_rx();
+    tcp::housekeep();
+    NET_BUSY.fetch_sub(1, Ordering::Release);
+}
+
+/// The part of `poll_rx` that may run with interrupts off.
+fn drain_rx() {
     NET_BUSY.fetch_add(1, Ordering::Acquire);
     poll_rx_inner();
     ipv4::drain_loopback();
@@ -583,9 +592,7 @@ pub fn handle_net_irq() {
         NIC_VMXNET3 => vmxnet3::handle_irq(),
         _ => return,
     }
-    if NET_BUSY.load(Ordering::Acquire) == 0 {
-        poll_rx();
-    }
+    poll_if_idle();
 }
 
 /// Diagnostic registers for the active NIC

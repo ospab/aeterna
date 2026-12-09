@@ -22,12 +22,14 @@ pub mod account;
 pub mod audio;
 pub mod kcmd;
 pub mod drv;
+pub mod files;
 pub mod libc;
 pub mod net;
 pub mod objects;
 pub mod http;
 pub mod process;
 pub mod screen;
+pub mod sockfd;
 
 /// Syscall numbers for AETERNA microkernel
 /// Follows microkernel philosophy: minimal set, everything else via IPC
@@ -223,17 +225,17 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (280, |a| http::http(a.arg1, a.arg2)),
     // UDP and TCP sockets for ring 3 (docs/en/syscall-abi.md, "Sockets")
     (340, |a| net::sock_open(a.arg1)),
-    (341, |a| net::sock_bind(a.arg1, a.arg2, a.arg3)),
-    (342, |a| net::sock_connect(a.arg1, a.arg2, a.arg3)),
-    (343, |a| net::sock_listen(a.arg1)),
-    (344, |a| net::sock_accept(a.arg1, a.arg2, a.arg3)),
-    (345, |a| net::sock_send(a.arg1, a.arg2, a.arg3, a.arg4)),
-    (346, |a| net::sock_sendto(a.arg1, a.arg2, a.arg3, a.arg4, a.arg5)),
-    (347, |a| net::sock_recv(a.arg1, a.arg2, a.arg3, a.arg4)),
-    (348, |a| net::sock_recvfrom(a.arg1, a.arg2, a.arg3, a.arg4, a.arg5)),
-    (349, |a| net::sock_close(a.arg1)),
+    (341, |a| net::sock_bind(net::plain(a.arg1), a.arg2, a.arg3)),
+    (342, |a| net::sock_connect(net::plain(a.arg1), a.arg2, a.arg3)),
+    (343, |a| net::sock_listen(net::plain(a.arg1))),
+    (344, |a| net::sock_accept(net::plain(a.arg1), a.arg2, a.arg3)),
+    (345, |a| net::sock_send(net::plain(a.arg1), a.arg2, a.arg3, a.arg4)),
+    (346, |a| net::sock_sendto(net::plain(a.arg1), a.arg2, a.arg3, a.arg4, a.arg5)),
+    (347, |a| net::sock_recv(net::plain(a.arg1), a.arg2, a.arg3, a.arg4)),
+    (348, |a| net::sock_recvfrom(net::plain(a.arg1), a.arg2, a.arg3, a.arg4, a.arg5)),
+    (349, |a| net::sock_close(net::plain(a.arg1))),
     (350, |a| net::sock_poll(a.arg1, a.arg2, a.arg3)),
-    (351, |a| net::sock_info(a.arg1, a.arg2)),
+    (351, |a| net::sock_info(net::plain(a.arg1), a.arg2)),
     (352, |_| net::clock_unix()),
     (353, |a| net::getrandom(a.arg1, a.arg2)),
     (354, |a| net::net_resolve(a.arg1, a.arg2, a.arg3)),
@@ -294,6 +296,17 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (409, |a| kcmd::kcmd(a.arg1, a.arg2)),
     (410, |a| rights_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
     (411, |a| account::account(a.arg1, a.arg2, a.arg3, a.arg4, a.arg5)),
+    // Sockets as descriptors, waiting for descriptors (docs/en/syscall-abi.md)
+    (412, |a| sockfd::socket(a.arg1, a.arg2)),
+    (413, |a| sockfd::ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
+    (414, |a| sockfd::send(a.arg1, a.arg2, a.arg3, a.arg4, a.arg5)),
+    (415, |a| sockfd::recv(a.arg1, a.arg2, a.arg3, a.arg4, a.arg5)),
+    (416, |a| sockfd::poll(a.arg1, a.arg2, a.arg3)),
+    (420, |a| sockfd::pair(a.arg1, a.arg2)),
+    // Size and times of files
+    (417, |a| files::truncate(a.arg1, a.arg2, a.arg3)),
+    (418, |a| files::info(a.arg1, a.arg2, a.arg3)),
+    (419, |a| files::set_times(a.arg1, a.arg2, a.arg3, a.arg4)),
     // C library support (docs/en/dev/c-programs.md)
     (380, |a| libc::set_fs_base(a.arg1)),
     (381, |_| libc::clock_real_ns()),
@@ -694,6 +707,8 @@ fn syscall_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
         Kind::Stdin | Kind::PipeRead(_) => SyscallError::BadHandle as i64,
         Kind::Tty(t) => crate::core::tty::write(t, buf_ptr, len, ofd.nonblock()),
         Kind::PipeWrite(p) => pipe_write(&p.pipe, buf_ptr, len, ofd.nonblock()),
+        Kind::Pair { write, .. } => pipe_write(&write.pipe, buf_ptr, len, ofd.nonblock()),
+        Kind::Socket(s) => sockfd::write(s, buf_ptr, len as u64, ofd.nonblock(), 0),
         Kind::File(f) => {
             if !f.writable {
                 return SyscallError::BadHandle as i64;
@@ -754,6 +769,8 @@ fn syscall_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
         Kind::Stdout | Kind::Stderr | Kind::PipeWrite(_) => SyscallError::BadHandle as i64,
         Kind::PipeRead(p) => pipe_read(&p.pipe, buf_ptr, len, ofd.nonblock()),
         Kind::Tty(t) => crate::core::tty::read(t, buf_ptr, len, ofd.nonblock()),
+        Kind::Pair { read, .. } => pipe_read(&read.pipe, buf_ptr, len, ofd.nonblock()),
+        Kind::Socket(s) => sockfd::read(s, buf_ptr, len as u64, ofd.nonblock(), false, 0),
         Kind::File(f) => {
             if !f.readable {
                 return SyscallError::BadHandle as i64;
@@ -777,6 +794,11 @@ fn syscall_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
             n
         }
     }
+}
+
+/// Would `console_read` return without waiting?
+fn console_readable() -> bool {
+    !console_stdout() || crate::userspace::plum::io::stdin_redirected() || crate::core::stdin::ready()
 }
 
 /// Read from the console: a typed line, or what the shell passes as the program's stdin.
@@ -901,8 +923,14 @@ fn syscall_close(fd: u64) -> i64 {
         return SyscallError::BadHandle as i64;
     }
     // The entry is dropped here, after the table's lock is released.
-    let closed = crate::core::scheduler::with_current_fds(|t| t.close(fd as usize));
-    if closed.is_some() { 0 } else { SyscallError::BadHandle as i64 }
+    let Some(closed) = crate::core::scheduler::with_current_fds(|t| t.close(fd as usize)) else {
+        return SyscallError::BadHandle as i64;
+    };
+    let socket = matches!(closed.ofd.kind, crate::core::fd::Kind::Socket(_));
+    drop(closed);
+    // Send the end of the connection now.
+    if socket { net::reap_orphans(); }
+    0
 }
 
 fn syscall_mkdir(path_ptr: u64, path_len: u64) -> i64 {

@@ -501,16 +501,30 @@ extern "C" fn apic_timer_dispatch(saved_state: *mut u8, fx_area: *mut u8) {
     }
     crate::arch::x86_64::irq::count_timer();
 
-    // No PIT on this machine: keep the 100 Hz tick counter going from here.
+    // The PIT is off or absent: the 100 Hz tick counter goes on from here.
     if !PIT_ALIVE.load(core::sync::atomic::Ordering::Relaxed) {
+        use core::sync::atomic::Ordering::Relaxed;
         // Only the timer interrupt writes these, so load + store is enough.
-        let sub = APIC_SUBTICKS.load(core::sync::atomic::Ordering::Relaxed) + 1;
-        if sub >= 10 {
-            APIC_SUBTICKS.store(0, core::sync::atomic::Ordering::Relaxed);
-            TIMER_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let ticks = TIMER_TICKS.load(Relaxed);
+        let next = match crate::arch::x86_64::tsc::ticks_100hz() {
+            // By the clock and not by the number of interrupts: a virtual machine gets fewer
+            // of them than it asks for (a Windows host gives 64 a second to a hidden window).
+            Some(t) => {
+                if TICK_OFFSET.load(Relaxed) == u64::MAX {
+                    TICK_OFFSET.store(ticks.wrapping_sub(t) & (u64::MAX >> 1), Relaxed);
+                }
+                // 63 bits: the offset is never the mark for "not set".
+                t.wrapping_add(TICK_OFFSET.load(Relaxed)) & (u64::MAX >> 1)
+            }
+            None => {
+                let sub = (APIC_SUBTICKS.load(Relaxed) + 1) % 10;
+                APIC_SUBTICKS.store(sub, Relaxed);
+                ticks + (sub == 0) as u64
+            }
+        };
+        if next > ticks {
+            TIMER_TICKS.store(next, Relaxed);
             crate::drivers::audio::timer_tick();
-        } else {
-            APIC_SUBTICKS.store(sub, core::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -885,9 +899,12 @@ extern "C" fn irq_dispatch(saved_state: *const u8, irq: u64, fx_area: *mut u8) {
 
 static TIMER_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// False when TSC calibration saw no PIT interrupts; the 1 ms APIC timer then also
-/// advances the 100 Hz tick counter (every 10th interrupt), so timeouts keep working.
+/// False when the PIT gives no interrupts or is masked; the 1 ms APIC timer then also
+/// advances the 100 Hz tick counter: from the TSC, or every 10th interrupt when the TSC
+/// frequency is not known.
 pub static PIT_ALIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Ticks minus TSC ticks at the moment the APIC timer took over; all ones: not yet.
+static TICK_OFFSET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 static APIC_SUBTICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Get current timer tick count

@@ -7,8 +7,9 @@ the address falls back to link-local `169.254.1.1` and the boot log shows a warn
 
 Protocols: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS (with `/etc/resolv.conf`, Cloudflare
 and Google as defaults), NTP, and a TLS 1.2 client used by `curl`, `tomato`, `surf` and
-`ostp` subscription downloads. Programs get sockets through system calls 340 to 354
-([System call ABI](syscall-abi.md)).
+`ostp` subscription downloads. Programs get sockets through system calls 340 to 354 and, as
+descriptors, 412 to 420 ([System call ABI](syscall-abi.md)). C programs use the usual functions
+([C programs](dev/c-programs.md), "Network").
 
 ```
 # ip addr          addresses (lo and eth0), the DHCP fallback is flagged

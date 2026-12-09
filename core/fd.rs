@@ -14,6 +14,9 @@ An open-file object is one of:
   Stdin, Stdout, Stderr   the console (keyboard line discipline, screen and serial port)
   File                    an open VFS file: path, shared offset, access mode
   PipeRead, PipeWrite     one end of a kernel pipe (core/pipe.rs)
+  Tty                     the program's side of a terminal (core/tty.rs)
+  Socket                  a UDP or TCP socket (core/syscall/sockfd.rs)
+  Pair                    one end of a socketpair: two pipes, one for each direction
 
 The close-on-exec flag belongs to the slot, not to the object.
 
@@ -27,7 +30,7 @@ object back, and the caller drops it after the closure has returned.
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::core::pipe::Pipe;
 
@@ -74,6 +77,31 @@ pub enum Kind {
     PipeWrite(PipeEnd),
     /// The slave side of a terminal served by a ring-3 console server (core/tty.rs).
     Tty(Arc<crate::core::tty::Tty>),
+    Socket(SockEnd),
+    Pair { read: PipeEnd, write: PipeEnd },
+}
+
+/// The socket of a descriptor (core/syscall/net.rs has the table). Dropping it closes the
+/// socket; a TCP connection then ends in the background.
+pub struct SockEnd {
+    pub id: u64,
+    /// Longest wait of a read and of a write in milliseconds (SO_RCVTIMEO, SO_SNDTIMEO).
+    pub recv_ms: AtomicU64,
+    pub send_ms: AtomicU64,
+    /// `shutdown` ended the reading side.
+    pub no_read: AtomicBool,
+}
+
+impl SockEnd {
+    pub fn new(id: u64) -> SockEnd {
+        SockEnd { id, recv_ms: AtomicU64::new(u64::MAX), send_ms: AtomicU64::new(u64::MAX), no_read: AtomicBool::new(false) }
+    }
+}
+
+impl Drop for SockEnd {
+    fn drop(&mut self) {
+        crate::core::syscall::net::release_fd(self.id);
+    }
 }
 
 /// Open-file object (the "open file description"). Shared through `Arc`.
@@ -88,6 +116,8 @@ pub const KIND_FILE: i64 = 2;
 pub const KIND_PIPE_READ: i64 = 3;
 pub const KIND_PIPE_WRITE: i64 = 4;
 pub const KIND_TTY: i64 = 5;
+pub const KIND_SOCKET: i64 = 6;
+pub const KIND_PAIR: i64 = 7;
 
 impl Ofd {
     pub fn new(kind: Kind) -> Arc<Ofd> {
@@ -119,6 +149,8 @@ impl Ofd {
             Kind::PipeRead(_) => KIND_PIPE_READ,
             Kind::PipeWrite(_) => KIND_PIPE_WRITE,
             Kind::Tty(_) => KIND_TTY,
+            Kind::Socket(_) => KIND_SOCKET,
+            Kind::Pair { .. } => KIND_PAIR,
         }
     }
 
@@ -127,7 +159,7 @@ impl Ofd {
         match &self.kind {
             Kind::Stdin | Kind::PipeRead(_) => 0,
             Kind::Stdout | Kind::Stderr | Kind::PipeWrite(_) => 1,
-            Kind::Tty(_) => 2,
+            Kind::Tty(_) | Kind::Socket(_) | Kind::Pair { .. } => 2,
             Kind::File(f) => match (f.readable, f.writable) {
                 (true, true) => 2,
                 (false, true) => 1,
@@ -143,6 +175,14 @@ pub fn new_pipe() -> Option<(Arc<Ofd>, Arc<Ofd>)> {
     let r = Ofd::new(Kind::PipeRead(PipeEnd { pipe: pipe.clone(), writer: false }));
     let w = Ofd::new(Kind::PipeWrite(PipeEnd { pipe, writer: true }));
     Some((r, w))
+}
+
+/// Two ends that read what the other one writes.
+pub fn new_pair() -> Option<(Arc<Ofd>, Arc<Ofd>)> {
+    let (there, back) = (Pipe::new()?, Pipe::new()?);
+    let a = Ofd::new(Kind::Pair { read: PipeEnd::new(back.clone(), false), write: PipeEnd::new(there.clone(), true) });
+    let b = Ofd::new(Kind::Pair { read: PipeEnd::new(there, false), write: PipeEnd::new(back, true) });
+    Some((a, b))
 }
 
 #[derive(Clone)]

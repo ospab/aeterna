@@ -1,6 +1,6 @@
 # musl 1.2.5 files that scripts/build-libc.sh deletes after unpacking (paths relative to the musl tree).
 # Each one issues Linux system calls. What the ospab.os library offers in their place is in
-# libc/overlay/src/oos/ (oos_fs.c, oos_misc.c, oos_thread.c, oos_enosys.c); files that keep their
+# libc/overlay/src/oos/ (oos_fs.c, oos_net.c, oos_misc.c, oos_thread.c, oos_enosys.c); files that keep their
 # name are replaced in place by libc/overlay/src/... and are not listed here.
 # Only the files built for x86_64 are listed; other architectures' directories are not compiled.
 
@@ -144,7 +144,7 @@ src/time/timer_gettime.c
 src/time/timer_settime.c
 src/time/times.c
 
-# scheduling, select, signals (oos_misc.c, oos_enosys.c)
+# scheduling, select and poll, signals (oos_misc.c, oos_net.c, oos_enosys.c)
 src/sched/affinity.c
 src/sched/sched_get_priority_max.c
 src/sched/sched_getcpu.c
@@ -291,7 +291,7 @@ src/mq/mq_timedreceive.c
 src/mq/mq_timedsend.c
 src/mq/mq_unlink.c
 
-# sockets: the kernel has them (calls 340 to 354) but the library does not wrap them yet
+# sockets (oos_net.c; interface names and netlink: oos_enosys.c)
 src/network/accept.c
 src/network/accept4.c
 src/network/bind.c

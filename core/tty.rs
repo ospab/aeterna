@@ -57,6 +57,14 @@ pub struct Tty {
     fg: IrqSpinLock<([u32; MAX_FG], usize)>,
 }
 
+impl Tty {
+    /// Would a read return without waiting?
+    pub fn readable(&self) -> bool {
+        let (data, _, _, writer) = self.input.status();
+        data > 0 || !writer || self.eof.load(Ordering::Acquire)
+    }
+}
+
 impl Drop for Tty {
     fn drop(&mut self) {
         // The slave side holds the input reader and the output writer.

@@ -20,6 +20,16 @@ N is the build number minus 192 ([Building](docs/en/building.md)).
   `scan` lists the functions a program calls that the C library does not have yet. Replaces
   `scripts/build-lua.sh`. See [Port recipes](docs/en/dev/ports.md).
 - `lua` 5.4.7-1: `io.popen` works.
+- C library: sockets (TCP and UDP over IPv4), `getaddrinfo`, `socketpair`, `poll`, `select`,
+  `truncate`, `ftruncate`, times of files, `tcgetattr` and `tcsetattr` in a terminal. Examples
+  `c-net` and `c-file` in the package `c-examples` 0.2.0.
+- System calls 412 to 420: sockets as descriptors, `poll` for descriptors of every kind, size and
+  times of files.
+
+### Changed
+
+- TCP: up to 8 connections wait at a listener, 32 instead of 16 connections, `close` does not wait for
+  the other side, retransmissions go on when no program waits.
 
 ### Fixed
 
@@ -28,6 +38,12 @@ N is the build number minus 192 ([Building](docs/en/building.md)).
 - A partition could be mounted twice or formatted while mounted.
 - `mv` between two filesystems renamed the file on the wrong one; now it copies and removes.
 - A second disk without a system could hide the installed system at boot.
+- In a virtual machine that gets fewer timer interrupts than it asks for, time-outs, `sleep` and network
+  retries took up to 15 times longer. The tick counter now follows the processor's clock.
+- Names resolved slowly where the network blocks public DNS servers: the server that answered last is
+  asked first.
+- TCP: a transfer could stop for good after the receiver's buffer had been full.
+- C library: a file opened with `O_RDWR | O_TRUNC` (`fopen` mode `w+`) could not be read.
 
 ## 2026-12-09
 

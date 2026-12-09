@@ -366,6 +366,7 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
         // List what is there so an unsupported NIC is visible on serial
         ospab_os::net::diag::dump_pci_nics();
     }
+    ospab_os::core::syscall::net::start_timer();
 
     // ══════════════════════════════════════════════
     // Phase 4.5: Userland

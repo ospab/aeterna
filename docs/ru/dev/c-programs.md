@@ -40,7 +40,8 @@ musl: файлы с системными вызовами Linux удалены (
 | `src/oos/oos_misc.c` | Время (`clock_gettime`, `nanosleep`), память (`mmap`, `munmap`, `mremap`, `brk`), `getrandom`, `_Exit`, `abort`, идентификаторы процесса, `uname`, `getrlimit`, сигналы (принимаются, не доставляются) |
 | `src/oos/oos_thread.c` | Один поток: `__set_thread_area` (вызов 380), мьютексы, условные переменные и барьеры без futex, `pthread_create` даёт `EAGAIN` |
 | `src/oos/oos_proc.c` | Каналы, дубликаты и процессы: `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `posix_spawn` (с файловыми действиями), `posix_spawnp`, `waitpid`, `wait4`, `popen`, `pclose` |
-| `src/oos/oos_enosys.c` | Функции, которые ядро не умеет: `fork`, `exec*`, `poll`, `select`, сокеты, `syscall()`, планирование, таймеры. Возвращают -1 с `errno` = `ENOSYS` |
+| `src/oos/oos_net.c` | Сокеты, `poll`, `select` и тот шаг резолвера musl, который спрашивает сервер: вместо него отвечает ядро |
+| `src/oos/oos_enosys.c` | Функции, которые ядро не умеет: `fork`, `exec*`, `syscall()`, планирование, таймеры. Возвращают -1 с `errno` = `ENOSYS` |
 | `src/stdio`, `src/env`, `src/malloc`, `src/dirent`, `src/conf`, `src/time/__map_file.c` | Копии файлов musl, где строки с системными вызовами заменены на вызовы библиотеки или `oos_syscallN` |
 | `libc/removed.txt` | Удаляемые файлы musl. Каждый из них делал системный вызов Linux |
 
@@ -123,7 +124,7 @@ dest = "/usr/bin/c-hello"
 | Область | Примечания |
 |---|---|
 | stdio | семейство `printf` с float и `long double`, `scanf`, `fopen`/`fread`/`fwrite`/`fseek`/`ftell`, `fgets`, буферизация; stdout построчный |
-| Файлы | флаги `open`: `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`, `O_APPEND`, `O_EXCL`, `O_DIRECTORY`; `lseek`, `pread`, `pwrite`, `stat`, `fstat`, `access`, `unlink`, `rename`, `mkdir`, `rmdir` |
+| Файлы | флаги `open`: `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`, `O_APPEND`, `O_EXCL`, `O_DIRECTORY`; `lseek`, `pread`, `pwrite`, `stat`, `fstat`, `access`, `unlink`, `rename`, `mkdir`, `rmdir`, `truncate`, `ftruncate`, `posix_fallocate`, `utimensat`, `futimens`, `utimes` |
 | Каталоги | `opendir`, `readdir`, `rewinddir`, `closedir`, `scandir`; одновременно не более 8, имена в списке не более 16 КиБ |
 | Рабочий каталог | `getcwd`, `chdir`. Хранится внутри программы (см. ниже) |
 | Память | `malloc`, `calloc`, `realloc`, `free`, `posix_memalign`, `mmap` (анонимная; отображение файла — частная копия), `munmap` |
@@ -133,7 +134,9 @@ dest = "/usr/bin/c-hello"
 | Процесс | `argc`/`argv`, `exit`, `atexit`, `abort`, конструкторы (`init_array`), `getpid`, `getppid`, `getenv`, `setenv`, `putenv`, `environ` (то, что передал родитель), `rand`, `getrandom` |
 | Дескрипторы | `pipe`, `pipe2` (`O_CLOEXEC`, `O_NONBLOCK`), `dup`, `dup2`, `dup3`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`), `O_CLOEXEC` в `open`. `fstat` канала даёт `S_IFIFO`, консоли — `S_IFCHR`; `lseek` для них даёт `ESPIPE` |
 | Процессы | `posix_spawn` и `posix_spawnp` (файловые действия `addclose`, `adddup2`, `addopen`), `waitpid`, `wait`, `wait3`, `wait4` (расход ресурсов нулевой), `popen`, `pclose`. См. «Процессы» ниже |
-| Терминал | `isatty` истинно для дескриптора, который указывает на консоль (0, 1 и 2, если родитель их не заменил); `TIOCGWINSZ` даёт 80 x 25 |
+| Сеть | IPv4: `socket` (TCP, UDP), `bind`, `connect`, `listen`, `accept`, `accept4`, `shutdown`, `send`, `recv`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `getaddrinfo`, `gethostbyname`. См. «Сеть» ниже |
+| Ожидание | `poll`, `ppoll`, `select`, `pselect` для файлов, каналов, сокетов и терминала; `O_NONBLOCK`, `FIONBIO` |
+| Терминал | `isatty` истинно для дескриптора, который указывает на консоль или терминал. `TIOCGWINSZ` даёт размер терминала (80 x 25 на консоли ядра). `tcsetattr` понимает `ICANON` и `ECHO` в терминале и не работает на консоли ядра |
 | TLS | переменные `__thread` работают в главном потоке (musl задаёт базу FS системным вызовом 380) |
 | Сигналы | `signal` и `sigaction` принимают обработчики и никогда их не вызывают; `raise` и `kill` себя завершают процесс с кодом 128 + сигнал |
 
@@ -149,14 +152,12 @@ dest = "/usr/bin/c-hello"
 - Потоки: `pthread_create` возвращает `EAGAIN`. Блокировки работают в одном потоке. `futex` —
   заглушка.
 - Сигналы не доставляются. `sigprocmask`, `sigaltstack` и таймеры вроде `alarm` ничего не делают.
-- Сокеты: пока не подключены. В ядре они есть ([ABI системных вызовов](../syscall-abi.md),
-  «Сокеты»); `socket`, `connect` и другие возвращают `ENOSYS`.
-- `poll`, `select`, `epoll`, `ftruncate`, `truncate`, `symlink`, `readlink`,
-  `link`, `fchdir`, `statvfs`, `mknod`, таймеры (`setitimer`, `timer_create`), `clock_settime`,
-  вызовы планирования, очереди сообщений, псевдотерминалы. `chmod`, `chown`, `utimensat` и `fsync`
-  принимаются и ничего не делают.
+- IPv6, сокеты Unix с именем, сырые сокеты, `getifaddrs`, `if_nametoindex`.
+- `symlink`, `readlink`, `link`, `fchdir`, `statvfs`, `mknod`, таймеры (`setitimer`, `timer_create`),
+  `clock_settime`, вызовы планирования, очереди сообщений, псевдотерминалы. `chmod`, `chown` и
+  `fsync` принимаются и ничего не делают. `epoll` нет совсем: программа с ним не компонуется.
 - `dlopen`: динамической загрузки нет.
-- Базы passwd и group, `getpwnam`, сетевые службы имён (`getaddrinfo`).
+- Базы passwd и group, `getpwnam`.
 - `brk` и `sbrk` не работают; `malloc` использует `mmap`. `mremap` не работает (`realloc`
   копирует).
 - `syscall()` возвращает `ENOSYS`; в `<sys/syscall.h>` нет номеров. Программа, которой нужен вызов
@@ -167,8 +168,9 @@ dest = "/usr/bin/c-hello"
 - У ядра нет рабочего каталога. Программа стартует в `/` и ведёт свой; каталог оболочки не
   передаётся. Относительные пути склеиваются с ним внутри библиотеки. `chdir` действует только на
   эту программу.
-- `stat` даёт размер и признак каталога. Права 0644 у файлов и 0755 у каталогов, времена равны 0,
-  номера inode выдуманы.
+- `stat` даёт размер, времена и признак каталога. Права 0644 у файлов и 0755 у каталогов. Номер
+  inode получен из пути: у переименованного файла он другой. FAT хранит только время последнего
+  изменения, с шагом в две секунды.
 - Ядро сообщает почти обо всех сбоях с файлами одной ошибкой (-1). Библиотека выбирает `ENOENT`,
   `EEXIST`, `EISDIR`, `ENOTDIR`, `ENOTEMPTY`, `EACCES` или `EBADF` по тому, что проверила первым.
 - `clock()` считает от загрузки системы, а не от старта программы.
@@ -212,6 +214,22 @@ int status; waitpid(pid, &status, 0);     /* WEXITSTATUS(status) */
 `EPIPE`. Полный пример — `apps/c-examples/pipe_spawn.c` (пакет `c-examples`, программа
 `c-pipe`).
 
+## Сеть
+
+Сокет — это дескриптор: с ним работают `read`, `write`, `close`, `fdopen`, `poll` и `O_NONBLOCK`, его
+можно передать потомку через `posix_spawn`. Пример: `apps/c-examples/net.c` (`c-net`).
+
+- Программе нужно право на сеть. Если пользователь отказал, `connect` и `getaddrinfo` не
+  срабатывают ([Права](../rights.md)).
+- Имена разрешает ядро: `/etc/hosts`, свой кэш, затем DNS. Адреса только IPv4.
+- Сигналов нет. Запись в закрытое соединение даёт `EPIPE` без `SIGPIPE`; ни один вызов не
+  заканчивается с `EINTR`.
+- В датаграмме не больше 1472 байт; более длинная даёт `EMSGSIZE`.
+- Большинство настроек `setsockopt` принимаются и ничего не меняют. `SO_RCVTIMEO` и `SO_SNDTIMEO`
+  работают. Данные уходят сразу, как с `TCP_NODELAY`.
+- `socketpair(AF_UNIX, SOCK_STREAM)` работает. Передать через него дескриптор нельзя.
+- На всю систему 64 сокета и 32 соединения TCP.
+
 ## Системные вызовы, добавленные для библиотеки
 
 | Номер | Имя | Что делает |
@@ -219,6 +237,8 @@ int status; waitpid(pid, &status, 0);     /* WEXITSTATUS(status) */
 | 380 | `set_fs_base(addr)` | Задаёт указатель потока (базу FS) процесса; ядро восстанавливает её при каждом переключении |
 | 381 | `clock_real_ns()` | Настенные часы, наносекунды с 1970-01-01 UTC |
 | 400–406 | `pipe`, `dup`, `dup3`, `fcntl`, `spawn`, `wait`, `getppid` | Каналы, дескрипторы и процессы: [ABI системных вызовов](../syscall-abi.md), «Процессы и дескрипторы» |
+| 412–416, 420 | `socket`, `sock_ctl`, `sock_write`, `sock_read`, `poll`, `socketpair` | Сокеты как дескрипторы, ожидание |
+| 417–419 | `truncate`, `file_info`, `set_times` | Размер и время файлов |
 
 Загрузчик теперь также передаёт `AT_PHDR`, `AT_PHENT` и `AT_PHNUM` во вспомогательном векторе,
 чтобы библиотека находила сегмент TLS. Подробности: [ABI системных вызовов](../syscall-abi.md).

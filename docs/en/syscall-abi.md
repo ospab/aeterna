@@ -111,6 +111,18 @@ becomes fd 0. A closed or unknown descriptor gives BadHandle (-11; it was -1 bef
 a write end, writing a read end or the console's stdin, and so on, give BadHandle too. The
 file calls need the FsRead and FsWrite capabilities; pipes need none.
 
+Size and times (`core/syscall/files.rs`). `path*` 0 means that `length` is a descriptor of an open
+file. Times are nanoseconds since 1970-01-01 UTC (i64).
+
+| No. | Call | Arguments → result |
+|---|---|---|
+| 417 | truncate | path*, length, size → 0. Cuts the file or extends it with zeros. InvalidArgument for a descriptor that is not open for writing, WrongType for a directory |
+| 418 | file_info | path*, length, out* → 0; 48 bytes, 8 each: size, kind (1 file, 2 directory), number, time of the last change, of the last access, of the last change of the entry. The number is made of the path: it stays until the file is renamed. Size and times are 0 for a file that the program may see but not read |
+| 419 | set_times | path*, length, atime, mtime → 0. The smallest i64 leaves a time as it is. NotSupported where the filesystem keeps no times |
+
+AeternaFS and files in memory keep all three times. FAT keeps the time of the last change in steps
+of two seconds. Files of the system image have the time of the boot.
+
 ## Paths, tasks, memory and system information
 
 Implementation: `core/syscall/mod.rs`. A path is a pointer and a length (at most 256 bytes).
@@ -152,7 +164,7 @@ Implementation: `core/proc.rs` (parent and child, wait), `core/pipe.rs`, `core/f
 | 400 | pipe | fds_out* (two u32: read end, write end), flags (1 close-on-exec, 2 non-blocking) → 0 |
 | 401 | dup | fd → lowest free descriptor for the same open file (close-on-exec off) |
 | 402 | dup3 | old, new, flags (1 close-on-exec) → new. `new` is closed first if it is open. `old == new` is InvalidArgument (the C library's `dup2` handles it) |
-| 403 | fcntl | fd, cmd, arg → value. 0 F_DUPFD (arg = lowest number), 1030 F_DUPFD_CLOEXEC, 1 F_GETFD (1 = close-on-exec), 2 F_SETFD, 3 F_GETFL (access mode 0/1/2, plus 04000 if non-blocking), 4 F_SETFL (only 04000 counts), 1024 what the descriptor is: 1 console, 2 file, 3 pipe read end, 4 pipe write end, 5 terminal |
+| 403 | fcntl | fd, cmd, arg → value. 0 F_DUPFD (arg = lowest number), 1030 F_DUPFD_CLOEXEC, 1 F_GETFD (1 = close-on-exec), 2 F_SETFD, 3 F_GETFL (access mode 0/1/2, plus 04000 if non-blocking), 4 F_SETFL (only 04000 counts), 1024 what the descriptor is: 1 console, 2 file, 3 pipe read end, 4 pipe write end, 5 terminal, 6 socket, 7 one end of a socketpair |
 | 404 | spawn | req* → pid of the child. Needs the Spawn (or System) and FsRead capabilities |
 | 405 | wait | pid, status*, flags → pid of the child collected. `pid` -1 or 0: any child. flags 1 = WNOHANG (returns 0 if no child has finished). `status*` (0 = not wanted) gets an i32 |
 | 406 | getppid | → pid of the parent, 0 if none |
@@ -486,7 +498,7 @@ address, the port big-endian, 2 zero bytes.
 | No. | Call | Arguments → result |
 |---|---|---|
 | 340 | sock_open | kind (1 UDP, 2 TCP) → socket id. TableFull (-14) when 64 sockets are open in all |
-| 341 | sock_bind | id, ip, port → 0. UDP: port 0 picks a free port from 32768..49151; a port another socket has gives Busy (-5). TCP: the port for sock_listen |
+| 341 | sock_bind | id, ip, port → 0. UDP: port 0 picks a free port from 32768..49151; a port another socket has gives Busy (-5). TCP: the port for sock_listen, 0 picks a free one |
 | 342 | sock_connect | id, ip, port → 0. UDP: sets the peer (sock_send goes there, datagrams from others are not delivered), binds a port first if needed. TCP: connects, waits up to 10 s; Timeout (-15), PeerClosed (-13) when refused |
 | 343 | sock_listen | id → 0. TCP socket bound to a port; Busy if the port has a listener |
 | 344 | sock_accept | id, addr_out*, timeout_ms → new socket id; the peer's address to addr_out (0: not wanted). Timeout (-15) if no connection came |
@@ -496,7 +508,7 @@ address, the port big-endian, 2 zero bytes.
 | 348 | sock_recvfrom | id, buf*, len, timeout_ms, from* → bytes; as sock_recv, and the sender's address to from |
 | 349 | sock_close | id → 0. TCP: sends what is queued and a FIN, waits up to 3 s for the peer's ACK |
 | 350 | sock_poll | fds*, count (at most 64), timeout_ms → entries with events. Each entry is 8 bytes: id (u32), events (u16), revents (u16, written back). Events: 1 IN (data, a connection to accept, or end of stream), 2 OUT (room to send); always reported: 4 HUP (reset or refused), 8 INVALID (not an open socket of this process) |
-| 351 | sock_info | id, out* → 0; 20 bytes: kind (1 UDP, 2 TCP), state (1 open, 2 listening, 3 connected, 4 peer closed, 5 closed), 2 zero bytes, local ip, local port (u16 LE), remote port (u16 LE), remote ip, 4 zero bytes |
+| 351 | sock_info | id, out* → 0; 20 bytes: kind (1 UDP, 2 TCP), state (1 open, 2 listening, 3 connected, 4 peer closed, 5 closed, 6 connecting), 2 zero bytes, local ip, local port (u16 LE), remote port (u16 LE), remote ip, 4 zero bytes |
 | 352 | clock_unix | → seconds since 1970-01-01 UTC (RTC, or NTP after `ntpdate`). No capability needed |
 | 353 | getrandom | buf*, len (at most 4096) → 0; bytes from RDRAND. NotSupported (-7) on a CPU without RDRAND (QEMU: `-cpu max`); there is no weaker fallback. No capability needed |
 | 354 | net_resolve | name*, len, out* → 0; the IPv4 address (4 bytes) as the kernel resolves the name: a literal, /etc/hosts, the DNS cache, then the servers of /etc/resolv.conf and DHCP. NotFound (-4) without an answer |
@@ -506,9 +518,9 @@ one timer tick (10 ms) at a time until the condition holds or the timeout passes
 program leaves the CPU to the shell and other programs. sock_poll is how one loop serves many
 sockets: wait on all of them, then call the non-waiting forms (timeout 0, flag 1).
 
-TCP sockets that are never read keep the kernel's retransmit timers running through sock_poll
-and sock_recv. The kernel has 16 TCP connections in all (a loopback connection uses two) with
-16 KiB buffers each way.
+The kernel thread `net-timer` runs the TCP timers once a second, so that retransmissions do not
+depend on a program that waits. The kernel has 32 TCP connections in all (a loopback connection uses
+two) with 16 KiB buffers each way. Up to 8 connections wait at a listener for sock_accept.
 
 Loopback: packets to 127/8 and to the machine's own address go through a queue that the next
 receive poll delivers (before 2026-11 they were handed to the receive path inside the sender,
@@ -522,6 +534,50 @@ not wait on the network.
 Example: `apps/ostp` (the OSTP client: a UDP or TCP carrier to the server, a SOCKS5 and HTTP
 CONNECT proxy on 127.0.0.1:1088 and a control socket on UDP 127.0.0.1:1089, all in one sock_poll
 loop).
+
+### Sockets as descriptors
+
+Implementation: `core/syscall/sockfd.rs`. The same sockets, but with a number from the descriptor
+table. `read`, `write`, `close`, `dup` and `fcntl` work on them, and a child can get one through
+`spawn`. The socket is closed with its last descriptor. The C library uses these calls (`socket`,
+`poll`, `select` and so on are in `libc/overlay/src/oos/oos_net.c`).
+
+| No. | Call | Arguments → result |
+|---|---|---|
+| 412 | socket | kind (1 UDP, 2 TCP), flags (1 close-on-exec, 2 non-blocking) → fd |
+| 413 | sock_ctl | fd, operation, a, b → see below |
+| 414 | sock_write | fd, buf*, len, flags (1 do not wait), to* → bytes. `to*` is an address record, 0 for the connected peer |
+| 415 | sock_read | fd, buf*, len, flags (1 do not wait, 2 leave the data in the queue), from* → bytes, 0 at the end of the stream |
+| 416 | poll | fds*, count (at most 128), timeout_ms (negative: no limit) → entries with events |
+| 420 | socketpair | fds_out* (two u32), flags as 412 → 0. Two connected descriptors inside the machine: two pipes, one for each direction |
+
+Operations of sock_ctl:
+
+| Op | Arguments → result |
+|---|---|
+| 1 bind | ip, port → 0 |
+| 2 connect | ip, port → 0. A non-blocking descriptor gets WouldBlock (-16) and connects in the background: poll reports OUT when it is done. Otherwise it waits up to 30 s |
+| 3 listen | → 0 |
+| 4 accept | addr_out*, flags as 412 → fd |
+| 5 shutdown | 0 reading, 1 writing, 2 both → 0 |
+| 6 info | out* → 0, the record of sock_info |
+| 7 error | → why the connection ended: 0 it did not fail, 1 refused, 2 reset, 3 timed out |
+| 8, 9 timeout | ms → 0. Longest wait of reads and accept (8), of writes and connect (9); 0: no limit |
+
+There are no Timeout results here: a wait that ends without data gives WouldBlock. After `close` the
+connection sends what is queued and ends in the background.
+
+`poll` (416) waits for descriptors of every kind. An entry is 8 bytes like `struct pollfd` of POSIX:
+fd (i32, negative: skipped), events (u16), revents (u16). The bits are those of POSIX: 1 IN, 4 OUT;
+always reported: 8 ERR, 0x10 HUP, 0x20 NVAL.
+
+| Descriptor | IN | OUT |
+|---|---|---|
+| File | always | always |
+| Console, terminal | a line was typed (in raw mode a key), or end of input | the output has room |
+| Pipe | data; HUP when no writer is left | room; ERR when no reader is left |
+| Listening socket | a connection waits | |
+| Socket | data, end of stream | connected and room |
 
 ## Kernel HTTP client (280)
 

@@ -86,12 +86,12 @@ Patches are `ports/<name>/patches/*.patch`. They are applied in the order of the
 
 ## Missing functions
 
-Some functions exist in the C library but always return an error, for example `poll` and `socket`.
+Some functions exist in the C library but always return an error, for example `fork` and `symlink`.
 A program that calls them compiles and then does not work. `scan` lists them:
 
 ```
 [hello] scan: these functions exist but always return an error:
-    poll
+    symlink
 ```
 
 Look at each one in the source. Often it belongs to a part that can be switched off. `scan` reads the

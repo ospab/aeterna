@@ -83,6 +83,14 @@ pub struct DirEntry {
     pub size: usize,
 }
 
+/// When something was read, changed and (its entry) changed, in nanoseconds of `crate::time`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Times {
+    pub atime: i64,
+    pub mtime: i64,
+    pub ctime: i64,
+}
+
 // ─── Filesystem trait ───────────────────────────────────────────────────────
 
 /// Trait that every filesystem implementation must provide.
@@ -131,6 +139,20 @@ pub trait FileSystem: Send + Sync {
 
     /// Rename/move a file or directory. Returns true on success.
     fn rename(&self, _from: &str, _to: &str) -> bool { false }
+
+    /// Cut a file to `size` bytes or extend it with zeros. The file must exist.
+    fn truncate(&self, path: &str, size: usize) -> bool {
+        let Some(mut data) = self.read_file(path) else { return false };
+        if size > data.len() && data.try_reserve_exact(size - data.len()).is_err() { return false; }
+        data.resize(size, 0);
+        self.write_file(path, &data)
+    }
+
+    /// The times of a path. None: this filesystem does not know them.
+    fn times(&self, _path: &str) -> Option<Times> { None }
+
+    /// Set the time of the last access and of the last change.
+    fn set_times(&self, _path: &str, _atime: i64, _mtime: i64) -> bool { false }
 }
 
 // ─── Userspace FS Proxy ──────────────────────────────────────────────────────
@@ -389,6 +411,32 @@ pub fn exists(path: &str) -> bool {
 pub fn stat(path: &str) -> Option<DirEntry> {
     let (fs, rel) = resolve(path)?;
     fs.stat(&rel)
+}
+
+/// The times of a path. Where the filesystem has none: the start of the system.
+pub fn times(path: &str) -> Option<Times> {
+    let (fs, rel) = resolve(path)?;
+    fs.times(&rel).or_else(|| {
+        let boot = crate::time::now().saturating_sub(crate::time::monotonic_ns() as i64);
+        fs.exists(&rel).then_some(Times { atime: boot, mtime: boot, ctime: boot })
+    })
+}
+
+/// Set the times of a path. False: not allowed, or the filesystem does not keep them.
+pub fn set_times(path: &str, atime: i64, mtime: i64) -> bool {
+    if !allowed(path, true) { return false; }
+    resolve(path).map_or(false, |(fs, rel)| fs.set_times(&rel, atime, mtime))
+}
+
+/// Cut a file to `size` bytes or extend it with zeros.
+pub fn truncate(path: &str, size: usize) -> bool {
+    if !allowed(path, true) { return false; }
+    truncate_open(path, size)
+}
+
+/// [`truncate`] for a file that is open for writing: the right was checked then.
+pub fn truncate_open(path: &str, size: usize) -> bool {
+    resolve(path).map_or(false, |(fs, rel)| fs.truncate(&rel, size))
 }
 
 /// Remove a file

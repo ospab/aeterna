@@ -39,7 +39,8 @@ musl 1.2.5 tarball  ->  delete the files in libc/removed.txt  ->  copy libc/over
 | `src/oos/oos_misc.c` | Time (`clock_gettime`, `nanosleep`), memory (`mmap`, `munmap`, `mremap`, `brk`), `getrandom`, `_Exit`, `abort`, process identity, `uname`, `getrlimit`, signals (accepted, never delivered) |
 | `src/oos/oos_thread.c` | One thread: `__set_thread_area` (call 380), mutexes, condition variables and barriers without futex, `pthread_create` fails with `EAGAIN` |
 | `src/oos/oos_proc.c` | Pipes, duplicates and processes: `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `posix_spawn` (with the file actions), `posix_spawnp`, `waitpid`, `wait4`, `popen`, `pclose` |
-| `src/oos/oos_enosys.c` | Functions the kernel cannot do: `fork`, `exec*`, `poll`, `select`, sockets, `syscall()`, scheduling, timers. They return -1 with `errno` = `ENOSYS` |
+| `src/oos/oos_net.c` | Sockets, `poll`, `select`, and the step of musl's resolver that asks a server: the kernel answers instead |
+| `src/oos/oos_enosys.c` | Functions the kernel cannot do: `fork`, `exec*`, `syscall()`, scheduling, timers. They return -1 with `errno` = `ENOSYS` |
 | `src/stdio`, `src/env`, `src/malloc`, `src/dirent`, `src/conf`, `src/time/__map_file.c` | Copies of musl files with the system call lines changed to library calls or to `oos_syscallN` |
 | `libc/removed.txt` | The musl files that are deleted. Every file in it made a Linux system call |
 
@@ -121,7 +122,7 @@ The exit status of `main` is the exit status of the process.
 | Area | Notes |
 |---|---|
 | stdio | `printf` family with floats and `long double`, `scanf`, `fopen`/`fread`/`fwrite`/`fseek`/`ftell`, `fgets`, buffering; stdout is line buffered |
-| Files | `open` flags `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`, `O_APPEND`, `O_EXCL`, `O_DIRECTORY`; `lseek`, `pread`, `pwrite`, `stat`, `fstat`, `access`, `unlink`, `rename`, `mkdir`, `rmdir` |
+| Files | `open` flags `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`, `O_APPEND`, `O_EXCL`, `O_DIRECTORY`; `lseek`, `pread`, `pwrite`, `stat`, `fstat`, `access`, `unlink`, `rename`, `mkdir`, `rmdir`, `truncate`, `ftruncate`, `posix_fallocate`, `utimensat`, `futimens`, `utimes` |
 | Directories | `opendir`, `readdir`, `rewinddir`, `closedir`, `scandir`; at most 8 open at once, names of up to 16 KiB per listing |
 | Working directory | `getcwd`, `chdir`. It is kept inside the program (see below) |
 | Memory | `malloc`, `calloc`, `realloc`, `free`, `posix_memalign`, `mmap` (anonymous; a file mapping is a private copy), `munmap` |
@@ -131,7 +132,9 @@ The exit status of `main` is the exit status of the process.
 | Process | `argc`/`argv`, `exit`, `atexit`, `abort`, constructors (`init_array`), `getpid`, `getppid`, `getenv`, `setenv`, `putenv`, `environ` (what the parent passed), `rand`, `getrandom` |
 | Descriptors | `pipe`, `pipe2` (`O_CLOEXEC`, `O_NONBLOCK`), `dup`, `dup2`, `dup3`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`), `O_CLOEXEC` in `open`. `fstat` of a pipe says `S_IFIFO`, of the console `S_IFCHR`; `lseek` on them gives `ESPIPE` |
 | Processes | `posix_spawn` and `posix_spawnp` (file actions `addclose`, `adddup2`, `addopen`), `waitpid`, `wait`, `wait3`, `wait4` (the resource usage is zero), `popen`, `pclose`. See "Processes" below |
-| Terminal | `isatty` is true for a descriptor that refers to the console (0, 1 and 2 unless a parent replaced them); `TIOCGWINSZ` reports 80 x 25 |
+| Network | IPv4: `socket` (TCP, UDP), `bind`, `connect`, `listen`, `accept`, `accept4`, `shutdown`, `send`, `recv`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `getaddrinfo`, `gethostbyname`. See "Network" below |
+| Waiting | `poll`, `ppoll`, `select`, `pselect` for files, pipes, sockets and the terminal; `O_NONBLOCK`, `FIONBIO` |
+| Terminal | `isatty` is true for a descriptor that refers to the console or a terminal. `TIOCGWINSZ` gives the size of a terminal (80 x 25 on the kernel console). `tcsetattr` knows `ICANON` and `ECHO` in a terminal and fails on the kernel console |
 | TLS | `__thread` variables work in the main thread (musl sets the FS base through system call 380) |
 | Signals | `signal` and `sigaction` accept handlers and never call them; `raise` and `kill` on oneself end the process with status 128 + signal |
 
@@ -146,14 +149,12 @@ These return -1 with `errno` = `ENOSYS` (or do nothing, where noted):
   Lua's `os.execute` and `io.popen` use the same calls.
 - Threads: `pthread_create` fails with `EAGAIN`. Locks work in one thread. `futex` is a stub.
 - Signals are not delivered. `sigprocmask`, `sigaltstack` and `alarm`-style timers do nothing.
-- Sockets: not mapped yet. The kernel has them ([System call ABI](../syscall-abi.md), "Sockets");
-  `socket`, `connect` and so on return `ENOSYS`.
-- `poll`, `select`, `epoll`, `ftruncate`, `truncate`, `symlink`, `readlink`,
-  `link`, `fchdir`, `statvfs`, `mknod`, timers (`setitimer`, `timer_create`), `clock_settime`,
-  scheduling calls, message queues, pseudo terminals. `chmod`, `chown`, `utimensat` and `fsync`
-  are accepted and have no effect.
+- IPv6, Unix sockets with a name, raw sockets, `getifaddrs`, `if_nametoindex`.
+- `symlink`, `readlink`, `link`, `fchdir`, `statvfs`, `mknod`, timers (`setitimer`, `timer_create`),
+  `clock_settime`, scheduling calls, message queues, pseudo terminals. `chmod`, `chown` and `fsync`
+  are accepted and have no effect. `epoll` is not there at all: a program that calls it does not link.
 - `dlopen`: no dynamic loading.
-- Passwd and group databases, `getpwnam`, networking name services (`getaddrinfo`).
+- Passwd and group databases, `getpwnam`.
 - `brk` and `sbrk` fail; `malloc` uses `mmap`. `mremap` fails (`realloc` copies).
 - `syscall()` fails with `ENOSYS`; `<sys/syscall.h>` has no numbers. A program that wants a
   kernel call uses `<oos/sys.h>`.
@@ -163,8 +164,9 @@ Differences from Unix that programs notice:
 - The kernel has no working directory. A program starts in `/` and keeps its own; the shell's
   directory is not passed. Relative paths are joined with it inside the library. `chdir` affects
   only that program.
-- `stat` gives the size and whether the path is a directory. Mode is 0644 for files and 0755 for
-  directories, times are 0, inode numbers are made up.
+- `stat` gives the size, the times, and whether the path is a directory. Mode is 0644 for files and
+  0755 for directories. The inode number is made of the path: a renamed file gets another one. FAT
+  keeps only the time of the last change, in steps of two seconds.
 - The kernel reports one error (-1) for most file failures. The library chooses `ENOENT`,
   `EEXIST`, `EISDIR`, `ENOTDIR`, `ENOTEMPTY`, `EACCES` or `EBADF` from what it checked first.
 - `clock()` counts from boot, not from the start of the program.
@@ -208,6 +210,22 @@ int status; waitpid(pid, &status, 0);     /* WEXITSTATUS(status) */
 reader returns -1 with `EPIPE`. A complete example is `apps/c-examples/pipe_spawn.c`
 (package `c-examples`, program `c-pipe`).
 
+## Network
+
+A socket is a descriptor: `read`, `write`, `close`, `fdopen`, `poll` and `O_NONBLOCK` work on it, and
+a child of `posix_spawn` can get it. The example is `apps/c-examples/net.c` (`c-net`).
+
+- The program needs the right to use the network. If the user says no, `connect` and `getaddrinfo`
+  fail ([Rights](../rights.md)).
+- Names are resolved by the kernel: `/etc/hosts`, its cache, then DNS. There are only IPv4 addresses.
+- There are no signals. Writing to a closed connection gives `EPIPE` and no `SIGPIPE`; no call
+  ends with `EINTR`.
+- A datagram has at most 1472 bytes; a longer one gives `EMSGSIZE`.
+- Most options of `setsockopt` are accepted and change nothing. `SO_RCVTIMEO` and `SO_SNDTIMEO`
+  work. Data is sent at once, as with `TCP_NODELAY`.
+- `socketpair(AF_UNIX, SOCK_STREAM)` works. Descriptors cannot be passed through it.
+- The whole system has 64 sockets and 32 TCP connections.
+
 ## System calls added for the library
 
 | Number | Name | What |
@@ -215,6 +233,8 @@ reader returns -1 with `EPIPE`. A complete example is `apps/c-examples/pipe_spaw
 | 380 | `set_fs_base(addr)` | Sets the thread pointer (FS base) of the process; the kernel restores it on every switch |
 | 381 | `clock_real_ns()` | Wall clock, nanoseconds since 1970-01-01 UTC |
 | 400 to 406 | `pipe`, `dup`, `dup3`, `fcntl`, `spawn`, `wait`, `getppid` | Pipes, descriptors and processes: [System call ABI](../syscall-abi.md), "Processes and descriptors" |
+| 412 to 416, 420 | `socket`, `sock_ctl`, `sock_write`, `sock_read`, `poll`, `socketpair` | Sockets as descriptors, waiting |
+| 417 to 419 | `truncate`, `file_info`, `set_times` | Size and times of files |
 
 The loader also passes `AT_PHDR`, `AT_PHENT` and `AT_PHNUM` in the auxiliary vector now, so
 that the library finds the TLS segment. Details: [System call ABI](../syscall-abi.md).

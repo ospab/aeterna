@@ -42,6 +42,7 @@ extern "C" {
 #define OOS_SYS_SOCK_OPEN     340
 #define OOS_SYS_CLOCK_UNIX    352
 #define OOS_SYS_GETRANDOM     353
+#define OOS_SYS_NET_RESOLVE   354
 #define OOS_SYS_PIPE          400
 #define OOS_SYS_DUP           401
 #define OOS_SYS_DUP3          402
@@ -49,6 +50,16 @@ extern "C" {
 #define OOS_SYS_SPAWN         404
 #define OOS_SYS_WAIT          405
 #define OOS_SYS_GETPPID       406
+#define OOS_SYS_TTY_CTL       408
+#define OOS_SYS_SOCKET        412
+#define OOS_SYS_SOCK_CTL      413
+#define OOS_SYS_SOCK_WRITE    414
+#define OOS_SYS_SOCK_READ     415
+#define OOS_SYS_POLL          416
+#define OOS_SYS_TRUNCATE      417
+#define OOS_SYS_FILE_INFO     418
+#define OOS_SYS_SET_TIMES     419
+#define OOS_SYS_SOCKETPAIR    420
 #define OOS_SYS_SET_FS_BASE   380
 #define OOS_SYS_CLOCK_REAL_NS 381
 
@@ -72,12 +83,19 @@ extern "C" {
 #define OOS_E_NO_CHILD         17
 
 /* fcntl command of the kernel (not in POSIX): what a descriptor is.
- * 1 console, 2 file, 3 pipe read end, 4 pipe write end; negative = not open. */
+ * 1 console, 2 file, 3 pipe read end, 4 pipe write end, 5 terminal, 6 socket, 7 one end of a
+ * socketpair; negative = not open. */
 #define OOS_F_KIND             1024
 #define OOS_KIND_CONSOLE       1
 #define OOS_KIND_FILE          2
 #define OOS_KIND_PIPE_R        3
 #define OOS_KIND_PIPE_W        4
+#define OOS_KIND_TTY           5
+#define OOS_KIND_SOCKET        6
+#define OOS_KIND_PAIR          7
+
+/* descriptors of one process */
+#define OOS_MAX_FDS            64
 
 /* open() flag of the kernel call: close-on-exec on the new descriptor */
 #define OOS_OPEN_CLOEXEC       8

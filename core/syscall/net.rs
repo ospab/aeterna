@@ -61,6 +61,26 @@ pub const STATE_LISTENING: u8 = 2;
 pub const STATE_CONNECTED: u8 = 3;
 pub const STATE_PEER_CLOSED: u8 = 4;
 pub const STATE_CLOSED: u8 = 5;
+pub const STATE_CONNECTING: u8 = 6;
+
+/// Sockets behind descriptors (core/syscall/sockfd.rs) are in the same table. Their number
+/// carries this bit, which a program cannot pass (`plain`), and their owner is this value.
+pub(super) const FD_ID: u64 = 1 << 32;
+const FD_OWNER: u32 = u32::MAX;
+
+/// A socket number from a program: never one of a descriptor.
+pub(super) fn plain(id: u64) -> u64 {
+    if id < FD_ID { id } else { u32::MAX as u64 }
+}
+
+fn slot(id: u64) -> usize {
+    (id & (FD_ID - 1)) as usize
+}
+
+/// The owner that socket `id` must have.
+fn owner(id: u64) -> u32 {
+    if id & FD_ID != 0 { FD_OWNER } else { scheduler::current_pid() }
+}
 
 const MAX_SOCKETS: usize = 64;
 /// Datagrams queued per UDP socket; more are dropped, as by a full socket buffer.
@@ -99,6 +119,8 @@ struct Sock {
     tcp: Tcp,
     rxq: VecDeque<Datagram>,
     rx_bytes: usize,
+    /// Owner 0: finish the connection in the background instead of resetting it.
+    graceful: bool,
 }
 
 static SOCKS: IrqSpinLock<Vec<Option<Sock>>> = IrqSpinLock::new("net.socks", rank::DEV, Vec::new());
@@ -122,9 +144,9 @@ fn uerr(e: usercopy::UserCopyError) -> i64 {
 
 /// Run `f` on socket `id` of the calling process.
 fn with_sock<T>(id: u64, f: impl FnOnce(&mut Sock) -> Result<T, E>) -> Result<T, E> {
-    let me = scheduler::current_pid();
+    let me = owner(id);
     let mut t = SOCKS.lock();
-    match t.get_mut(id as usize).and_then(|s| s.as_mut()) {
+    match t.get_mut(slot(id)).and_then(|s| s.as_mut()) {
         Some(s) if s.owner == me => f(s),
         _ => Err(E::BadHandle),
     }
@@ -154,24 +176,65 @@ fn pick_ephemeral(t: &[Option<Sock>]) -> Option<u16> {
 
 /// Drop TCP connections whose owner exited. Runs in task context at the start of
 /// every socket call: `process_gone` runs where it must not block on the network.
-fn reap_orphans() {
-    let mut dead: Vec<Tcp> = Vec::new();
+pub(super) fn reap_orphans() {
+    let mut dead: Vec<(Tcp, bool)> = Vec::new();
     {
         let mut t = SOCKS.lock();
         for slot in t.iter_mut() {
             if matches!(slot, Some(s) if s.owner == 0) {
                 if let Some(s) = slot.take() {
-                    dead.push(s.tcp);
+                    dead.push((s.tcp, s.graceful));
                 }
             }
         }
     }
-    for tcp in dead {
+    for (tcp, graceful) in dead {
         match tcp {
+            Tcp::Stream(c) if graceful => crate::net::tcp::release(c),
             Tcp::Stream(c) | Tcp::Listener(c) => crate::net::tcp::abort(c),
             Tcp::Idle => {}
         }
     }
+}
+
+/// Once a second: what exited programs left, and retransmissions while no call waits for the
+/// network.
+extern "C" fn timer() -> ! {
+    loop {
+        // Interrupts stay off: the connection table must not change hands half way, as in a
+        // system call. SAFETY: park returns with them off.
+        unsafe { core::arch::asm!("cli", options(nostack)) };
+        scheduler::park(now_ticks() + 100);
+        reap_orphans();
+        crate::net::poll_rx();
+    }
+}
+
+/// Start the kernel thread with the timers of the network.
+pub fn start_timer() -> bool {
+    const STACK: usize = 64 * 1024;
+    let stack: &'static mut [u8] = alloc::boxed::Box::leak(alloc::vec![0u8; STACK].into_boxed_slice());
+    let top = (stack.as_ptr() as u64 + STACK as u64) & !0xF;
+    scheduler::spawn_named("net-timer", scheduler::Priority::Normal, timer as usize as u64, top - 8, 0, &[]).is_some()
+}
+
+/// The last descriptor of a socket is closed. May run in an interrupt handler: the
+/// connection itself is finished by `reap_orphans`.
+pub fn release_fd(id: u64) {
+    let gone = {
+        let mut t = SOCKS.lock();
+        let Some(entry) = t.get_mut(slot(id)) else { return };
+        match entry {
+            Some(s) if s.owner != FD_OWNER => return,
+            Some(s) if !s.udp && s.tcp != Tcp::Idle => {
+                s.owner = 0;
+                s.graceful = true;
+                None
+            }
+            _ => entry.take(),
+        }
+    };
+    drop(gone);
 }
 
 /// A process is gone: free its UDP sockets now, leave its TCP connections to `reap_orphans`.
@@ -218,7 +281,7 @@ pub fn on_udp(src_ip: [u8; 4], src_port: u16, dst_port: u16, payload: &[u8]) -> 
 
 /// Wait until `ready()` or `timeout_ms` passed (0: check once). The NIC is polled before
 /// each check; between checks the task sleeps one timer tick.
-fn wait_for(timeout_ms: u64, mut ready: impl FnMut() -> bool) -> bool {
+pub(super) fn wait_for(timeout_ms: u64, mut ready: impl FnMut() -> bool) -> bool {
     let ticks = if timeout_ms == 0 { 0 } else { (timeout_ms.min(u64::MAX - 9) + 9) / 10 };
     let deadline = now_ticks().saturating_add(ticks);
     loop {
@@ -240,6 +303,31 @@ fn wait_for(timeout_ms: u64, mut ready: impl FnMut() -> bool) -> bool {
 
 /// 340
 pub fn sock_open(kind: u64) -> i64 {
+    open_for(kind, scheduler::current_pid())
+}
+
+/// A socket for a descriptor: its number has `FD_ID`.
+pub(super) fn open_fd(kind: u64) -> i64 {
+    match open_for(kind, FD_OWNER) {
+        i if i >= 0 => i | FD_ID as i64,
+        e => e,
+    }
+}
+
+fn insert(sock: Sock) -> Option<usize> {
+    let mut t = SOCKS.lock();
+    if let Some(i) = t.iter().position(|s| s.is_none()) {
+        t[i] = Some(sock);
+        return Some(i);
+    }
+    if t.len() >= MAX_SOCKETS {
+        return None;
+    }
+    t.push(Some(sock));
+    Some(t.len() - 1)
+}
+
+fn open_for(kind: u64, owner: u32) -> i64 {
     if !can_net() || !rights::net() {
         return E::PermissionDenied as i64;
     }
@@ -250,7 +338,7 @@ pub fn sock_open(kind: u64) -> i64 {
         _ => return E::InvalidArgument as i64,
     };
     let sock = Sock {
-        owner: scheduler::current_pid(),
+        owner,
         udp,
         local_ip: [0; 4],
         local_port: 0,
@@ -258,20 +346,12 @@ pub fn sock_open(kind: u64) -> i64 {
         tcp: Tcp::Idle,
         rxq: VecDeque::new(),
         rx_bytes: 0,
+        graceful: false,
     };
-    let mut t = SOCKS.lock();
-    if let Some(i) = t.iter().position(|s| s.is_none()) {
-        t[i] = Some(sock);
-        return i as i64;
-    }
-    if t.len() >= MAX_SOCKETS {
-        return E::TableFull as i64;
-    }
-    t.push(Some(sock));
-    (t.len() - 1) as i64
+    insert(sock).map_or(E::TableFull as i64, |i| i as i64)
 }
 
-/// 341. UDP: port 0 picks a free ephemeral port; a port another socket has gives Busy.
+/// 341. Port 0 picks a free ephemeral port. UDP: a port another socket has gives Busy.
 /// TCP: remembers the port for `sock_listen` (connections pick their own source port).
 pub fn sock_bind(id: u64, ip: u64, port: u64) -> i64 {
     if !can_net() {
@@ -280,9 +360,10 @@ pub fn sock_bind(id: u64, ip: u64, port: u64) -> i64 {
     if port > u16::MAX as u64 {
         return E::InvalidArgument as i64;
     }
-    let me = scheduler::current_pid();
+    let me = owner(id);
+    let tcp_port = if port == 0 { crate::net::tcp::free_port() } else { 0 };
     let mut t = SOCKS.lock();
-    let udp = match t.get(id as usize).and_then(|s| s.as_ref()) {
+    let udp = match t.get(slot(id)).and_then(|s| s.as_ref()) {
         Some(s) if s.owner == me => {
             if s.local_port != 0 || s.tcp != Tcp::Idle {
                 return E::Busy as i64;
@@ -291,10 +372,9 @@ pub fn sock_bind(id: u64, ip: u64, port: u64) -> i64 {
         }
         _ => return E::BadHandle as i64,
     };
-    let port = if port == 0 {
-        if !udp {
-            return E::InvalidArgument as i64;
-        }
+    let port = if port == 0 && !udp {
+        tcp_port
+    } else if port == 0 {
         match pick_ephemeral(&t) {
             Some(p) => p,
             None => return E::Busy as i64,
@@ -305,7 +385,7 @@ pub fn sock_bind(id: u64, ip: u64, port: u64) -> i64 {
         }
         port as u16
     };
-    if let Some(Some(s)) = t.get_mut(id as usize) {
+    if let Some(Some(s)) = t.get_mut(slot(id)) {
         s.local_ip = ip_of(ip);
         s.local_port = port;
     }
@@ -315,6 +395,11 @@ pub fn sock_bind(id: u64, ip: u64, port: u64) -> i64 {
 /// 342. UDP: sets the peer (`sock_send` goes there, other senders are filtered out);
 /// binds an ephemeral port first if needed. TCP: active open, waits up to 10 s.
 pub fn sock_connect(id: u64, ip: u64, port: u64) -> i64 {
+    connect_for(id, ip, port, 10_000)
+}
+
+/// `timeout_ms` 0: TCP only starts to connect, and the result is WouldBlock.
+pub(super) fn connect_for(id: u64, ip: u64, port: u64, timeout_ms: u64) -> i64 {
     if !can_net() {
         return E::PermissionDenied as i64;
     }
@@ -326,10 +411,10 @@ pub fn sock_connect(id: u64, ip: u64, port: u64) -> i64 {
     if !rights::connect(addr) {
         return E::PermissionDenied as i64;
     }
-    let me = scheduler::current_pid();
+    let me = owner(id);
     {
         let mut t = SOCKS.lock();
-        let (udp, unbound) = match t.get(id as usize).and_then(|s| s.as_ref()) {
+        let (udp, unbound) = match t.get(slot(id)).and_then(|s| s.as_ref()) {
             Some(s) if s.owner == me => (s.udp, s.local_port == 0),
             _ => return E::BadHandle as i64,
         };
@@ -342,43 +427,76 @@ pub fn sock_connect(id: u64, ip: u64, port: u64) -> i64 {
             } else {
                 None
             };
-            if let Some(Some(s)) = t.get_mut(id as usize) {
+            if let Some(Some(s)) = t.get_mut(slot(id)) {
                 if let Some(p) = eph {
                     s.local_port = p;
+                }
+                if s.local_ip == [0; 4] {
+                    s.local_ip = source_for(addr);
                 }
                 s.remote = Some((addr, port as u16));
             }
             return 0;
         }
-        match t.get(id as usize).and_then(|s| s.as_ref()) {
+        match t.get(slot(id)).and_then(|s| s.as_ref()) {
             Some(s) if s.tcp == Tcp::Idle => {}
             _ => return E::Busy as i64,
         }
     }
-    if !crate::net::is_up() {
+    if !usable(addr) {
         return E::IoError as i64;
     }
-    let conn = match crate::net::tcp::tcp_connect(addr, port as u16) {
+    use crate::net::tcp::{self, TcpState};
+    let conn = match tcp::connect_start(addr, port as u16) {
         Ok(c) => c,
-        Err(crate::net::tcp::TcpError::TimedOut) => return E::Timeout as i64,
-        Err(crate::net::tcp::TcpError::NoFreeSlots) => return E::TableFull as i64,
-        Err(_) => return E::PeerClosed as i64,
+        Err(_) => return E::TableFull as i64,
     };
-    let local = crate::net::tcp::conn_info(conn).map(|(_, lp, _, _)| lp).unwrap_or(0);
+    tcp::hold(conn);
+    let local = tcp::conn_info(conn).map(|(_, lp, _, _)| lp).unwrap_or(0);
+    let mut bound = 0;
     let r = with_sock(id, |s| {
+        bound = s.local_port;
         s.tcp = Tcp::Stream(conn);
         s.local_port = local;
+        s.local_ip = source_for(addr);
         s.remote = Some((addr, port as u16));
         Ok(())
     });
-    match r {
-        Ok(()) => 0,
-        Err(e) => {
-            // Closed by another thread of the process while connecting.
-            crate::net::tcp::abort(conn);
-            e as i64
-        }
+    if let Err(e) = r {
+        tcp::abort(conn);
+        return e as i64;
     }
+    if timeout_ms == 0 {
+        return E::WouldBlock as i64;
+    }
+    let done = wait_for(timeout_ms, || {
+        tcp::service(conn);
+        tcp::conn_state(conn) != TcpState::SynSent
+    });
+    if done && tcp::conn_state(conn) != TcpState::Closed {
+        return 0;
+    }
+    let late = !done || tcp::error(conn) == Some(tcp::TcpError::TimedOut);
+    // The socket can try again.
+    let _ = with_sock(id, |s| {
+        s.tcp = Tcp::Idle;
+        s.local_port = bound;
+        s.remote = None;
+        Ok(())
+    });
+    tcp::abort(conn);
+    if late { E::Timeout as i64 } else { E::PeerClosed as i64 }
+}
+
+/// Our address as the peer sees it (a loopback packet comes from where it goes, net/ipv4.rs).
+fn source_for(peer: [u8; 4]) -> [u8; 4] {
+    // SAFETY: four bytes that only the network setup writes.
+    if peer[0] == 127 { peer } else { unsafe { crate::net::OUR_IP } }
+}
+
+/// This machine answers without a network card.
+fn usable(ip: [u8; 4]) -> bool {
+    ip[0] == 127 || crate::net::is_up()
 }
 
 /// 343. TCP socket bound to a port starts accepting connections.
@@ -402,6 +520,7 @@ pub fn sock_listen(id: u64) -> i64 {
         Ok(l) => l,
         Err(_) => return E::Busy as i64,
     };
+    crate::net::tcp::hold(lis);
     match with_sock(id, |s| {
         s.tcp = Tcp::Listener(lis);
         Ok(())
@@ -414,7 +533,7 @@ pub fn sock_listen(id: u64) -> i64 {
     }
 }
 
-fn write_addr(dst: u64, ip: [u8; 4], port: u16) -> Result<(), i64> {
+pub(super) fn write_addr(dst: u64, ip: [u8; 4], port: u16) -> Result<(), i64> {
     if dst == 0 {
         return Ok(());
     }
@@ -426,8 +545,21 @@ fn write_addr(dst: u64, ip: [u8; 4], port: u16) -> Result<(), i64> {
 /// 344. Waits up to `timeout_ms` for a connection; the peer's address goes to `addr_out`
 /// (8 bytes: ip[4], port big-endian, 2 zero bytes; 0 = not wanted).
 pub fn sock_accept(id: u64, addr_out: u64, timeout_ms: u64) -> i64 {
+    let (new_id, ip, port) = match accept_for(id, timeout_ms) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if let Err(e) = write_addr(addr_out, ip, port) {
+        sock_close(new_id);
+        return e;
+    }
+    new_id as i64
+}
+
+/// The new socket belongs to whom `id` belongs: a descriptor, or the calling process.
+pub(super) fn accept_for(id: u64, timeout_ms: u64) -> Result<(u64, [u8; 4], u16), i64> {
     if !can_net() {
-        return E::PermissionDenied as i64;
+        return Err(E::PermissionDenied as i64);
     }
     reap_orphans();
     let lis = match with_sock(id, |s| match s.tcp {
@@ -435,55 +567,43 @@ pub fn sock_accept(id: u64, addr_out: u64, timeout_ms: u64) -> i64 {
         _ => Err(E::InvalidArgument),
     }) {
         Ok(l) => l,
-        Err(e) => return e as i64,
+        Err(e) => return Err(e as i64),
     };
     if !wait_for(timeout_ms, || crate::net::tcp::accept_pending(lis)) {
-        return E::Timeout as i64;
+        return Err(E::Timeout as i64);
     }
-    let conn = match crate::net::tcp::tcp_accept(lis, 100) {
+    let conn = match crate::net::tcp::tcp_accept(lis, 0) {
         Ok(c) => c,
-        Err(crate::net::tcp::TcpError::TimedOut) => return E::Timeout as i64,
-        Err(crate::net::tcp::TcpError::NoFreeSlots) => return E::TableFull as i64,
-        Err(_) => return E::PeerClosed as i64,
+        Err(crate::net::tcp::TcpError::TimedOut) => return Err(E::Timeout as i64),
+        Err(_) => return Err(E::PeerClosed as i64),
     };
+    crate::net::tcp::hold(conn);
     let (rip, rport, lport) = match crate::net::tcp::conn_info(conn) {
         Some((_, lp, ip, rp)) => (ip, rp, lp),
-        None => return E::PeerClosed as i64,
-    };
-    let me = scheduler::current_pid();
-    let new_id = {
-        let mut t = SOCKS.lock();
-        let sock = Sock {
-            owner: me,
-            udp: false,
-            local_ip: [0; 4],
-            local_port: lport,
-            remote: Some((rip, rport)),
-            tcp: Tcp::Stream(conn),
-            rxq: VecDeque::new(),
-            rx_bytes: 0,
-        };
-        if let Some(i) = t.iter().position(|s| s.is_none()) {
-            t[i] = Some(sock);
-            Some(i)
-        } else if t.len() < MAX_SOCKETS {
-            t.push(Some(sock));
-            Some(t.len() - 1)
-        } else {
-            None
-        }
-    };
-    let new_id = match new_id {
-        Some(i) => i,
         None => {
             crate::net::tcp::abort(conn);
-            return E::TableFull as i64;
+            return Err(E::PeerClosed as i64);
         }
     };
-    if let Err(e) = write_addr(addr_out, rip, rport) {
-        return e;
+    let new_id = insert(Sock {
+        owner: owner(id),
+        udp: false,
+        // A loopback connection uses the address of the peer (net/ipv4.rs).
+        local_ip: source_for(rip),
+        local_port: lport,
+        remote: Some((rip, rport)),
+        tcp: Tcp::Stream(conn),
+        rxq: VecDeque::new(),
+        rx_bytes: 0,
+        graceful: false,
+    });
+    match new_id {
+        Some(i) => Ok((i as u64 | id & FD_ID, rip, rport)),
+        None => {
+            crate::net::tcp::abort(conn);
+            Err(E::TableFull as i64)
+        }
     }
-    new_id as i64
 }
 
 fn udp_send(id: u64, data: &[u8], to: Option<([u8; 4], u16)>) -> i64 {
@@ -508,7 +628,7 @@ fn udp_send(id: u64, data: &[u8], to: Option<([u8; 4], u16)>) -> i64 {
             Some(p) => p,
             None => return E::Busy as i64,
         };
-        match t.get_mut(id as usize) {
+        match t.get_mut(slot(id)) {
             Some(Some(s)) => s.local_port = p,
             _ => return E::BadHandle as i64,
         }
@@ -516,7 +636,7 @@ fn udp_send(id: u64, data: &[u8], to: Option<([u8; 4], u16)>) -> i64 {
     } else {
         src_port
     };
-    if !crate::net::is_up() {
+    if !usable(dst.0) {
         return E::IoError as i64;
     }
     if !crate::net::udp::send_datagram(dst.0, src_port, dst.1, data) {
@@ -553,7 +673,9 @@ pub fn sock_send(id: u64, buf: u64, len: u64, flags: u64) -> i64 {
         let room = crate::net::tcp::send_space(conn);
         if room == 0 {
             return match crate::net::tcp::conn_state(conn) {
-                crate::net::tcp::TcpState::Established | crate::net::tcp::TcpState::CloseWait => E::Timeout as i64,
+                crate::net::tcp::TcpState::SynSent
+                | crate::net::tcp::TcpState::Established
+                | crate::net::tcp::TcpState::CloseWait => E::Timeout as i64,
                 _ => E::PeerClosed as i64,
             };
         }
@@ -584,7 +706,8 @@ pub fn sock_sendto(id: u64, buf: u64, len: u64, ip: u64, port: u64) -> i64 {
     udp_send(id, &data, Some((ip_of(ip), port as u16)))
 }
 
-fn recv_common(id: u64, buf: u64, len: u64, timeout_ms: u64, from: u64) -> i64 {
+/// `peek`: the data stays in the queue.
+pub(super) fn recv_common(id: u64, buf: u64, len: u64, timeout_ms: u64, from: u64, peek: bool) -> i64 {
     if !can_net() {
         return E::PermissionDenied as i64;
     }
@@ -602,6 +725,10 @@ fn recv_common(id: u64, buf: u64, len: u64, timeout_ms: u64, from: u64) -> i64 {
                 return E::Timeout as i64;
             }
             let d = match with_sock(id, |s| {
+                if peek {
+                    let d = s.rxq.front().ok_or(E::Timeout)?;
+                    return Ok(Datagram { ip: d.ip, port: d.port, data: d.data.clone() });
+                }
                 let d = s.rxq.pop_front().ok_or(E::Timeout)?;
                 s.rx_bytes -= d.data.len();
                 Ok(d)
@@ -626,14 +753,15 @@ fn recv_common(id: u64, buf: u64, len: u64, timeout_ms: u64, from: u64) -> i64 {
             let ready = wait_for(timeout_ms, || {
                 tcp::service(conn);
                 tcp::available(conn) > 0
-                    || !matches!(tcp::conn_state(conn), TcpState::Established | TcpState::SynReceived
-                        | TcpState::FinWait1 | TcpState::FinWait2)
+                    || !matches!(tcp::conn_state(conn), TcpState::SynSent | TcpState::Established
+                        | TcpState::SynReceived | TcpState::FinWait1 | TcpState::FinWait2)
             });
             if !ready {
                 return E::Timeout as i64;
             }
             let mut kbuf = alloc::vec![0u8; len];
-            match tcp::tcp_recv_nb(conn, &mut kbuf) {
+            let seen = if peek { tcp::peek(conn, &mut kbuf) } else { 0 };
+            match if seen > 0 { Ok(seen) } else { tcp::tcp_recv_nb(conn, &mut kbuf) } {
                 Ok(n) => {
                     if let Err(e) = usercopy::copy_to_user(buf, &kbuf[..n]) {
                         return uerr(e);
@@ -658,12 +786,12 @@ fn recv_common(id: u64, buf: u64, len: u64, timeout_ms: u64, from: u64) -> i64 {
 /// 347. Waits up to `timeout_ms` (0 = do not wait). UDP: one datagram, cut to `len`.
 /// TCP: what is there, 0 at the end of the stream, PeerClosed after a reset.
 pub fn sock_recv(id: u64, buf: u64, len: u64, timeout_ms: u64) -> i64 {
-    recv_common(id, buf, len, timeout_ms, 0)
+    recv_common(id, buf, len, timeout_ms, 0, false)
 }
 
 /// 348. As `sock_recv`, and the sender's address goes to `from` (8 bytes, as for accept).
 pub fn sock_recvfrom(id: u64, buf: u64, len: u64, timeout_ms: u64, from: u64) -> i64 {
-    recv_common(id, buf, len, timeout_ms, from)
+    recv_common(id, buf, len, timeout_ms, from, false)
 }
 
 /// 349. TCP: sends what is queued and a FIN, waits up to 3 s for the peer's ACK.
@@ -671,14 +799,14 @@ pub fn sock_close(id: u64) -> i64 {
     if !can_net() {
         return E::PermissionDenied as i64;
     }
-    let me = scheduler::current_pid();
+    let me = owner(id);
     let s = {
         let mut t = SOCKS.lock();
-        let mine = matches!(t.get(id as usize), Some(Some(s)) if s.owner == me);
+        let mine = matches!(t.get(slot(id)), Some(Some(s)) if s.owner == me);
         if !mine {
             return E::BadHandle as i64;
         }
-        t[id as usize].take()
+        t[slot(id)].take()
     };
     if let Some(s) = s {
         match s.tcp {
@@ -700,12 +828,46 @@ pub struct PollFd {
     pub revents: u16,
 }
 
-fn revents_of(id: u32, want: u16) -> u16 {
+/// Whether a descriptor's socket is TCP, and how its connection ended, if it did.
+pub(super) fn tcp_end(id: u64) -> (bool, Option<crate::net::tcp::TcpError>) {
+    match with_sock(id, |s| Ok((!s.udp, s.tcp))) {
+        Ok((tcp, Tcp::Stream(c))) => (tcp, crate::net::tcp::error(c)),
+        Ok((tcp, _)) => (tcp, None),
+        Err(_) => (false, None),
+    }
+}
+
+/// End our side of a connection: the peer sees the end of the stream.
+pub(super) fn shutdown_write(id: u64) -> i64 {
+    match with_sock(id, |s| Ok(s.tcp)) {
+        Ok(Tcp::Stream(c)) => {
+            crate::net::tcp::shutdown_write(c);
+            0
+        }
+        Ok(_) => E::InvalidArgument as i64,
+        Err(e) => e as i64,
+    }
+}
+
+/// Run the timers of a connection; true if it can take data or will never take any.
+pub(super) fn can_send(id: u64) -> bool {
     use crate::net::tcp::{self, TcpState};
-    let me = scheduler::current_pid();
+    match with_sock(id, |s| Ok(s.tcp)) {
+        Ok(Tcp::Stream(c)) => {
+            tcp::service(c);
+            tcp::send_space(c) > 0
+                || !matches!(tcp::conn_state(c), TcpState::SynSent | TcpState::Established | TcpState::CloseWait)
+        }
+        _ => true,
+    }
+}
+
+pub(super) fn revents_of(id: u64, want: u16) -> u16 {
+    use crate::net::tcp::{self, TcpState};
+    let me = owner(id);
     let what = {
         let t = SOCKS.lock();
-        match t.get(id as usize).and_then(|s| s.as_ref()) {
+        match t.get(slot(id)).and_then(|s| s.as_ref()) {
             Some(s) if s.owner == me => Some((s.udp, s.tcp, !s.rxq.is_empty())),
             _ => None,
         }
@@ -729,7 +891,8 @@ fn revents_of(id: u32, want: u16) -> u16 {
                     r |= POLL_IN;
                 }
                 match st {
-                    TcpState::Established | TcpState::SynReceived | TcpState::FinWait1 | TcpState::FinWait2 => {}
+                    TcpState::SynSent | TcpState::Established | TcpState::SynReceived
+                    | TcpState::FinWait1 | TcpState::FinWait2 => {}
                     // End of stream: a read returns 0 (or the rest of the data).
                     TcpState::CloseWait | TcpState::LastAck | TcpState::TimeWait => r |= POLL_IN,
                     _ => r |= POLL_IN | POLL_HUP,
@@ -779,7 +942,7 @@ pub fn sock_poll(fds: u64, count: u64, timeout_ms: u64) -> i64 {
     wait_for(timeout_ms, || {
         hits = 0;
         for p in set.iter_mut() {
-            p.revents = revents_of(p.id, p.events);
+            p.revents = revents_of(p.id as u64, p.events);
             if p.revents != 0 {
                 hits += 1;
             }
@@ -817,6 +980,7 @@ pub fn sock_info(id: u64, out: u64) -> i64 {
             Tcp::Listener(_) => STATE_LISTENING,
             Tcp::Stream(c) => match tcp::conn_state(c) {
                 TcpState::Established | TcpState::SynReceived | TcpState::FinWait1 | TcpState::FinWait2 => STATE_CONNECTED,
+                TcpState::SynSent => STATE_CONNECTING,
                 TcpState::CloseWait | TcpState::LastAck | TcpState::TimeWait => STATE_PEER_CLOSED,
                 _ => STATE_CLOSED,
             },

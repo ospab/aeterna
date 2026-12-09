@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use oos_fat::{Error, Fat, MakeKind};
 
 use super::aeternafs::{self, AeFs};
-use super::{DirEntry, FileSystem, NodeType};
+use super::{DirEntry, FileSystem, NodeType, Times};
 use crate::core::sync::Mutex;
 use crate::drivers::{self, parttab};
 
@@ -121,6 +121,21 @@ impl FileSystem for FatFs {
     fn stat(&self, path: &str) -> Option<DirEntry> { self.run(false, |v| v.stat(path)).map(entry) }
     fn remove(&self, path: &str) -> bool { self.run(true, |v| v.remove(path)).is_some() }
     fn rename(&self, from: &str, to: &str) -> bool { self.run(true, |v| v.rename(from, to)).is_some() }
+    fn truncate(&self, path: &str, size: usize) -> bool { self.run(true, |v| v.truncate(path, size as u64)).is_some() }
+    fn times(&self, path: &str) -> Option<Times> {
+        let i = self.run(false, |v| v.stat(path))?;
+        // FAT12/16 has no entry for the root directory.
+        if i.date == 0 { return None; }
+        let (y, mo, d, h, mi, s) = oos_fat::civil_time(i.date, i.time);
+        let t = crate::time::from_civil(y, mo, d, h, mi, s);
+        Some(Times { atime: t, mtime: t, ctime: t })
+    }
+    /// FAT keeps one time with a step of two seconds.
+    fn set_times(&self, path: &str, _atime: i64, mtime: i64) -> bool {
+        let t = crate::time::to_civil(mtime);
+        let when = oos_fat::dos_time(t.year, t.month, t.day, t.hour, t.minute, t.second);
+        self.run(true, |v| v.set_mtime(path, when)).is_some()
+    }
 }
 
 /// `mount -r`: nothing on the volume changes.
@@ -139,6 +154,8 @@ impl FileSystem for ReadOnly {
     fn exists(&self, path: &str) -> bool { self.0.exists(path) }
     fn stat(&self, path: &str) -> Option<DirEntry> { self.0.stat(path) }
     fn remove(&self, _: &str) -> bool { false }
+    fn truncate(&self, _: &str, _: usize) -> bool { false }
+    fn times(&self, path: &str) -> Option<Times> { self.0.times(path) }
 }
 
 // ─── The list ───────────────────────────────────────────────────────────────

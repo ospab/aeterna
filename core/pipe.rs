@@ -86,6 +86,12 @@ impl Pipe {
         }))
     }
 
+    /// (bytes to read, bytes of room, a reader is left, a writer is left)
+    pub fn status(&self) -> (usize, usize, bool, bool) {
+        let g = self.st.lock();
+        (g.len, g.buf.len() - g.len, g.readers > 0, g.writers > 0)
+    }
+
     /// Bytes buffered (diagnostics).
     pub fn buffered(&self) -> usize {
         self.st.lock().len

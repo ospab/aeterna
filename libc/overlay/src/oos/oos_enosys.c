@@ -3,8 +3,8 @@
  *
  * POSIX functions that ospab.os cannot do. Each one fails with errno = ENOSYS (or returns ENOSYS,
  * for the functions that return an error number). They exist so that programs link and can
- * test the result. They replace the musl files listed under "processes", "scheduling, select",
- * "sockets" and the Linux-only interfaces in libc/removed.txt.
+ * test the result. They replace the musl files listed under "processes", "scheduling" and the
+ * Linux-only interfaces in libc/removed.txt.
  *
  * To make one of them work, write it with oos_syscallN() in another file under src/oos/, put
  * the name of the musl file in libc/removed.txt if it is not there yet, and delete the stub here
@@ -71,26 +71,7 @@ NOSYS(int, getpriority, (int w, id_t who))
 NOSYS(int, setpriority, (int w, id_t who, int p))
 NOSYS(int, acct, (const char *f))
 
-/* sockets: the kernel has them (docs/en/syscall-abi.md), the library does not wrap them yet */
-NOSYS(int, socket, (int d, int t, int p))
-NOSYS(int, socketpair, (int d, int t, int p, int sv[2]))
-NOSYS(int, accept, (int fd, struct sockaddr *restrict a, socklen_t *restrict l))
-NOSYS(int, accept4, (int fd, struct sockaddr *restrict a, socklen_t *restrict l, int f))
-NOSYS(int, bind, (int fd, const struct sockaddr *a, socklen_t l))
-NOSYS(int, connect, (int fd, const struct sockaddr *a, socklen_t l))
-NOSYS(int, listen, (int fd, int n))
-NOSYS(int, shutdown, (int fd, int how))
-NOSYS(int, getsockname, (int fd, struct sockaddr *restrict a, socklen_t *restrict l))
-NOSYS(int, getpeername, (int fd, struct sockaddr *restrict a, socklen_t *restrict l))
-NOSYS(int, getsockopt, (int fd, int lv, int n, void *restrict v, socklen_t *restrict l))
-NOSYS(int, setsockopt, (int fd, int lv, int n, const void *v, socklen_t l))
-NOSYS(ssize_t, recvfrom, (int fd, void *restrict b, size_t n, int f, struct sockaddr *restrict a,
-	socklen_t *restrict l))
-NOSYS(ssize_t, sendto, (int fd, const void *b, size_t n, int f, const struct sockaddr *a, socklen_t l))
-NOSYS(ssize_t, recvmsg, (int fd, struct msghdr *m, int f))
-NOSYS(ssize_t, sendmsg, (int fd, const struct msghdr *m, int f))
-NOSYS(int, recvmmsg, (int fd, struct mmsghdr *m, unsigned n, unsigned f, struct timespec *t))
-NOSYS(int, sendmmsg, (int fd, struct mmsghdr *m, unsigned n, unsigned f))
+/* network interfaces have no numbers (sockets: oos_net.c) */
 NOSYS(unsigned, if_nametoindex, (const char *n))
 char *if_indextoname(unsigned i, char *n) { errno = ENXIO; return 0; }
 
@@ -101,29 +82,18 @@ NOSYS(int, symlink, (const char *a, const char *b))
 NOSYS(int, symlinkat, (const char *a, int fd, const char *b))
 NOSYS(ssize_t, readlink, (const char *restrict p, char *restrict b, size_t l))
 NOSYS(ssize_t, readlinkat, (int fd, const char *restrict p, char *restrict b, size_t l))
-NOSYS(int, truncate, (const char *p, off_t l))
-NOSYS(int, ftruncate, (int fd, off_t l))
 NOSYS(int, fchdir, (int fd))
 NOSYS(int, mknod, (const char *p, mode_t m, dev_t d))
 NOSYS(int, mknodat, (int fd, const char *p, mode_t m, dev_t d))
 NOSYS(int, statvfs, (const char *restrict p, struct statvfs *restrict b))
 NOSYS(int, fstatvfs, (int fd, struct statvfs *b))
 NOSYS_E(int, posix_fadvise, (int fd, off_t o, off_t l, int a))
-NOSYS_E(int, posix_fallocate, (int fd, off_t o, off_t l))
 NOSYS(int, flock, (int fd, int op))
 NOSYS(ssize_t, sendfile, (int o, int i, off_t *off, size_t n))
 NOSYS(int, mincore, (void *a, size_t l, unsigned char *v))
 NOSYS(int, tcdrain, (int fd))
 NOSYS(int, tcgetwinsize, (int fd, struct winsize *w))
 NOSYS(int, tcsetwinsize, (int fd, const struct winsize *w))
-
-/* waiting for events */
-NOSYS(int, poll, (struct pollfd *f, nfds_t n, int t))
-NOSYS(int, ppoll, (struct pollfd *f, nfds_t n, const struct timespec *t, const sigset_t *m))
-NOSYS(int, select, (int n, fd_set *restrict r, fd_set *restrict w, fd_set *restrict e,
-	struct timeval *restrict t))
-NOSYS(int, pselect, (int n, fd_set *restrict r, fd_set *restrict w, fd_set *restrict e,
-	const struct timespec *restrict t, const sigset_t *restrict m))
 
 /* scheduling */
 NOSYS(int, sched_get_priority_max, (int p))
@@ -168,17 +138,7 @@ weak_alias(__ptsname_r, ptsname_r);
 NOSYS(int, prctl, (int op, ...))
 NOSYS(int, clock_adjtime, (clockid_t c, struct timex *t))
 
-/* name services: the kernel resolves names itself (call 354); the C library does not ask */
-int __res_msend(int n, const unsigned char *const *q, const int *ql, unsigned char *const *a,
-	int *al, int alen)
-{
-	return -1;
-}
-int __res_msend_rc(int n, const unsigned char *const *q, const int *ql, unsigned char *const *a,
-	int *al, int alen, const void *conf)
-{
-	return -1;
-}
+/* list of network interfaces */
 int __rtnetlink_enumerate(int link_af, int addr_af, int (*cb)(void *ctx, void *h), void *ctx)
 {
 	return -1;

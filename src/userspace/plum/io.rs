@@ -361,6 +361,11 @@ pub fn take_stdin() -> Option<String> {
     }
 }
 
+/// Is stdin piped or redirected data, which can always be read?
+pub fn stdin_redirected() -> bool {
+    unsafe { stdin_owner().map_or(false, |i| matches!(STACK[i].stdin, Stdin::Data(..))) }
+}
+
 /// Read up to `max` bytes of piped / redirected stdin for a ring-3 program.
 /// None = stdin is the console; Some(empty) = end of input.
 pub fn read_stdin_bytes(max: usize) -> Option<Vec<u8>> {

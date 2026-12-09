@@ -210,7 +210,7 @@ static long do_open(int dirfd, const char *path, int flags)
 	char abs[OOS_PATH_MAX];
 	long r = at_resolve(dirfd, path, abs);
 	if (r < 0) return r;
-	unsigned long long size;
+	unsigned long long size = 0;
 	int kind = __oos_kstat(abs, &size);
 	int acc = flags & O_ACCMODE;
 	int creat = flags & O_CREAT;
@@ -231,16 +231,18 @@ static long do_open(int dirfd, const char *path, int flags)
 			oos_syscall1(OOS_SYS_CLOSE, t);
 		}
 		mode = 0;
-	} else if (flags & O_TRUNC) {
-		mode = 1;
 	} else {
-		mode = 2;
+		/* 1 empties the file, but such a descriptor cannot read */
+		mode = (flags & O_TRUNC) && acc == O_WRONLY ? 1 : 2;
 		if (flags & O_APPEND) mode += 4;
 	}
-	if (mode == 1 && (flags & O_APPEND)) mode = 5;
 	if (flags & O_CLOEXEC) mode |= OOS_OPEN_CLOEXEC;
 	r = oos_syscall3(OOS_SYS_OPEN, (long)abs, strlen(abs), mode);
 	if (r < 0) return -EACCES;
+	if (acc == O_RDWR && (flags & O_TRUNC) && size && oos_syscall3(OOS_SYS_TRUNCATE, 0, r, 0) < 0) {
+		oos_syscall1(OOS_SYS_CLOSE, r);
+		return -EIO;
+	}
 	return r;
 }
 
@@ -369,34 +371,55 @@ ssize_t pwritev(int fd, const struct iovec *v, int cnt, off_t off)
 
 /* ---- stat ---- */
 
-static void fill_stat(struct stat *st, int kind, unsigned long long size)
+static struct timespec to_timespec(long long ns)
 {
+	struct timespec t = { ns / 1000000000, ns % 1000000000 };
+	if (t.tv_nsec < 0) { t.tv_nsec += 1000000000; t.tv_sec--; }
+	return t;
+}
+
+/* Kernel call 418. `path` 0: `len` is a descriptor. */
+static int info(const char *path, long len, struct stat *st)
+{
+	/* size, kind, number, mtime, atime, ctime */
+	long long r[6] = { 0, K_STAT_DIR, 1, 0, 0, 0 };
+	long e = oos_syscall3(OOS_SYS_FILE_INFO, (long)path, len, (long)r);
+	if (e < 0 && !(path && len == 1 && path[0] == '/')) return oos_ret(e, EIO);
 	memset(st, 0, sizeof *st);
-	st->st_mode = kind == K_STAT_DIR ? (S_IFDIR | 0755) : (S_IFREG | 0644);
+	st->st_mode = r[1] == K_STAT_DIR ? (S_IFDIR | 0755) : (S_IFREG | 0644);
 	st->st_nlink = 1;
-	st->st_size = size;
+	st->st_size = r[0];
 	st->st_blksize = 4096;
-	st->st_blocks = (size + 511) / 512;
-	st->st_ino = 1;
+	st->st_blocks = (r[0] + 511) / 512;
+	st->st_ino = r[2];
+	st->st_dev = 1;
+	st->st_mtim = to_timespec(r[3]);
+	st->st_atim = to_timespec(r[4]);
+	st->st_ctim = to_timespec(r[5]);
+	return 0;
+}
+
+static int is_terminal(long kind)
+{
+	return kind == OOS_KIND_CONSOLE || kind == OOS_KIND_TTY;
 }
 
 int __fstat(int fd, struct stat *st)
 {
-	if (__oos_is_dirfd(fd)) { fill_stat(st, K_STAT_DIR, 0); return 0; }
+	if (__oos_is_dirfd(fd)) {
+		int i = fd - OOS_DIRFD_BASE;
+		if (!dirs[i].used) { errno = EBADF; return -1; }
+		return info(dirs[i].path, strlen(dirs[i].path), st);
+	}
 	long kind = __oos_fdkind(fd);
 	if (kind < 0) { errno = EBADF; return -1; }
-	if (kind != OOS_KIND_FILE) {
-		memset(st, 0, sizeof *st);
-		st->st_mode = (kind == OOS_KIND_CONSOLE ? S_IFCHR | 0620 : S_IFIFO | 0600);
-		st->st_nlink = 1;
-		st->st_blksize = kind == OOS_KIND_CONSOLE ? 1024 : 4096;
-		return 0;
-	}
-	long cur = oos_syscall3(OOS_SYS_SEEK, fd, 0, 1);
-	if (cur < 0) { errno = EBADF; return -1; }
-	long end = oos_syscall3(OOS_SYS_SEEK, fd, 0, 2);
-	oos_syscall3(OOS_SYS_SEEK, fd, cur, 0);
-	fill_stat(st, K_STAT_FILE, end < 0 ? 0 : end);
+	if (kind == OOS_KIND_FILE) return info(0, fd, st);
+	memset(st, 0, sizeof *st);
+	if (is_terminal(kind)) st->st_mode = S_IFCHR | 0620;
+	else if (kind == OOS_KIND_SOCKET || kind == OOS_KIND_PAIR) st->st_mode = S_IFSOCK | 0600;
+	else st->st_mode = S_IFIFO | 0600;
+	st->st_nlink = 1;
+	st->st_blksize = is_terminal(kind) ? 1024 : 4096;
 	return 0;
 }
 weak_alias(__fstat, fstat);
@@ -407,13 +430,81 @@ int __fstatat(int fd, const char *path, struct stat *st, int flag)
 	char abs[OOS_PATH_MAX];
 	long r = at_resolve(fd, path, abs);
 	if (r < 0) return ret(r);
-	unsigned long long size = 0;
-	int kind = __oos_kstat(abs, &size);
-	if (!kind) { errno = ENOENT; return -1; }
-	fill_stat(st, kind, size);
-	return 0;
+	return info(abs, strlen(abs), st);
 }
 weak_alias(__fstatat, fstatat);
+
+/* ---- size and times ---- */
+
+int truncate(const char *path, off_t size)
+{
+	char abs[OOS_PATH_MAX];
+	long r = __oos_resolve(path, abs);
+	if (r < 0) return ret(r);
+	if (size < 0) { errno = EINVAL; return -1; }
+	r = oos_syscall3(OOS_SYS_TRUNCATE, (long)abs, strlen(abs), size);
+	if (r == -OOS_E_WRONG_TYPE) { errno = EISDIR; return -1; }
+	return oos_ret(r, EIO);
+}
+
+int ftruncate(int fd, off_t size)
+{
+	if (size < 0 || __oos_is_dirfd(fd)) { errno = EINVAL; return -1; }
+	/* EINVAL: no file, or not open for writing */
+	return oos_ret(oos_syscall3(OOS_SYS_TRUNCATE, 0, fd, size), EINVAL);
+}
+
+int posix_fallocate(int fd, off_t off, off_t len)
+{
+	struct stat st;
+	if (off < 0 || len <= 0) return EINVAL;
+	if (fstat(fd, &st)) return errno;
+	if (st.st_size >= off + len) return 0;
+	return ftruncate(fd, off + len) ? errno : 0;
+}
+
+#define KEEP_TIME (-0x7fffffffffffffffLL - 1)
+
+static long long to_ns(const struct timespec *t)
+{
+	if (t->tv_nsec == UTIME_OMIT) return KEEP_TIME;
+	if (t->tv_nsec != UTIME_NOW) return t->tv_sec * 1000000000LL + t->tv_nsec;
+	return oos_syscall0(OOS_SYS_CLOCK_REAL_NS);
+}
+
+/* `path` 0: the file of the descriptor `fd` (futimens). */
+int utimensat(int fd, const char *path, const struct timespec t[2], int flag)
+{
+	static const struct timespec now[2] = { { 0, UTIME_NOW }, { 0, UTIME_NOW } };
+	char abs[OOS_PATH_MAX];
+	long p = 0, len = fd;
+	if (!t) t = now;
+	for (int i = 0; i < 2; i++)
+		if (t[i].tv_nsec != UTIME_NOW && t[i].tv_nsec != UTIME_OMIT && (unsigned long)t[i].tv_nsec >= 1000000000) {
+			errno = EINVAL;
+			return -1;
+		}
+	if (path || __oos_is_dirfd(fd)) {
+		long r = at_resolve(fd, path ? path : ".", abs);
+		if (r < 0) return ret(r);
+		p = (long)abs;
+		len = strlen(abs);
+	}
+	return oos_ret(oos_syscall4(OOS_SYS_SET_TIMES, p, len, to_ns(t), to_ns(t + 1)), EINVAL);
+}
+
+int __futimesat(int fd, const char *path, const struct timeval t[2])
+{
+	struct timespec s[2];
+	if (!t) return utimensat(fd, path, 0, 0);
+	for (int i = 0; i < 2; i++) {
+		if ((unsigned long)t[i].tv_usec >= 1000000) { errno = EINVAL; return -1; }
+		s[i].tv_sec = t[i].tv_sec;
+		s[i].tv_nsec = t[i].tv_usec * 1000;
+	}
+	return utimensat(fd, path, s, 0);
+}
+weak_alias(__futimesat, futimesat);
 
 int faccessat(int fd, const char *path, int mode, int flag)
 {
@@ -507,9 +598,6 @@ int chown(const char *p, uid_t u, gid_t g) { return 0; }
 int fchown(int fd, uid_t u, gid_t g) { return 0; }
 int lchown(const char *p, uid_t u, gid_t g) { return 0; }
 int fchownat(int fd, const char *p, uid_t u, gid_t g, int f) { return 0; }
-int utimensat(int fd, const char *p, const struct timespec t[2], int f) { return 0; }
-int __futimesat(int fd, const char *p, const struct timeval t[2]) { return 0; }
-weak_alias(__futimesat, futimesat);
 int fsync(int fd) { return 0; }
 int fdatasync(int fd) { return 0; }
 void sync(void) {}
@@ -529,9 +617,35 @@ long __oos_fdkind(int fd)
 int isatty(int fd)
 {
 	long k = __oos_fdkind(fd);
-	if (k == OOS_KIND_CONSOLE) return 1;
+	if (is_terminal(k)) return 1;
 	errno = k < 0 ? EBADF : ENOTTY;
 	return 0;
+}
+
+/* operations and mode bits of tty_ctl */
+enum { TTY_GET_MODE = 1, TTY_SET_MODE = 2, TTY_GET_SIZE = 6 };
+enum { TTY_RAW = 1, TTY_NOECHO = 2 };
+
+static void get_termios(int fd, long kind, struct termios *t)
+{
+	long mode = kind == OOS_KIND_TTY ? oos_syscall4(OOS_SYS_TTY_CTL, fd, TTY_GET_MODE, 0, 0) : 0;
+	memset(t, 0, sizeof *t);
+	t->c_iflag = ICRNL;
+	t->c_oflag = OPOST | ONLCR;
+	t->c_cflag = CS8 | CREAD | B38400;
+	t->c_lflag = ISIG;
+	if (!(mode & TTY_RAW)) t->c_lflag |= ICANON | (mode & TTY_NOECHO ? 0 : ECHO | ECHOE);
+	t->c_cc[VINTR] = 3;
+	t->c_cc[VEOF] = 4;
+	t->c_cc[VERASE] = 127;
+	t->c_cc[VMIN] = 1;
+}
+
+/* Of the settings the terminal has two: ICANON and ECHO. */
+static long set_termios(int fd, const struct termios *t)
+{
+	long mode = (t->c_lflag & ICANON ? 0 : TTY_RAW) | (t->c_lflag & ECHO ? 0 : TTY_NOECHO);
+	return oos_syscall4(OOS_SYS_TTY_CTL, fd, TTY_SET_MODE, mode, 0);
 }
 
 int ioctl(int fd, int req, ...)
@@ -541,13 +655,26 @@ int ioctl(int fd, int req, ...)
 	va_start(ap, req);
 	arg = va_arg(ap, void *);
 	va_end(ap);
-	if (__oos_fdkind(fd) == OOS_KIND_CONSOLE) {
-		if ((unsigned)req == TIOCGWINSZ) {
-			struct winsize *w = arg;
-			w->ws_row = 25; w->ws_col = 80; w->ws_xpixel = w->ws_ypixel = 0;
-			return 0;
-		}
-		if ((unsigned)req == TCGETS) { memset(arg, 0, sizeof(struct termios)); return 0; }
+	long kind = __oos_fdkind(fd);
+	if (kind < 0) { errno = EBADF; return -1; }
+	if (is_terminal(kind)) switch ((unsigned)req) {
+	case TIOCGWINSZ: {
+		struct winsize *w = arg;
+		long size = kind == OOS_KIND_TTY ? oos_syscall4(OOS_SYS_TTY_CTL, fd, TTY_GET_SIZE, 0, 0) : 0;
+		if (size <= 0) size = 80 << 16 | 25;
+		w->ws_col = size >> 16; w->ws_row = size; w->ws_xpixel = w->ws_ypixel = 0;
+		return 0;
+	}
+	case TCGETS:
+		get_termios(fd, kind, arg);
+		return 0;
+	case TCSETS: case TCSETSW: case TCSETSF:
+		if (kind != OOS_KIND_TTY) break;
+		return oos_ret(set_termios(fd, arg), EIO);
+	}
+	if (req == FIONBIO) {
+		int fl = fcntl(fd, F_GETFL);
+		return fl < 0 ? -1 : fcntl(fd, F_SETFL, *(int *)arg ? fl | O_NONBLOCK : fl & ~O_NONBLOCK);
 	}
 	errno = ENOTTY;
 	return -1;

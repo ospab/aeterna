@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use oos_fat::{format, Disk, Error, Fat, Kind, MakeKind};
+use oos_fat::{civil_time, dos_time, format, Disk, Error, Fat, Kind, MakeKind};
 
 struct Mem(Vec<u8>);
 
@@ -94,7 +94,7 @@ fn model(name: &str, mut f: Fat<Mem>, seed: u64, most: usize) {
     for step in 0..4000 {
         let p = format!("{}/{}", dirs[r.next(dirs.len())], names[r.next(names.len())]);
         let len = if r.next(4) == 0 { r.next(most) } else { r.next(3000) };
-        match r.next(7) {
+        match r.next(8) {
             0 | 1 => {
                 let d = r.data(len);
                 match f.replace(&p, &d) {
@@ -129,6 +129,14 @@ fn model(name: &str, mut f: Fat<Mem>, seed: u64, most: usize) {
                 match files.remove(&p) {
                     Some(v) => { ok.unwrap(); files.insert(q, v); }
                     None => assert_eq!(ok, Err(Error::NotFound)),
+                }
+            }
+            6 => {
+                let n = if r.next(5) == 0 { 0 } else { len };
+                match (f.truncate(&p, n as u64), files.get_mut(&p)) {
+                    (Ok(()), Some(v)) => v.resize(n, 0),
+                    (Err(Error::NoSpace), Some(_)) | (Err(Error::NotFound), None) => {}
+                    (e, _) => panic!("{step}: truncate {e:?}"),
                 }
             }
             _ => {
@@ -183,6 +191,27 @@ fn many_files_and_back_to_empty() {
     assert_eq!(f.statfs().unwrap().free, free);
     f.flush().unwrap();
     save("empty", f);
+}
+
+#[test]
+fn truncate_frees_clusters_and_keeps_times() {
+    let mut f = new(MakeKind::Fat16, 20);
+    f.replace("/dir/f", &[7; 100_000]).unwrap();
+    let free = f.statfs().unwrap().free;
+    f.truncate("/dir/f", 10).unwrap();
+    assert!(f.statfs().unwrap().free > free);
+    f.truncate("/dir/f", 100_000).unwrap();
+    assert_eq!(f.statfs().unwrap().free, free);
+    let mut b = vec![1; 100_000];
+    f.read("/dir/f", 0, &mut b).unwrap();
+    assert!(b[..10] == [7; 10] && b[10..].iter().all(|&x| x == 0));
+    let when = dos_time(2001, 2, 3, 4, 5, 6);
+    for p in ["/dir", "/dir/f"] {
+        f.set_mtime(p, when).unwrap();
+        let i = f.stat(p).unwrap();
+        assert_eq!(civil_time(i.date, i.time), (2001, 2, 3, 4, 5, 6));
+    }
+    assert_eq!(f.stat("/dir/f").unwrap().size, 100_000);
 }
 
 #[test]
