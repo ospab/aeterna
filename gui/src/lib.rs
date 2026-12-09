@@ -8,7 +8,7 @@
 //!   anti-aliased shapes, scaled blits, cached soft shadows;
 //! * [`text`], [`fonts`] — fontdue rasterisation, glyph cache, GPOS kerning,
 //!   measuring, ellipsis, wrapping; bundled Inter + JetBrains Mono subsets;
-//! * [`theme`] — design tokens (dark minimalism);
+//! * [`theme`], [`style`], [`backdrop`] — design tokens, what the user chose, backgrounds;
 //! * [`ui`], [`menu`], [`window`] — retained widget tree with layout, input,
 //!   focus and damage tracking; client-side window chrome;
 //! * [`proto`], [`session`], [`desktop`] — the window-system protocol, the
@@ -24,6 +24,7 @@ extern crate alloc;
 
 mod blend;
 pub mod app;
+pub mod backdrop;
 pub mod canvas;
 pub mod color;
 pub mod cursor;
@@ -39,6 +40,7 @@ pub mod page;
 pub mod proto;
 pub mod session;
 pub mod shadow;
+pub mod style;
 pub mod surface;
 pub mod text;
 pub mod theme;
@@ -51,7 +53,7 @@ pub use event::{CursorShape, Event, Key, Modifiers, MouseButton};
 pub use geom::{Insets, Point, Rect, Size};
 pub use surface::{Pixels, PixelsMut, Surface};
 pub use text::TextEngine;
-pub use theme::{Theme, DARK};
+pub use theme::{Theme, DAY, NIGHT};
 
 /// Convert a premultiplied opaque pixel to 0x00RRGGBB for a framebuffer.
 #[inline(always)]

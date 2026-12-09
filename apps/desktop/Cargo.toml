@@ -12,7 +12,6 @@ path = "src/main.rs"
 [dependencies]
 liboos = { path = "../../user/liboos" }
 oos-ui = { path = "../../gui" }
-hello-gui = { path = "../hello-gui", default-features = false }
 sysmon = { path = "../sysmon", default-features = false }
 tomato-gui = { path = "../tomato-gui", default-features = false }
 surf = { path = "../surf", features = ["ring3"] }

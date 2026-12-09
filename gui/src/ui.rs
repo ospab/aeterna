@@ -96,6 +96,8 @@ pub enum ButtonKind {
     Secondary,
     Danger,
     Ghost,
+    /// One of several colours to choose from; the label lies on the colour. `true`: chosen.
+    Swatch(Color, bool),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -136,6 +138,12 @@ impl ListItem {
 pub struct Span {
     pub text: String,
     pub color: Color,
+    /// Cell background, if it differs from the window.
+    pub bg: Option<Color>,
+}
+
+impl Span {
+    pub fn new(text: &str, color: Color) -> Span { Span { text: text.into(), color, bg: None } }
 }
 
 pub enum Widget {
@@ -243,6 +251,24 @@ impl Ui {
         }
     }
 
+    /// Replace colours copied from the palette `from` with those of `to` (theme change).
+    pub fn retheme(&mut self, from: &crate::theme::Palette, to: &crate::theme::Palette) {
+        let tr = |c: &mut Color| *c = from.translate(*c, to);
+        let opt = |c: &mut Option<Color>| if let Some(c) = c { *c = from.translate(*c, to); };
+        tr(&mut self.bg);
+        for n in self.nodes.iter_mut() {
+            match &mut n.widget {
+                Widget::Container { style, .. } => { opt(&mut style.bg); opt(&mut style.border); }
+                Widget::Label { color, .. } | Widget::Icon { color, .. } => opt(color),
+                Widget::List { items, .. } => for it in items.iter_mut() { opt(&mut it.icon_color); },
+                Widget::Terminal { lines, .. } => for s in lines.iter_mut().flatten() { tr(&mut s.color); opt(&mut s.bg); },
+                _ => {}
+            }
+        }
+        self.needs_layout = true;
+        self.invalidate_all();
+    }
+
     pub fn root(&self) -> NodeId { self.root }
     pub fn rect(&self) -> Rect { self.rect }
     pub fn node(&self, id: NodeId) -> &Node { &self.nodes[id] }
@@ -282,6 +308,10 @@ impl Ui {
     }
     pub fn button(&mut self, parent: NodeId, label: &str, kind: ButtonKind) -> NodeId {
         self.add(parent, Widget::Button { label: label.into(), kind, icon: None })
+    }
+    pub fn set_button_kind(&mut self, id: NodeId, k: ButtonKind) {
+        if let Widget::Button { kind, .. } = &mut self.nodes[id].widget { *kind = k; }
+        self.invalidate(id);
     }
     pub fn icon_button(&mut self, parent: NodeId, icon: Icon) -> NodeId { self.add(parent, Widget::IconButton { icon }) }
     pub fn text_field(&mut self, parent: NodeId, text: &str, placeholder: &str) -> NodeId {
@@ -539,10 +569,7 @@ impl Ui {
         if *axis != Axis::Column { return 0; }
         let kids: Vec<NodeId> = n.children.iter().copied().filter(|&c| self.nodes[c].visible).collect();
         if kids.is_empty() { return 0; }
-        let mut total_h = 0;
-        for &c in &kids {
-            total_h += self.nodes[c].bounds.h + n.layout.gap;
-        }
+        let total_h = kids.iter().map(|&c| self.nodes[c].bounds.h).sum::<i32>() + n.layout.gap * (kids.len() as i32 - 1);
         (total_h - n.bounds.h + n.layout.padding.vertical()).max(0)
     }
 
@@ -1542,7 +1569,9 @@ impl Ui {
         let is_container = matches!(n.widget, Widget::Container { .. });
         let saved = if is_container {
             let s = c.save();
-            c.clip_to(n.bounds);
+            // The focus ring of a child may reach over the edge, unless the content scrolls there.
+            let over = if self.container_scroll_max(id) > 0 { 0 } else { FOCUS_OUTSET };
+            c.clip_to(n.bounds.outset(over));
             Some(s)
         } else {
             None
@@ -1623,12 +1652,14 @@ impl Ui {
                     ButtonKind::Danger => (if pressed { col.danger.mix(Color::BLACK, 40) } else if hover { col.danger.mix(Color::WHITE, 20) } else { col.danger }, col.text_on_accent, None),
                     ButtonKind::Secondary => (if pressed { col.control_pressed } else if hover { col.control_hover } else { col.control }, col.text, Some(col.hairline)),
                     ButtonKind::Ghost => (if pressed { col.hover.fade(180) } else if hover { col.hover } else { Color::TRANSPARENT }, col.text, None),
+                    ButtonKind::Swatch(s, _) => (if pressed { s.mix(Color::BLACK, 40) } else if hover { s.mix(Color::WHITE, 30) } else { *s }, col.text_on_accent, None),
                 };
                 let (bg, fg) = if enabled { (bg, fg) } else {
                     (if *kind == ButtonKind::Ghost { Color::TRANSPARENT } else { col.control.fade(140) }, col.text_disabled)
                 };
                 c.fill_round_rect(b, r, bg);
                 if let Some(bc) = border { c.stroke_round_rect(b, r, 1, bc); }
+                if let ButtonKind::Swatch(_, true) = kind { c.stroke_rect(b, 2, col.text); c.stroke_rect(b.outset(-2), 1, col.bg1); }
                 let st = if matches!(kind, ButtonKind::Primary | ButtonKind::Danger) { theme.text.body_strong } else { theme.text.body };
                 let lm = text.metrics(st.font, st.size);
                 let tw = text.measure(st.font, st.size, label);
@@ -1700,13 +1731,13 @@ impl Ui {
                 let on_c = if hover { col.accent_hover } else { col.accent };
                 let track = off_c.mix(on_c, (*pos * 256.0) as u32);
                 let track = if enabled { track } else { track.fade(110) };
-                c.fill_round_rect(tr, 10, track);
-                let kx = tr.x as f32 + 10.0 + *pos * 14.0;
-                let knob = if *on || *pos > 0.5 { Color::WHITE } else { Color::hex(0xD3D6DB) };
-                let knob = if enabled { knob } else { knob.fade(120) };
-                c.fill_circle(kx, tr.y as f32 + 10.0 + 0.5, 8.5, Color::black_a(50));
-                c.fill_circle(kx, tr.y as f32 + 10.0, 8.0, knob);
-                if focus { Self::focus_ring(c, tr, 10, theme); }
+                let r = theme.radius.md;
+                c.fill_round_rect(tr, r, track);
+                c.stroke_round_rect(tr, r, 1, col.hairline_strong);
+                let kx = tr.x + 3 + (*pos * 14.0) as i32;
+                let knob = if *on { col.text_on_accent } else { col.text_secondary };
+                c.fill_rect(Rect::new(kx, tr.y + 3, 14, 14), if enabled { knob } else { knob.fade(120) });
+                if focus { Self::focus_ring(c, tr, r, theme); }
             }
             Widget::List { columns, header, items, selected, scroll, row_h } => {
                 self.paint_list(id, c, text, theme, columns, *header, items, *selected, *scroll, *row_h);
@@ -1739,6 +1770,10 @@ impl Ui {
                     let ty = y + (st.line - lm.height) / 2;
                     let mut col_i = 0;
                     for sp in line {
+                        if let Some(bg) = sp.bg {
+                            let n = sp.text.chars().count() as i32;
+                            c.fill_rect(Rect::new(inner.x + col_i * cell, y, n * cell, st.line), bg);
+                        }
                         col_i += text.draw_mono(c, inner.x + col_i * cell, ty, st.font, st.size, sp.color, &sp.text);
                     }
                 }
@@ -1746,7 +1781,7 @@ impl Ui {
                     let total = lines.len() + *scroll;
                     let th = (inner.h * visible as i32 / total.max(1) as i32).max(20);
                     let ty = inner.y + (inner.h - th) * first as i32 / (total - visible).max(1) as i32;
-                    c.fill_round_rect(Rect::new(b.right() - 9, ty, 6, th), 3, Color::white_a(70));
+                    c.fill_rect(Rect::new(b.right() - 9, ty, 6, th), col.hairline_strong);
                 }
                 if let Some((r, cc)) = cursor {
                     if *r >= first && *r < end {
@@ -1763,7 +1798,7 @@ impl Ui {
                 let cell = text.mono_advance(st.font, st.size);
                 let gutter = self.editor_gutter(id, cell);
                 let lm = text.metrics(st.font, st.size);
-                c.fill_rect(Rect::new(b.x, b.y, gutter - 8, b.h), Color::hex(0x111215));
+                c.fill_rect(Rect::new(b.x, b.y, gutter - 8, b.h), col.surface);
                 let saved = c.save();
                 c.clip_to(b);
                 let rows = ((b.h - 12) / st.line + 1) as usize;
@@ -1771,7 +1806,7 @@ impl Ui {
                     let li = *top + i;
                     if li >= lines.len() { break; }
                     let y = b.y + 6 + i as i32 * st.line;
-                    if li == *row && focus { c.fill_rect(Rect::new(b.x + gutter - 8, y, b.w - gutter + 8, st.line), Color::white_a(7)); }
+                    if li == *row && focus { c.fill_rect(Rect::new(b.x + gutter - 8, y, b.w - gutter + 8, st.line), col.hover); }
                     let num = alloc::format!("{}", li + 1);
                     let nw = num.len() as i32 * cell;
                     let ty = y + (st.line - lm.height) / 2;
@@ -1810,10 +1845,10 @@ impl Ui {
                 c.fill_round_rect(tr, 2, col.control_hover);
                 let kx = tr.x + tr.w * *value as i32 / 1000;
                 c.fill_round_rect(Rect::new(tr.x, tr.y, kx - tr.x + 2, 4), 2, if enabled { col.accent } else { col.text_disabled });
-                let cy = (b.y + b.h / 2) as f32;
-                c.fill_circle(kx as f32 + 0.5, cy + 0.5, 8.5, Color::black_a(60));
-                c.fill_circle(kx as f32 + 0.5, cy, 8.0, if hover || pressed { Color::WHITE } else { Color::hex(0xE4E6EA) });
-                if focus { c.stroke_circle(kx as f32 + 0.5, cy, 11.0, 2.0, col.focus_ring); }
+                let knob = Rect::new(kx - 4, b.y + b.h / 2 - 9, 9, 18);
+                let fill = if !enabled { col.text_disabled } else if hover || pressed { col.accent_hover } else { col.accent };
+                c.fill_rect(knob, fill);
+                if focus { Self::focus_ring(c, knob, 0, theme); }
             }
             Widget::Progress { value } => {
                 let r = Rect::new(b.x, b.y + (b.h - 6) / 2, b.w, 6);
@@ -1900,7 +1935,7 @@ impl Ui {
         if let Some(t) = self.list_thumb(id) {
             let dragging = matches!(self.drag, Drag::Thumb { list, .. } if list == id);
             let a = if dragging { 110 } else if hover { 70 } else { 44 };
-            c.fill_round_rect(t, 3, Color::white_a(a));
+            c.fill_rect(t, col.text.with_alpha(a));
         }
         c.restore(saved);
     }

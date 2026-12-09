@@ -12,13 +12,24 @@ use alloc::vec::Vec;
 use oos_ui::app::prelude::*;
 use oos_ui::app::{fmt_size, DialogId, DialogResult};
 
+/// What the open dialog is about. The names are entries of the current folder.
+enum Pending {
+    Delete(String),
+    Rename(String),
+    NewFolder,
+}
+
 pub struct Files {
     dir: String,
     back: Vec<String>,
     forward: Vec<String>,
     items: Vec<oos_ui::app::DirItem>,
-    pending_delete: Option<(DialogId, String)>,
+    pending: Option<(DialogId, Pending)>,
+    /// The entry to select after the next refresh.
+    keep: Option<String>,
     // widgets
+    b_rename: NodeId,
+    b_delete: NodeId,
     win: WinId,
     b_back: NodeId,
     b_fwd: NodeId,
@@ -32,8 +43,8 @@ pub struct Files {
 impl Files {
     pub fn new(start: &str) -> Files {
         Files {
-            dir: start.into(), back: Vec::new(), forward: Vec::new(), items: Vec::new(), pending_delete: None,
-            win: 0, b_back: 0, b_fwd: 0, b_up: 0, b_new: 0, path: 0, list: 0, status: 0,
+            dir: start.into(), back: Vec::new(), forward: Vec::new(), items: Vec::new(), pending: None, keep: None,
+            win: 0, b_rename: 0, b_delete: 0, b_back: 0, b_fwd: 0, b_up: 0, b_new: 0, path: 0, list: 0, status: 0,
         }
     }
 
@@ -54,10 +65,14 @@ impl Files {
         let rows: Vec<ListItem> = v.iter().map(|e| {
             let size = if e.is_dir { String::from("—") } else { fmt_size(e.size) };
             let kind = if e.is_dir { "Folder" } else { kind_of(&e.name) };
-            let it = ListItem::new(&[&e.name, &size, kind]);
+            let it = ListItem::new(&[&e.name, kind, &size]);
             if e.is_dir { it.icon(Icon::Folder, Some(accent)) } else { it.icon(icon_of(&e.name), None) }
         }).collect();
         let n = v.len();
+        // The same entry stays selected; after a deletion it is the one that took its place.
+        let old = cx.ui(self.win).and_then(|u| u.selected(self.list)).unwrap_or(0);
+        let name = self.keep.take().or_else(|| self.items.get(old).map(|e| e.name.clone()));
+        let sel = name.and_then(|k| v.iter().position(|e| e.name == k)).unwrap_or(old.min(n.saturating_sub(1)));
         self.items = v;
         let (win, list, path, status) = (self.win, self.list, self.path, self.status);
         let (can_back, can_fwd, at_root) = (!self.back.is_empty(), !self.forward.is_empty(), self.dir == "/");
@@ -65,19 +80,30 @@ impl Files {
         let dir = self.dir.clone();
         if let Some(ui) = cx.ui(win) {
             if let Some(l) = ui.list_items_mut(list) { *l = rows; }
-            ui.set_selected(list, if n == 0 { None } else { Some(0) });
+            ui.set_selected(list, if n == 0 { None } else { Some(sel) });
+            ui.set_focus(Some(list));
             ui.set_text(path, &dir);
             ui.set_text(status, &alloc::format!("{} item{}", n, if n == 1 { "" } else { "s" }));
             ui.set_enabled(b_back, can_back);
             ui.set_enabled(b_fwd, can_fwd);
             ui.set_enabled(b_up, !at_root);
+            ui.set_enabled(self.b_rename, n > 0);
+            ui.set_enabled(self.b_delete, n > 0);
         }
         let title = alloc::format!("Files — {}", if dir == "/" { "/" } else { dir.rsplit('/').next().unwrap_or("/") });
         cx.set_title(win, &title);
     }
 
     fn go(&mut self, cx: &mut Ctx, to: &str, record: bool) {
-        if cx.platform().list_dir(to).is_none() { return; }
+        if cx.platform().list_dir(to).is_none() {
+            let dir = self.dir.clone();
+            if let Some(ui) = cx.ui(self.win) { ui.set_text(self.path, &dir); }
+            cx.alert(self.win, "Cannot open", &alloc::format!("{} is not a folder or cannot be read.", to));
+            return;
+        }
+        // Going up selects the folder we came from, going down starts at the top.
+        self.keep = Some(if self.parent() == to { self.dir.rsplit('/').next().unwrap_or("").into() } else { String::new() });
+        if let Some(ui) = cx.ui(self.win) { ui.set_selected(self.list, None); }
         if record {
             self.back.push(core::mem::replace(&mut self.dir, to.into()));
             self.forward.clear();
@@ -87,10 +113,34 @@ impl Files {
         self.refresh(cx);
     }
 
+    fn selected(&self, cx: &mut Ctx) -> Option<String> {
+        let i = cx.ui(self.win).and_then(|u| u.selected(self.list))?;
+        self.items.get(i).map(|e| e.name.clone())
+    }
+
+    fn rename(&mut self, cx: &mut Ctx) {
+        if let Some(n) = self.selected(cx) {
+            self.pending = Some((cx.ask(self.win, "Rename", "New name:", &n, "Rename"), Pending::Rename(n)));
+        }
+    }
+
+    fn delete(&mut self, cx: &mut Ctx) {
+        if let Some(n) = self.selected(cx) {
+            let msg = alloc::format!("{} will be deleted. There is no way to bring it back.", n);
+            self.pending = Some((cx.confirm(self.win, "Delete", &msg, "Delete", true), Pending::Delete(n)));
+        }
+    }
+
     fn open_selected(&mut self, cx: &mut Ctx, i: usize) {
         let Some(e) = self.items.get(i).cloned() else { return };
         let p = self.join(&e.name);
-        if e.is_dir { self.go(cx, &p, true); } else { cx.platform().launch("org.ospab.editor", Some(&p)); }
+        if e.is_dir {
+            self.go(cx, &p, true);
+        } else if crate::shell::is_program(&p) {
+            cx.platform().launch(&p, None); // a program is run
+        } else {
+            cx.platform().launch("org.ospab.editor", Some(&p));
+        }
     }
 }
 
@@ -131,15 +181,17 @@ impl Application for Files {
         ui.gap(bar, 6);
         self.b_back = ui.icon_button(bar, Icon::ChevronLeft);
         self.b_fwd = ui.icon_button(bar, Icon::ChevronRight);
-        self.b_up = ui.icon_button(bar, Icon::ChevronDown);
+        self.b_up = ui.icon_button(bar, Icon::ArrowUp);
         self.path = ui.text_field(bar, &self.dir, "Path");
         ui.width(self.path, Length::Fill(1));
         self.b_new = ui.button(bar, "New folder", ButtonKind::Secondary);
+        self.b_rename = ui.button(bar, "Rename", ButtonKind::Secondary);
+        self.b_delete = ui.button(bar, "Delete", ButtonKind::Secondary);
         ui.separator(root);
         self.list = ui.list(root, alloc::vec![
             Column::new("Name", Length::Fill(1)),
-            Column::new("Size", Length::Px(96)).right(),
             Column::new("Kind", Length::Px(90)),
+            Column::new("Size", Length::Px(96)).right(),
         ], true, Vec::new(), 28);
         ui.separator(root);
         let foot = ui.row(root);
@@ -174,9 +226,11 @@ impl Application for Files {
                     let mut name = String::from("New folder");
                     let mut i = 1;
                     while self.items.iter().any(|e| e.name == name) { i += 1; name = alloc::format!("New folder {}", i); }
-                    let p = self.join(&name);
-                    if cx.platform().mkdir(&p) { self.refresh(cx); }
-                    else { cx.alert(win, "Cannot create folder", "The filesystem refused to create the folder here."); }
+                    self.pending = Some((cx.ask(win, "New folder", "Name of the folder:", &name, "Create"), Pending::NewFolder));
+                } else if n == self.b_rename {
+                    self.rename(cx);
+                } else if n == self.b_delete {
+                    self.delete(cx);
                 }
             }
             AppEvent::Action(Action::Activated(n, i)) if *n == self.list => self.open_selected(cx, *i),
@@ -193,24 +247,25 @@ impl Application for Files {
                 }
                 Key::Char('r') if mods.ctrl => self.refresh(cx),
                 Key::F(5) => self.refresh(cx),
-                Key::Delete => {
-                    let sel = cx.ui(win).and_then(|u| u.selected(self.list));
-                    if let Some(e) = sel.and_then(|i| self.items.get(i)) {
-                        let p = self.join(&e.name);
-                        let msg = alloc::format!("{} will be deleted. This cannot be undone.", e.name);
-                        let id = cx.confirm(win, "Delete?", &msg, "Delete", true);
-                        self.pending_delete = Some((id, p));
-                    }
-                }
+                Key::F(2) => self.rename(cx),
+                Key::Delete => self.delete(cx),
                 _ => {}
             },
             AppEvent::Dialog(id, res) => {
-                if let Some((did, path)) = self.pending_delete.take() {
-                    if did == *id && *res == DialogResult::Ok {
-                        if !cx.platform().remove(&path) { cx.alert(win, "Cannot delete", "The item could not be removed."); }
-                        self.refresh(cx);
-                    } else if did != *id { self.pending_delete = Some((did, path)); }
-                }
+                let Some((_, what)) = self.pending.take_if(|p| p.0 == *id) else { return };
+                // Back to the list: Enter must open the entry, not press the button once more.
+                if let Some(ui) = cx.ui(win) { ui.set_focus(Some(self.list)); }
+                let (what, ok) = match (what, res) {
+                    (Pending::Delete(n), DialogResult::Ok) => (alloc::format!("{} was not deleted. A folder must be empty.", n), cx.platform().remove(&self.join(&n))),
+                    (Pending::NewFolder | Pending::Rename(_), DialogResult::Text(t)) if t.contains('/') => (String::from("A name cannot contain the character /."), false),
+                    (Pending::NewFolder | Pending::Rename(_), DialogResult::Text(t)) if self.items.iter().any(|e| e.name == *t) => (alloc::format!("{} already exists here.", t), false),
+                    (Pending::Rename(n), DialogResult::Text(t)) => (alloc::format!("{} was not renamed.", n), cx.platform().rename(&self.join(&n), &self.join(t))),
+                    (Pending::NewFolder, DialogResult::Text(t)) => (alloc::format!("{} was not created. This place may be read-only.", t), cx.platform().mkdir(&self.join(t))),
+                    _ => return,
+                };
+                if let (true, DialogResult::Text(t)) = (ok, res) { self.keep = Some(t.clone()); }
+                self.refresh(cx);
+                if !ok { cx.alert(win, "Not done", &what); }
             }
             _ => {}
         }

@@ -48,6 +48,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 static INTERRUPT_PENDING: AtomicBool = AtomicBool::new(false);
 static IRQ_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+static IRQ_ALT_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Called from the keyboard IRQ handler (and USB HID injection) with each raw
 /// set-1 scancode. Must stay tiny: it runs in interrupt context.
@@ -56,7 +57,11 @@ pub fn irq_scancode(sc: u8) {
     match sc {
         0x1D => IRQ_CTRL_DOWN.store(true, Ordering::Relaxed),  // (left or E0-prefixed right) Ctrl down
         0x9D => IRQ_CTRL_DOWN.store(false, Ordering::Relaxed), // Ctrl up
+        0x38 => IRQ_ALT_DOWN.store(true, Ordering::Relaxed),
+        0xB8 => IRQ_ALT_DOWN.store(false, Ordering::Relaxed),
         0x2E if IRQ_CTRL_DOWN.load(Ordering::Relaxed) => INTERRUPT_PENDING.store(true, Ordering::Relaxed),
+        // Ctrl+Alt+Backspace
+        0x0E if IRQ_CTRL_DOWN.load(Ordering::Relaxed) && IRQ_ALT_DOWN.load(Ordering::Relaxed) => crate::core::superprogram::force_end(),
         _ => {}
     }
 }
@@ -419,11 +424,19 @@ pub fn raw_owner() -> u32 {
     RAW_OWNER.load(Ordering::Relaxed)
 }
 
+/// May the shell that waits for `pid` end it on Ctrl+C? Not a superprogram, and not if another
+/// program has the raw keyboard: that one is ended by its next system call.
+pub fn interrupt_is_for(pid: u32) -> bool {
+    let owner = raw_owner();
+    !crate::core::superprogram::is(pid) && (owner == 0 || owner == pid || owner == crate::core::tty::console_pid())
+}
+
 /// Enter raw mode as `pid`. False if another process holds it.
 pub fn raw_acquire(pid: u32) -> bool {
     if RAW_OWNER.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Relaxed).is_err() {
         return RAW_OWNER.load(Ordering::Relaxed) == pid;
     }
+    clear_interrupt(); // a Ctrl+C typed before this was for someone else
     RAW_EXT.store(false, Ordering::Relaxed);
     while crate::arch::x86_64::idt::kb_irq_read().is_some() {}
     true

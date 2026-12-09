@@ -24,7 +24,7 @@ pub mod mem;
 pub mod hw;
 pub mod screen;
 pub mod audio;
-pub mod ostp;
+pub mod http;
 pub mod net;
 pub mod fs;
 pub mod process;
@@ -117,9 +117,35 @@ impl core::fmt::Write for Stdout {
     }
 }
 
+/// Collects the pieces of one `print!`, so that the line reaches the console in one write and
+/// the output of another program cannot get into the middle of it.
+struct Line {
+    buf: [u8; 512],
+    len: usize,
+}
+
+impl Line {
+    fn flush(&mut self) -> core::fmt::Result {
+        let n = core::mem::replace(&mut self.len, 0);
+        if n > 0 { core::fmt::Write::write_str(&mut Stdout, core::str::from_utf8(&self.buf[..n]).unwrap_or("")) } else { Ok(()) }
+    }
+}
+
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        if self.len + s.len() > self.buf.len() { self.flush()?; }
+        if s.len() > self.buf.len() { return core::fmt::Write::write_str(&mut Stdout, s); }
+        self.buf[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
+        self.len += s.len();
+        Ok(())
+    }
+}
+
 #[doc(hidden)]
 pub fn _print(args: core::fmt::Arguments) {
-    let _ = core::fmt::Write::write_fmt(&mut Stdout, args);
+    let mut line = Line { buf: [0; 512], len: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut line, args);
+    let _ = line.flush();
 }
 
 /// Print to stdout.

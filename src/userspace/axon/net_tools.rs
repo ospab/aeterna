@@ -1066,7 +1066,7 @@ pub fn cmd_curl(args: &str) {
 
 // ─── System proxy (/etc/proxy.conf) ─────────────────────────────────────────
 
-/// Written by `ostp proxy on` (the OSTP package), removed by `ostp proxy off`.
+/// Written by the user or by a program that offers a local proxy. Without it: no proxy.
 pub const PROXY_CONF: &str = "/etc/proxy.conf";
 
 /// `http_proxy=ip:port` from /etc/proxy.conf: the HTTP CONNECT proxy that curl and
@@ -1102,8 +1102,8 @@ pub fn open_tcp(host: &str, port: u16) -> Result<usize, alloc::string::String> {
         Some(p) => p,
     };
     let conn = tcp::tcp_connect(pip, pport).map_err(|e| format!(
-        "proxy {}.{}.{}.{}:{} ({}): {}; is `ostp connect` running? (`ostp proxy off` connects directly)",
-        pip[0], pip[1], pip[2], pip[3], pport, PROXY_CONF, e.as_str()))?;
+        "proxy {}.{}.{}.{}:{}: {}; is it running? (remove {} to connect directly)",
+        pip[0], pip[1], pip[2], pip[3], pport, e.as_str(), PROXY_CONF))?;
     let authority = if host.contains(':') { format!("[{}]:{}", host, port) } else { format!("{}:{}", host, port) };
     let req = format!("CONNECT {a} HTTP/1.1\r\nHost: {a}\r\n\r\n", a = authority);
     if tcp::tcp_send(conn, req.as_bytes()).is_err() {

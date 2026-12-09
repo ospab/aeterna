@@ -60,9 +60,10 @@ pub mod nr {
     pub const AUDIO_QUEUED: u64 = 273;
     pub const AUDIO_CLOSE: u64 = 274;
     pub const AUDIO_VOLUME: u64 = 275;
-    pub const OSTP_CTL: u64 = 280;
+    pub const HTTP: u64 = 280;
     pub const FS_READDIR: u64 = 297;
     pub const PROC_SIGNAL: u64 = 300;
+    pub const SUPERPROGRAM: u64 = 301;
     pub const SOCK_OPEN: u64 = 340;
     pub const SOCK_BIND: u64 = 341;
     pub const SOCK_CONNECT: u64 = 342;

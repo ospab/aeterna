@@ -44,7 +44,7 @@ const PALETTE: [(u8, u8, u8); 16] = [
 const DEFAULT_FG: u8 = 7;
 const DEFAULT_BG: u8 = 0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Cell {
     ch: char,
     fg: u8,
@@ -64,6 +64,8 @@ struct Term {
     rows: usize,
     cells: Vec<Cell>,
     dirty: Vec<bool>,
+    /// What is on the screen now. Only cells that differ are drawn.
+    shown: Vec<Option<Cell>>,
     cx: usize,
     cy: usize,
     fg: u8,
@@ -90,6 +92,7 @@ impl Term {
             rows,
             cells: alloc::vec![blank; cols * rows],
             dirty: alloc::vec![true; rows],
+            shown: alloc::vec![None; cols * rows],
             cx: 0,
             cy: 0,
             fg: DEFAULT_FG,
@@ -391,14 +394,20 @@ impl Term {
                 first = first.min(y);
                 last = y;
                 for x in 0..self.cols {
-                    self.draw_cell(x, y, self.cells[y * self.cols + x], false);
+                    let i = y * self.cols + x;
+                    if self.shown[i] != Some(self.cells[i]) {
+                        self.draw_cell(x, y, self.cells[i], false);
+                        self.shown[i] = Some(self.cells[i]);
+                    }
                 }
             }
         }
         if first == usize::MAX {
             return;
         }
-        self.draw_cell(cur.0, cur.1, self.cells[cur.1 * self.cols + cur.0], true);
+        let at = cur.1 * self.cols + cur.0;
+        self.draw_cell(cur.0, cur.1, self.cells[at], true);
+        self.shown[at] = None; // drawn inverted
         self.last_cursor = cur;
         let ch = 16 * self.scale;
         screen::flush_rect(0, first as u32 * ch, self.fb.width, (last - first + 1) as u32 * ch);

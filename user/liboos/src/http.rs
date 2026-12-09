@@ -1,50 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 ospab
-//! Helpers around the OSTP client and the kernel's HTTP client.
-//!
-//! The OSTP client is the ring-3 package `ostp`. While a session runs it answers on a UDP
-//! control socket at 127.0.0.1:1089 (one request word per datagram, a text reply);
-//! [`status`] and [`close`] talk to it. [`http_get`] and [`http_fetch`] use the kernel's HTTP
-//! and TLS client (syscall 280, operations 6 and 9).
+//! The kernel's HTTP and TLS client (syscall 280, operations 6 and 9). It uses the system proxy
+//! of `/etc/proxy.conf` if there is one.
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use crate::net::{Addr, Socket};
 use crate::sys::{self, nr};
 
 pub const OP_HTTP_GET: u64 = 6;
 pub const OP_HTTP_FETCH: u64 = 9;
-
-/// Control socket of a running `ostp connect`.
-pub const CONTROL: Addr = Addr::new([127, 0, 0, 1], 1089);
-
-/// No session answered on the control socket.
-pub const ERR_NO_SESSION: i64 = -1;
-
-fn ask(cmd: &str, timeout_ms: u64) -> Result<String, i64> {
-    let s = Socket::udp()?;
-    s.connect(CONTROL)?;
-    s.send(cmd.as_bytes())?;
-    let mut buf = [0u8; 1400];
-    match s.recv(&mut buf, timeout_ms) {
-        Ok(n) if n > 0 => Ok(String::from_utf8_lossy(&buf[..n]).into_owned()),
-        Ok(_) => Err(ERR_NO_SESSION),
-        Err(e) => Err(e),
-    }
-}
-
-/// Status text of the running OSTP session. `Err`: no session is running.
-/// Waits at most 50 ms, so it is cheap enough for a once-per-second status bar.
-pub fn status() -> Result<String, i64> {
-    ask("status", 50)
-}
-
-/// Ask the running OSTP session to disconnect.
-pub fn close() -> Result<(), i64> {
-    ask("disconnect", 4000).map(|_| ())
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -66,7 +32,7 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, i64> {
     };
 
     let r = unsafe {
-        sys::syscall2(nr::OSTP_CTL, OP_HTTP_GET, &req as *const _ as u64)
+        sys::syscall2(nr::HTTP, OP_HTTP_GET, &req as *const _ as u64)
     };
     if r < 0 {
         Err(r)
@@ -123,7 +89,7 @@ pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, i64> {
         max_len: max_bytes as u32,
         info_ptr: &mut info as *mut _ as u64,
     };
-    let r = unsafe { sys::syscall2(nr::OSTP_CTL, OP_HTTP_FETCH, &req as *const _ as u64) };
+    let r = unsafe { sys::syscall2(nr::HTTP, OP_HTTP_FETCH, &req as *const _ as u64) };
     if r < 0 {
         return Err(r);
     }

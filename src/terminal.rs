@@ -80,6 +80,8 @@ static mut HISTORY_BROWSING: bool = false;
 // ─── Prompt position tracking ───
 static mut PROMPT_END_X: u64 = 0;
 static mut PROMPT_END_Y: u64 = 0;
+/// Rows of the prompt above the one it ends in.
+static mut PROMPT_ROWS: u64 = 0;
 /// framebuffer::scroll_count() when PROMPT_END_Y was last valid.
 static mut PROMPT_SCROLLS: u64 = 0;
 
@@ -144,7 +146,9 @@ pub fn run() -> ! {
     loop {
         draw_prompt();
         ospab_os::arch::x86_64::serial::write_str("[TERM] prompt drawn, reading line\r\n");
+        ospab_os::plum::io::set_editing(true);
         let cmd = read_line();
+        ospab_os::plum::io::set_editing(false);
         if !cmd.is_empty() {
             history_push(cmd);
             // Copy out of the static input buffer: commands may re-enter the line editor.
@@ -220,6 +224,8 @@ fn draw_prompt() {
     if x != 0 {
         puts("\n");
     }
+    let (_, top) = framebuffer::cursor_pos();
+    let scrolled = framebuffer::scroll_count();
     let host = hostname();
     framebuffer::draw_string(ospab_os::plum::account::current_user(), FG_PROMPT, BG);
     framebuffer::draw_string("@", FG_PROMPT, BG);
@@ -243,6 +249,7 @@ fn draw_prompt() {
         PROMPT_END_X = x;
         PROMPT_END_Y = y;
         PROMPT_SCROLLS = framebuffer::scroll_count();
+        PROMPT_ROWS = (y / framebuffer::cell_h() + PROMPT_SCROLLS.wrapping_sub(scrolled)).saturating_sub(top / framebuffer::cell_h());
     }
 }
 
@@ -393,6 +400,28 @@ fn redraw_line() {
         let (cx, cy) = input_screen_pos(INPUT_CURSOR);
         framebuffer::set_cursor_pos(cx, cy);
     }
+}
+
+/// Print messages from the background where the prompt is and draw the prompt and the typed
+/// text below them.
+fn show_notices(text: &str) {
+    track_scroll();
+    unsafe {
+        let ch = framebuffer::cell_h();
+        // The prompt itself can be longer than a row.
+        let first = PROMPT_END_Y.saturating_sub(PROMPT_ROWS * ch);
+        let (_, last) = input_screen_pos(INPUT_LEN);
+        let mut y = first;
+        while y <= last {
+            framebuffer::set_cursor_pos(0, y);
+            framebuffer::clear_to_eol(BG);
+            y += ch;
+        }
+        framebuffer::set_cursor_pos(0, first);
+    }
+    dim_print(text);
+    redraw_line();
+    draw_input_cursor();
 }
 
 /// Draw a block cursor (inverted colors) at INPUT_CURSOR.
@@ -550,6 +579,9 @@ fn read_line() -> &'static str {
                     // VMware autofit: the host asked for another resolution.
                     if ospab_os::drivers::gpu::display::poll() {
                         on_display_changed();
+                    }
+                    if let Some(text) = ospab_os::plum::io::take_notices() {
+                        show_notices(&text);
                     }
                     continue;
                 }

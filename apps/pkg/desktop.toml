@@ -1,6 +1,6 @@
 name = "desktop"
-version = "0.1.2"
-description = "ospab.os desktop environment and GUI applications (oos-ui)"
+version = "0.2.0"
+description = "The desk: windows on a plane without an end, with terminal, files, editor and settings"
 arch = "x86_64"
 depends = []
 

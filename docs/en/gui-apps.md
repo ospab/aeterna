@@ -87,7 +87,7 @@ The app ends when its last window is closed or when it calls `cx.quit()`. The ap
 close its windows on `AppEvent::CloseRequested`. If it does not, the close button does nothing,
 which is how an app asks the user "discard changes?" first.
 
-`AppInfo::id` is a unique reverse-DNS string. The launcher, the dock and `Platform::launch` use it.
+`AppInfo::id` is a unique reverse-DNS string. The prompt and `Platform::launch` use it.
 
 ## Windows
 
@@ -108,7 +108,7 @@ let win = cx.open_window(
 | `cx.close_window(win)` | Close it |
 | `cx.ui(win)` | The widget tree of the window, `None` once closed |
 
-A window has a 38 px title bar drawn by the toolkit; your widget tree fills the rest.
+A window has a 28 px title strip drawn by the toolkit; your widget tree fills the rest.
 When the user resizes the window you receive `AppEvent::Resized(w, h)`; the tree is laid out again
 automatically.
 
@@ -163,7 +163,7 @@ Read and change state with `ui.text(id)`, `set_text`, `checked`, `set_checked`, 
 |---|---|
 | `Action(Action)` | A widget did something (below) |
 | `Key(Event)` | A key press no widget consumed: shortcuts, terminals |
-| `CloseRequested` | Close button, Alt+F4 or the dock |
+| `CloseRequested` | Close button, `Æ` + Q or Alt+F4 |
 | `Resized(w, h)` | The window changed size |
 | `Focus(bool)` | The window gained or lost keyboard focus |
 | `Timer(id)` | A timer fired |
@@ -216,13 +216,13 @@ Never hard-code colours. `cx.theme()` returns the design tokens:
 | `theme.spacing` | `xxs` ... `xxl` |
 | `theme.text` | type scale: `caption`, `body`, `body_strong`, `title`, `headline`, `mono` |
 
-Style: near-black surfaces separated by small lightness steps and 1 px hairlines, one blue
-accent, no gradients. Use `TextRole` for text instead of picking fonts.
+Style: flat neutral greys separated by 1 px lines, square windows, one accent colour that the
+user chooses, day and night. An open window is recoloured when the style changes. Use `TextRole` for text instead of picking fonts.
 
 ## System services: `Platform`
 
 `cx.platform()` gives file and launcher access. The host implements it (the desktop uses
-liboos system calls, `Ring3Platform`). Every method has a safe default (`None` / `false`).
+liboos system calls, `System` in `apps/desktop/src/main.rs`). Every method has a safe default (`None` / `false`).
 
 | Method | Purpose |
 |---|---|
@@ -230,13 +230,15 @@ liboos system calls, `Ring3Platform`). Every method has a safe default (`None` /
 | `read_file(path)`, `write_file(path, data)` | Whole-file I/O |
 | `mkdir`, `remove`, `rename` | Namespace changes |
 | `launch(app_id, arg)` | Start another app by id (for example `"org.ospab.editor"`) |
+| `run(argv)`, `poll(job)` | Run a command in the background; `poll` gives its exit code and output once it has ended |
 | `uptime_ms()` | Milliseconds since boot |
 
 ## Run it
 
 Inside the desktop: add the app crate as a dependency in `apps/desktop/Cargo.toml`
-(`default-features = false`), add a case to `AppKind` in `apps/desktop/src/main.rs`, and
-rebuild the `desktop` package. Hello GUI is already in the launcher.
+(`default-features = false`), add a row to `APPS` in `apps/desktop/src/shell.rs` (name, icon, key,
+words the prompt finds it by) and its constructor to `Desk::open` in `main.rs`, and rebuild the
+`desktop` package.
 
 As a separate package:
 

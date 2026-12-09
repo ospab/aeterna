@@ -43,15 +43,16 @@ pub fn new_surface(w: i32, h: i32) -> SharedSurface { Rc::new(RefCell::new(Surfa
 /// Client -> server.
 #[derive(Clone)]
 pub enum ToServer {
-    /// Map a new window. `size` is the requested size, `min` the minimum.
-    Create { id: WinId, title: String, icon: Icon, size: (i32, i32), min: (i32, i32), resizable: bool, surface: SharedSurface },
+    /// Map a new window. `size` is the requested size, `min` the minimum. A window with a
+    /// `parent` is a dialog: it lies on top of the parent instead of getting its own place.
+    Create { id: WinId, title: String, icon: Icon, size: (i32, i32), min: (i32, i32), resizable: bool, parent: Option<WinId>, surface: SharedSurface },
     SetTitle { id: WinId, title: String },
     /// These rectangles (window coordinates) of the surface changed.
     Damage { id: WinId, rects: Vec<Rect> },
     /// Start an interactive move with the pointer (title bar press).
     BeginMove { id: WinId },
-    Minimize { id: WinId },
-    ToggleMaximize { id: WinId },
+    /// Give the window the size of the view, or its own size back.
+    ToggleFill { id: WinId },
     /// Pointer shape while over this window's client area.
     SetCursor { id: WinId, shape: CursorShape },
     /// The window is gone (after a close request or on its own).
@@ -77,7 +78,7 @@ impl ToServer {
     pub fn id(&self) -> WinId {
         match self {
             ToServer::Create { id, .. } | ToServer::SetTitle { id, .. } | ToServer::Damage { id, .. }
-            | ToServer::BeginMove { id } | ToServer::Minimize { id } | ToServer::ToggleMaximize { id }
+            | ToServer::BeginMove { id } | ToServer::ToggleFill { id }
             | ToServer::SetCursor { id, .. } | ToServer::Destroy { id } | ToServer::Activate { id } => *id,
         }
     }

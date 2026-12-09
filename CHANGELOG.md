@@ -8,6 +8,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Entries after March 2026 are grouped by commit date. Since build 193 the version is 1.1.N, where
 N is the build number minus 192 ([Building](docs/en/building.md)).
 
+## 2026-12-09
+
+### Added
+
+- `desktop` 0.2.0, rewritten: one prompt instead of a task bar and a launcher, markers for windows
+  out of view, an overview of the whole desk, a terminal window that runs `/bin/sh`, settings and
+  packages that run the real commands. Changeable style: day or night, accent colour, background.
+- Superprograms (system call 301): Ctrl+C does not end the desktop. Ctrl+Alt+Backspace does.
+
+### Changed
+
+- The framebuffer is mapped write-combining for ring-3 programs.
+- System messages (USB network, background programs) appear above the shell prompt. The typed line
+  stays.
+
+### Fixed
+
+- The output of network commands (`ip a` and others) goes through pipes and redirections.
+
 ## 2026-11-17
 
 ### Added

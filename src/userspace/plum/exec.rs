@@ -650,10 +650,12 @@ fn run_elf(name: &str, image: &[u8], args: &[String]) -> i32 {
         io::out(&alloc::format!("[1] {}\n", pid));
         return 0;
     }
-    // Wait; Ctrl+C (flagged by the keyboard IRQ) kills the process.
+    // Wait; Ctrl+C (flagged by the keyboard IRQ) kills the process, unless it is a superprogram
+    // (core/superprogram.rs) or the keyboard belongs to a program it started.
     let mut killed = false;
     while scheduler::task_alive(pid) {
-        if io::poll_interrupt() {
+        if io::poll_interrupt() && crate::arch::x86_64::keyboard::interrupt_is_for(pid)
+            || crate::core::superprogram::take_force_end(pid) {
             scheduler::signal_pid(pid, 9);
             killed = true;
             break;

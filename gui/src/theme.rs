@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Design tokens: the ospab.os "dark minimalism" theme.
+//! Design tokens.
 //!
-//! Principles: near-black neutral backgrounds layered by small lightness steps
-//! instead of borders; 1-px translucent white hairlines where separation is
-//! needed; one restrained blue accent; text contrast >= 7:1 for primary and
-//! secondary text; no gradients, no glow, no saturated "neon" colours.
-//! Elevation is expressed by a lighter surface plus a soft shadow.
+//! Windows are flat: square corners, no shadow, no transparency. Their greys are neutral; the one
+//! colour is the accent the user chose ([`ACCENTS`]). As `mark` it says "look here": pointers to
+//! windows outside the view, the selected row of the prompt, the window the keyboard goes to in
+//! the overview. The focused window is the one whose title strip is inverted.
+//!
+//! [`day`] and [`night`] make a theme from an accent.
 
 use crate::color::Color;
 use crate::text::FontId;
@@ -13,13 +14,24 @@ use crate::text::FontId;
 /// Colour tokens.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
-    /// Desktop / deepest level.
+    /// The desk without a picture.
+    pub mat: Color,
+    /// Grid background: fine lines, and every fifth line.
+    pub mat_line: Color,
+    pub mat_line_strong: Color,
+    /// Text printed on the desk.
+    pub mat_ink: Color,
+    /// The single signal colour, and the text on it.
+    pub mark: Color,
+    pub mark_ink: Color,
+
+    /// Deepest level inside a window.
     pub bg0: Color,
     /// Window background.
     pub bg1: Color,
-    /// Grouped content on a window (cards, sidebars).
+    /// Grouped content on a window.
     pub surface: Color,
-    /// Popovers, menus, top bar.
+    /// Popovers and menus.
     pub elevated: Color,
     /// Inset fields (text entry).
     pub field: Color,
@@ -27,21 +39,21 @@ pub struct Palette {
     pub control: Color,
     pub control_hover: Color,
     pub control_pressed: Color,
-    /// Separators and outlines (translucent white).
+    /// Separators and outlines (translucent).
     pub hairline: Color,
     pub hairline_strong: Color,
-    /// Hover/selection washes (translucent white).
+    /// Hover/selection washes (translucent).
     pub hover: Color,
     pub selected_inactive: Color,
     pub text: Color,
     pub text_secondary: Color,
     pub text_disabled: Color,
     pub text_on_accent: Color,
-    /// Accent fill (buttons, toggles, checkmarks).
+    /// Accent fill (primary buttons, toggles, checkmarks).
     pub accent: Color,
     pub accent_hover: Color,
     pub accent_pressed: Color,
-    /// Accent used as text/icon colour on dark (lighter than the fill).
+    /// Accent used as text/icon colour.
     pub accent_text: Color,
     /// Translucent accent for selections and focus rings.
     pub accent_wash: Color,
@@ -51,6 +63,8 @@ pub struct Palette {
     pub success: Color,
     pub warning: Color,
     pub shadow: Color,
+    /// The 16 terminal colours.
+    pub ansi: [Color; 16],
 }
 
 /// Corner radii.
@@ -131,160 +145,178 @@ pub const UI: FontId = 0;
 pub const UI_SEMIBOLD: FontId = 1;
 pub const MONO: FontId = 2;
 
-pub const DARK: Theme = Theme {
-    color: Palette {
-        bg0: Color::hex(0x0C0D10),
-        bg1: Color::hex(0x141518),
-        surface: Color::hex(0x1A1C20),
-        elevated: Color::hex(0x202227),
-        field: Color::hex(0x0F1013),
-        control: Color::hex(0x272A30),
-        control_hover: Color::hex(0x30333A),
-        control_pressed: Color::hex(0x1F2126),
-        hairline: Color::white_a(20),
-        hairline_strong: Color::white_a(36),
-        hover: Color::white_a(10),
-        selected_inactive: Color::white_a(18),
-        text: Color::hex(0xECEDEF),
-        text_secondary: Color::hex(0x9EA3AB),
-        text_disabled: Color::hex(0x5C6068),
-        text_on_accent: Color::hex(0xFFFFFF),
-        accent: Color::hex(0x3B6FD9),
-        accent_hover: Color::hex(0x4679E2),
-        accent_pressed: Color::hex(0x325FBD),
-        accent_text: Color::hex(0x8AAEFF),
-        accent_wash: Color::rgba(0x3B, 0x6F, 0xD9, 72),
-        focus_ring: Color::rgba(0x6A, 0x96, 0xF5, 150),
-        danger: Color::hex(0xD5484E),
-        danger_text: Color::hex(0xFF8F8F),
-        success: Color::hex(0x56C28F),
-        warning: Color::hex(0xE0A84A),
-        shadow: Color::black_a(150),
-    },
-    radius: Radii { sm: 4, md: 6, lg: 10, window: 10 },
-    space: Spacing { xxs: 2, xs: 4, sm: 8, md: 12, lg: 16, xl: 24, xxl: 32 },
-    text: TypeScale {
-        caption: TypeStyle { font: UI, size: 11, line: 14 },
-        small: TypeStyle { font: UI, size: 12, line: 16 },
-        body: TypeStyle { font: UI, size: 13, line: 18 },
-        body_strong: TypeStyle { font: UI_SEMIBOLD, size: 13, line: 18 },
-        title: TypeStyle { font: UI_SEMIBOLD, size: 15, line: 20 },
-        headline: TypeStyle { font: UI_SEMIBOLD, size: 20, line: 26 },
-        mono: TypeStyle { font: MONO, size: 13, line: 19 },
-    },
-    motion: Motion { fast: 90, normal: 160, slow: 240, caret_blink: 530 },
-    metrics: Metrics { control_h: 28, row_h: 30, titlebar_h: 38, topbar_h: 30, scrollbar_w: 10, focus_ring_w: 2 },
+const RADIUS: Radii = Radii { sm: 2, md: 2, lg: 2, window: 0 };
+const SPACE: Spacing = Spacing { xxs: 2, xs: 4, sm: 8, md: 12, lg: 16, xl: 24, xxl: 32 };
+const TEXT: TypeScale = TypeScale {
+    caption: TypeStyle { font: UI, size: 11, line: 14 },
+    small: TypeStyle { font: UI, size: 12, line: 16 },
+    body: TypeStyle { font: UI, size: 13, line: 18 },
+    body_strong: TypeStyle { font: UI_SEMIBOLD, size: 13, line: 18 },
+    title: TypeStyle { font: UI_SEMIBOLD, size: 15, line: 20 },
+    headline: TypeStyle { font: UI_SEMIBOLD, size: 20, line: 26 },
+    mono: TypeStyle { font: MONO, size: 13, line: 18 },
 };
+const MOTION: Motion = Motion { fast: 90, normal: 160, slow: 240, caret_blink: 530 };
+const METRICS: Metrics = Metrics { control_h: 28, row_h: 28, titlebar_h: 28, topbar_h: 28, scrollbar_w: 10, focus_ring_w: 2 };
 
-pub const LIGHT: Theme = Theme {
-    color: Palette {
-        bg0: Color::hex(0xE5E8EC),
-        bg1: Color::hex(0xEFF1F4),
-        surface: Color::hex(0xF8F9FA),
-        elevated: Color::hex(0xFFFFFF),
-        field: Color::hex(0xFFFFFF),
-        control: Color::hex(0xE2E5E9),
-        control_hover: Color::hex(0xD8DCE1),
-        control_pressed: Color::hex(0xCCD0D7),
-        hairline: Color::rgba(0, 0, 0, 24),
-        hairline_strong: Color::rgba(0, 0, 0, 48),
-        hover: Color::rgba(0, 0, 0, 14),
-        selected_inactive: Color::rgba(0, 0, 0, 20),
-        text: Color::hex(0x181A1F),
-        text_secondary: Color::hex(0x5A606A),
-        text_disabled: Color::hex(0x8E95A0),
-        text_on_accent: Color::hex(0xFFFFFF),
-        accent: Color::hex(0x1F6FEB),
-        accent_hover: Color::hex(0x388BFD),
-        accent_pressed: Color::hex(0x1158C7),
-        accent_text: Color::hex(0x0969DA),
-        accent_wash: Color::rgba(0x1F, 0x6F, 0xEB, 40),
-        focus_ring: Color::rgba(0x1F, 0x6F, 0xEB, 140),
-        danger: Color::hex(0xCF222E),
-        danger_text: Color::hex(0xCF222E),
-        success: Color::hex(0x1A7F37),
-        warning: Color::hex(0x9A6700),
-        shadow: Color::rgba(0, 0, 0, 40),
-    },
-    radius: Radii { sm: 4, md: 6, lg: 10, window: 10 },
-    space: Spacing { xxs: 2, xs: 4, sm: 8, md: 12, lg: 16, xl: 24, xxl: 32 },
-    text: TypeScale {
-        caption: TypeStyle { font: UI, size: 11, line: 14 },
-        small: TypeStyle { font: UI, size: 12, line: 16 },
-        body: TypeStyle { font: UI, size: 13, line: 18 },
-        body_strong: TypeStyle { font: UI_SEMIBOLD, size: 13, line: 18 },
-        title: TypeStyle { font: UI_SEMIBOLD, size: 15, line: 20 },
-        headline: TypeStyle { font: UI_SEMIBOLD, size: 20, line: 26 },
-        mono: TypeStyle { font: MONO, size: 13, line: 19 },
-    },
-    motion: Motion { fast: 90, normal: 160, slow: 240, caret_blink: 530 },
-    metrics: Metrics { control_h: 28, row_h: 30, titlebar_h: 38, topbar_h: 30, scrollbar_w: 10, focus_ring_w: 2 },
-};
+/// An accent colour and the background colours that go with it.
+#[derive(Clone, Copy, Debug)]
+pub struct Accent {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Filled controls; white text is readable on it.
+    pub fill: u32,
+    /// As text on a dark window.
+    pub on_dark: u32,
+    /// Background pictures, dark to light.
+    pub ramp: [u32; 4],
+}
 
-pub const CYBERPUNK: Theme = Theme {
-    color: Palette {
-        bg0: Color::hex(0x05050A),
-        bg1: Color::hex(0x0B0C14),
-        surface: Color::hex(0x121422),
-        elevated: Color::hex(0x191B2E),
-        field: Color::hex(0x080912),
-        control: Color::hex(0x1F2238),
-        control_hover: Color::hex(0x2B2F4E),
-        control_pressed: Color::hex(0x17192A),
-        hairline: Color::rgba(0x00, 0xF0, 0xFF, 40),
-        hairline_strong: Color::rgba(0x00, 0xF0, 0xFF, 90),
-        hover: Color::rgba(0x00, 0xF0, 0xFF, 20),
-        selected_inactive: Color::rgba(0x00, 0xF0, 0xFF, 35),
-        text: Color::hex(0xEEF2FF),
-        text_secondary: Color::hex(0x8B95B5),
-        text_disabled: Color::hex(0x4C5470),
-        text_on_accent: Color::hex(0x05050A),
-        accent: Color::hex(0x00D2FF),
-        accent_hover: Color::hex(0x42DEFF),
-        accent_pressed: Color::hex(0x00B5DC),
-        accent_text: Color::hex(0x42DEFF),
-        accent_wash: Color::rgba(0x00, 0xD2, 0xFF, 60),
-        focus_ring: Color::rgba(0x00, 0xD2, 0xFF, 180),
-        danger: Color::hex(0xFF2A6D),
-        danger_text: Color::hex(0xFF5E91),
-        success: Color::hex(0x05FFA1),
-        warning: Color::hex(0xFFE600),
-        shadow: Color::black_a(180),
-    },
-    radius: Radii { sm: 4, md: 6, lg: 10, window: 10 },
-    space: Spacing { xxs: 2, xs: 4, sm: 8, md: 12, lg: 16, xl: 24, xxl: 32 },
-    text: TypeScale {
-        caption: TypeStyle { font: UI, size: 11, line: 14 },
-        small: TypeStyle { font: UI, size: 12, line: 16 },
-        body: TypeStyle { font: UI, size: 13, line: 18 },
-        body_strong: TypeStyle { font: UI_SEMIBOLD, size: 13, line: 18 },
-        title: TypeStyle { font: UI_SEMIBOLD, size: 15, line: 20 },
-        headline: TypeStyle { font: UI_SEMIBOLD, size: 20, line: 26 },
-        mono: TypeStyle { font: MONO, size: 13, line: 19 },
-    },
-    motion: Motion { fast: 90, normal: 160, slow: 240, caret_blink: 530 },
-    metrics: Metrics { control_h: 28, row_h: 30, titlebar_h: 38, topbar_h: 30, scrollbar_w: 10, focus_ring_w: 2 },
-};
+pub const ACCENTS: &[Accent] = &[
+    Accent { id: "blue", name: "Blue", fill: 0x1F5FA8, on_dark: 0x8FBCEB, ramp: [0x0C1E38, 0x1C4C82, 0x5E9BC8, 0xF2D3B0] },
+    Accent { id: "teal", name: "Teal", fill: 0x14696C, on_dark: 0x7CCBCB, ramp: [0x08262B, 0x135458, 0x57A79B, 0xEADFB4] },
+    Accent { id: "orange", name: "Orange", fill: 0xA94A12, on_dark: 0xF2AE7E, ramp: [0x2A1420, 0x7C2B23, 0xDE7A38, 0xF9DDA4] },
+    Accent { id: "red", name: "Red", fill: 0xA62B3A, on_dark: 0xF09DA4, ramp: [0x250F1F, 0x6E1D33, 0xC9525A, 0xF5C7B4] },
+    Accent { id: "violet", name: "Violet", fill: 0x6645A0, on_dark: 0xC3ABEC, ramp: [0x191232, 0x453076, 0x9A72B8, 0xF3C9C4] },
+    Accent { id: "grey", name: "Grey", fill: 0x46525E, on_dark: 0xB4C0CB, ramp: [0x171A1E, 0x3A424A, 0x828D97, 0xD9DDE0] },
+];
 
-impl Theme {
-    pub fn with_accent(mut self, accent: Color, accent_text: Color) -> Self {
-        self.color.accent = accent;
-        self.color.accent_hover = Color::rgba(
-            accent.r().saturating_add(20),
-            accent.g().saturating_add(20),
-            accent.b().saturating_add(20),
-            accent.a(),
-        );
-        self.color.accent_pressed = Color::rgba(
-            accent.r().saturating_sub(20),
-            accent.g().saturating_sub(20),
-            accent.b().saturating_sub(20),
-            accent.a(),
-        );
-        self.color.accent_text = accent_text;
-        self.color.accent_wash = Color::rgba(accent.r(), accent.g(), accent.b(), 65);
-        self.color.focus_ring = Color::rgba(accent.r(), accent.g(), accent.b(), 160);
-        self
+/// `c` with every channel moved `n`/256 of the way to `to` (0 or 255).
+const fn toward(c: u32, to: u32, n: u32) -> Color {
+    const fn f(v: u32, to: u32, n: u32) -> u32 { (v * (256 - n) + to * n) / 256 }
+    Color::hex(f(c >> 16 & 255, to, n) << 16 | f(c >> 8 & 255, to, n) << 8 | f(c & 255, to, n))
+}
+
+impl Accent {
+    /// Background colours, dark to light. At night the light end is cut off.
+    pub const fn colors(&self, night: bool) -> [Color; 4] {
+        let r = self.ramp;
+        if night { [toward(r[0], 0, 130), toward(r[0], 0, 30), toward(r[1], 0, 40), toward(r[2], 0, 80)] }
+        else { [Color::hex(r[0]), Color::hex(r[1]), Color::hex(r[2]), Color::hex(r[3])] }
+    }
+}
+
+/// Pale windows.
+pub const fn day(a: &Accent) -> Theme {
+    let accent = Color::hex(a.fill);
+    Theme {
+        color: Palette {
+            mat: toward(a.ramp[1], 0, 40),
+            mat_line: toward(a.ramp[1], 255, 8),
+            mat_line_strong: toward(a.ramp[1], 255, 44),
+            mat_ink: Color::hex(0xEDF0F3),
+            mark: accent,
+            mark_ink: Color::hex(0xFFFFFF),
+
+            bg0: Color::hex(0xDFE1E4),
+            bg1: Color::hex(0xF4F5F6),
+            surface: Color::hex(0xE9EBED),
+            elevated: Color::hex(0xFCFCFD),
+            field: Color::hex(0xFFFFFF),
+            control: Color::hex(0xDFE2E5),
+            control_hover: Color::hex(0xD3D7DB),
+            control_pressed: Color::hex(0xC5CACF),
+            hairline: Color::rgba(0x10, 0x16, 0x1E, 34),
+            hairline_strong: Color::rgba(0x10, 0x16, 0x1E, 84),
+            hover: Color::rgba(0x10, 0x16, 0x1E, 14),
+            selected_inactive: Color::rgba(0x10, 0x16, 0x1E, 26),
+            text: Color::hex(0x171A1E),
+            text_secondary: Color::hex(0x4E555D),
+            text_disabled: Color::hex(0x8B929A),
+            text_on_accent: Color::hex(0xFFFFFF),
+            accent,
+            accent_hover: toward(a.fill, 255, 28),
+            accent_pressed: toward(a.fill, 0, 48),
+            accent_text: toward(a.fill, 0, 24),
+            accent_wash: accent.with_alpha(56),
+            focus_ring: accent.with_alpha(190),
+            danger: Color::hex(0xB8322B),
+            danger_text: Color::hex(0xA22B25),
+            success: Color::hex(0x1E7A44),
+            warning: Color::hex(0x8A5A00),
+            shadow: Color::black_a(70),
+            ansi: [
+                Color::hex(0x171A1E), Color::hex(0xB3322C), Color::hex(0x1F7A45), Color::hex(0x8A5A00),
+                Color::hex(0x1E55A8), Color::hex(0x8A3A86), Color::hex(0x0F6E74), Color::hex(0x4E555D),
+                Color::hex(0x767D85), Color::hex(0xCB3F38), Color::hex(0x1F7A45), Color::hex(0x8A5A00),
+                Color::hex(0x2C66BF), Color::hex(0x9C4798), Color::hex(0x0F6E74), Color::hex(0x171A1E),
+            ],
+        },
+        radius: RADIUS, space: SPACE, text: TEXT, motion: MOTION, metrics: METRICS,
+    }
+}
+
+/// Dark windows.
+pub const fn night(a: &Accent) -> Theme {
+    let accent = Color::hex(a.fill);
+    let light = Color::hex(a.on_dark);
+    Theme {
+        color: Palette {
+            mat: toward(a.ramp[0], 0, 70),
+            mat_line: toward(a.ramp[0], 255, 4),
+            mat_line_strong: toward(a.ramp[0], 255, 26),
+            mat_ink: Color::hex(0xC3C9CF),
+            mark: accent,
+            mark_ink: Color::hex(0xFFFFFF),
+
+            bg0: Color::hex(0x141618),
+            bg1: Color::hex(0x1E2124),
+            surface: Color::hex(0x272A2E),
+            elevated: Color::hex(0x2D3135),
+            field: Color::hex(0x16181A),
+            control: Color::hex(0x363B40),
+            control_hover: Color::hex(0x41474D),
+            control_pressed: Color::hex(0x2C3034),
+            hairline: Color::rgba(0xE4, 0xEA, 0xF0, 28),
+            hairline_strong: Color::rgba(0xE4, 0xEA, 0xF0, 64),
+            hover: Color::rgba(0xE4, 0xEA, 0xF0, 14),
+            selected_inactive: Color::rgba(0xE4, 0xEA, 0xF0, 24),
+            text: Color::hex(0xE8EAEC),
+            text_secondary: Color::hex(0xA8AEB5),
+            text_disabled: Color::hex(0x70777E),
+            text_on_accent: Color::hex(0xFFFFFF),
+            accent,
+            accent_hover: toward(a.fill, 255, 28),
+            accent_pressed: toward(a.fill, 0, 48),
+            accent_text: light,
+            accent_wash: light.with_alpha(58),
+            focus_ring: light.with_alpha(170),
+            danger: Color::hex(0xC0403A),
+            danger_text: Color::hex(0xF19A93),
+            success: Color::hex(0x6CC58F),
+            warning: Color::hex(0xDDAA4C),
+            shadow: Color::black_a(110),
+            ansi: [
+                Color::hex(0x666D74), Color::hex(0xE27A72), Color::hex(0x78C796), Color::hex(0xDDAA4C),
+                Color::hex(0x7FAAE6), Color::hex(0xC793C9), Color::hex(0x6FC3C6), Color::hex(0xCBD0D5),
+                Color::hex(0x8F969D), Color::hex(0xF19A93), Color::hex(0x98DDB2), Color::hex(0xF0C675),
+                Color::hex(0xA3C4F3), Color::hex(0xDDB0DE), Color::hex(0x93DADC), Color::hex(0xFFFFFF),
+            ],
+        },
+        radius: RADIUS, space: SPACE, text: TEXT, motion: MOTION, metrics: METRICS,
+    }
+}
+
+pub const DAY: Theme = day(&ACCENTS[0]);
+pub const NIGHT: Theme = night(&ACCENTS[0]);
+
+impl Palette {
+    /// Every colour a widget can have copied into itself, in a fixed order. Used to repaint open
+    /// windows when the theme changes ([`crate::ui::Ui::retheme`]).
+    pub fn tokens(&self) -> [Color; 30] {
+        [
+            self.bg1, self.surface, self.elevated, self.field, self.bg0, self.control, self.control_hover, self.control_pressed,
+            self.hairline, self.hairline_strong, self.hover, self.selected_inactive, self.text, self.text_secondary,
+            self.text_disabled, self.accent_text, self.accent, self.accent_hover, self.accent_pressed, self.accent_wash,
+            self.focus_ring, self.danger_text, self.danger, self.success, self.warning, self.mark, self.mark_ink,
+            self.mat, self.mat_ink, self.shadow,
+        ]
+    }
+
+    /// `c` from the palette `self` translated to the palette `to`; other colours stay.
+    pub fn translate(&self, c: Color, to: &Palette) -> Color {
+        let i = self.tokens().iter().position(|t| *t == c).map(|i| to.tokens()[i]);
+        i.or_else(|| self.ansi.iter().position(|t| *t == c).map(|i| to.ansi[i])).unwrap_or(c)
     }
 }
 
@@ -294,13 +326,19 @@ mod tests {
 
     #[test]
     fn text_contrast() {
-        let c = DARK.color;
-        for bg in [c.bg0, c.bg1, c.surface, c.elevated, c.field] {
-            assert!(c.text.contrast(bg) >= 12.0, "primary on {:?}", bg);
-            assert!(c.text_secondary.contrast(bg) >= 6.0, "secondary on {:?}", bg);
-            assert!(c.accent_text.contrast(bg) >= 6.0);
+        for t in ACCENTS.iter().flat_map(|a| [day(a), night(a)]) {
+            let c = t.color;
+            for bg in [c.bg1, c.surface, c.elevated, c.field] {
+                assert!(c.text.contrast(bg) >= 10.0, "primary on {:?}", bg);
+                assert!(c.text_secondary.contrast(bg) >= 4.5, "secondary on {:?}", bg);
+                assert!(c.accent_text.contrast(bg) >= 4.5);
+                assert!(c.danger_text.contrast(bg) >= 4.5);
+            }
+            assert!(c.text_on_accent.contrast(c.accent) >= 4.5);
+            assert!(c.text_on_accent.contrast(c.danger) >= 4.5);
+            assert!(c.mat_ink.contrast(c.mat) >= 4.5);
+            assert!(c.mark_ink.contrast(c.mark) >= 4.5);
+            for a in &c.ansi { assert!(a.contrast(c.bg1) >= 2.5); }
         }
-        assert!(c.text_on_accent.contrast(c.accent) >= 4.5);
-        assert!(c.text_on_accent.contrast(c.danger) >= 4.0);
     }
 }

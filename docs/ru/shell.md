@@ -105,7 +105,7 @@
   `lspci`, `irqstat`, `shutdown`, `reboot`.
 - Диски: `lsblk`, `fdisk -l`, `mkfs`, `mount`, `fsck`, `snap`, `install`.
 - Сеть: `ip` (`ip a`, `ip link`, `ip r`), `ping`, `nslookup`, `curl`, `traceroute`, `netstat`,
-  `ntpdate`. См. [Сеть и OSTP](networking.md); `ostp` - это пакет.
+  `ntpdate`. См. [Сеть](networking.md).
 - Приложения: `grape` (текстовый редактор), `tomato` (пакеты), `doom`, `soundtest`, `vol`, `clip`.
 - Экран: `display` (см. ниже).
 
@@ -155,7 +155,7 @@
 ```
 # clip                          напечатать буфер обмена хоста
 # clip set hello                положить текст в буфер обмена хоста
-# ostp sub add $(clip)          использовать буфер в команде
+# curl $(clip)                  использовать буфер в команде
 ```
 
 Консоль принимает ввод и с первого последовательного порта. В VMware добавьте последовательный

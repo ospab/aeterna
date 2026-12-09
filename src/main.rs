@@ -156,6 +156,7 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
         if pmm_ok { "" } else { ", SELF-TEST FAILED" });
 
     if ospab_os::mm::heap::is_initialized() {
+        framebuffer::shadow_enable();
         boot_log!(Status::Ok, "Kernel heap", "{} MiB", ospab_os::mm::heap::heap_size() >> 20);
         klog::memory("Heap allocator initialized");
     } else {

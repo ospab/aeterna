@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! tomato-gui: Tomato Software Store & Package Manager for ospab.os.
+// Copyright (c) 2026 ospab
+//! Packages: the window version of `tomato`.
 //!
-//! Dynamically inspects real packages installed on the system (/var/lib/tomato/local)
-//! and available in the repository index (/var/lib/tomato/sync/index).
-//! Establishes the standard that any package in OOS can have or not have a GUI version,
-//! and displays GUI applications by default.
+//! The list is what tomato itself keeps: the records of installed packages
+//! (/var/lib/tomato/local) and the index of the repository (/var/lib/tomato/sync/index). The
+//! buttons run `tomato update`, `install` and `remove` and show what it prints; after that the
+//! records are read again, so the window shows what is on the disk and not what was asked for.
 #![no_std]
 
 extern crate alloc;
@@ -14,508 +15,325 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use oos_ui::app::{Action, AppEvent, AppInfo, Application, Ctx, WindowSpec};
-use oos_ui::geom::Insets;
-use oos_ui::icons::Icon;
-use oos_ui::proto::WinId;
-use oos_ui::ui::{Align, Axis, BoxStyle, ButtonKind, Column, Length, ListItem, NodeId, TextRole, Ui};
+use oos_ui::app::prelude::*;
+use oos_ui::app::{DialogId, DialogResult};
 
-#[derive(Clone, Debug, Default)]
-pub struct PkgRecord {
+const LOCAL: &str = "/var/lib/tomato/local";
+const INDEX: &str = "/var/lib/tomato/sync/index";
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Package {
     pub name: String,
-    pub version: String,
     pub description: String,
-    pub depends: Vec<String>,
+    pub depends: String,
+    /// Version on this computer.
+    pub installed: Option<String>,
+    /// Version in the repository.
+    pub offered: Option<String>,
+    /// The files of an installed package.
     pub files: Vec<String>,
-    pub installed: bool,
-    pub has_gui: bool,
-    pub desktop_file: Option<String>,
 }
 
-pub struct TomatoGuiApp {
-    win: WinId,
-    search_field: NodeId,
-    filter_gui_btn: NodeId,
-    filter_all_btn: NodeId,
-    filter_inst_btn: NodeId,
-    filter_mode: usize, // 0 = GUI only (default), 1 = All, 2 = Installed
+impl Package {
+    /// The program that "Open" starts: the one named like the package, or its only one.
+    fn program(&self) -> Option<&str> {
+        let mut bin = self.files.iter().filter_map(|f| f.strip_prefix("/usr/bin/"));
+        let first = bin.clone().next()?;
+        let name = bin.clone().find(|b| *b == self.name).or(if bin.nth(1).is_none() { Some(first) } else { None })?;
+        self.files.iter().map(String::as_str).find(|f| f.strip_prefix("/usr/bin/") == Some(name))
+    }
 
-    package_list: NodeId,
-    detail_container: NodeId,
-    name_label: NodeId,
-    ver_label: NodeId,
-    type_badge: NodeId,
-    desc_label: NodeId,
-    files_label: NodeId,
-    deps_label: NodeId,
-    install_btn: NodeId,
-    launch_btn: NodeId,
+    fn newer(&self) -> bool {
+        match (&self.installed, &self.offered) { (Some(i), Some(o)) => older(i, o), _ => false }
+    }
 
-    packages: Vec<PkgRecord>,
-    visible_indices: Vec<usize>,
-    selected_pkg: Option<usize>,
-    search_query: String,
-}
-
-impl Default for TomatoGuiApp {
-    fn default() -> Self {
-        TomatoGuiApp {
-            win: 0,
-            search_field: 0,
-            filter_gui_btn: 0,
-            filter_all_btn: 0,
-            filter_inst_btn: 0,
-            filter_mode: 0, // default GUI only
-            package_list: 0,
-            detail_container: 0,
-            name_label: 0,
-            ver_label: 0,
-            type_badge: 0,
-            desc_label: 0,
-            files_label: 0,
-            deps_label: 0,
-            install_btn: 0,
-            launch_btn: 0,
-            packages: Vec::new(),
-            visible_indices: Vec::new(),
-            selected_pkg: None,
-            search_query: String::new(),
+    fn state(&self) -> String {
+        match (&self.installed, &self.offered) {
+            (Some(v), Some(o)) if self.newer() => format!("{} → {}", v, o),
+            (Some(v), _) => format!("{} installed", v),
+            (None, Some(o)) => o.clone(),
+            _ => String::new(),
         }
     }
 }
 
-fn parse_record_file(data: &[u8]) -> Option<PkgRecord> {
-    let s = String::from_utf8_lossy(data);
-    let mut rec = PkgRecord::default();
-    rec.installed = true;
+/// Is version `a` older than `b`? Numbers are compared as numbers.
+fn older(a: &str, b: &str) -> bool {
+    let cut = |c| c == '.' || c == '-' || c == '+';
+    let (mut x, mut y) = (a.split(cut), b.split(cut));
+    loop {
+        match (x.next(), y.next()) {
+            (None, None) | (Some(_), None) => return false,
+            (None, Some(q)) => return q.parse::<u64>() != Ok(0),
+            (Some(p), Some(q)) if p == q => {}
+            (Some(p), Some(q)) => return match (p.parse::<u64>(), q.parse::<u64>()) { (Ok(p), Ok(q)) => p < q, _ => p < q },
+        }
+    }
+}
 
-    for line in s.lines() {
-        if let Some((k, v)) = line.split_once('=') {
+/// The catalogue from tomato's own files, by name.
+pub fn load(fs: &mut dyn oos_ui::app::Platform) -> Vec<Package> {
+    let mut list: Vec<Package> = Vec::new();
+    for e in fs.list_dir(LOCAL).unwrap_or_default() {
+        if e.is_dir || e.name.starts_with('.') { continue; }
+        let Some(data) = fs.read_file(&format!("{}/{}", LOCAL, e.name)) else { continue };
+        let mut p = Package { name: e.name, installed: Some(String::new()), ..Package::default() };
+        for (k, v) in String::from_utf8_lossy(&data).lines().filter_map(|l| l.split_once('=')) {
             match k {
-                "name" => rec.name = String::from(v),
-                "version" => rec.version = String::from(v),
-                "description" => rec.description = String::from(v),
-                "depends" => {
-                    rec.depends = v.split(',').filter(|d| !d.is_empty()).map(String::from).collect();
-                }
-                "gui" | "has_gui" => {
-                    rec.has_gui = v == "true" || v == "1";
-                }
-                "file" => {
-                    rec.files.push(String::from(v));
-                    if v.ends_with(".desktop") {
-                        rec.has_gui = true;
-                        rec.desktop_file = Some(String::from(v));
-                    }
-                }
+                "version" => p.installed = Some(v.into()),
+                "description" => p.description = v.into(),
+                "depends" => p.depends = v.into(),
+                "file" => p.files.push(v.into()),
                 _ => {}
             }
         }
+        list.push(p);
     }
-
-    if !rec.has_gui {
-        // Fallback detection: depends on oos-ui or description indicates GUI
-        if rec.depends.iter().any(|d| d == "oos-ui")
-            || rec.description.to_ascii_lowercase().contains("gui")
-            || rec.description.to_ascii_lowercase().contains("application")
-        {
-            rec.has_gui = true;
+    let index = fs.read_file(INDEX).map(|d| String::from_utf8_lossy(&d).into_owned()).unwrap_or_default();
+    let mut lines = index.lines();
+    if lines.next() == Some("tmt-index 1") {
+        for f in lines.map(|l| l.split('\t').collect::<Vec<_>>()).filter(|f| f.len() >= 7) {
+            let offered = Some(String::from(f[1]));
+            match list.iter_mut().find(|p| p.name == f[0]) {
+                Some(p) => p.offered = offered,
+                None => list.push(Package {
+                    name: f[0].into(), description: f[6].into(), depends: if f[4] == "-" { String::new() } else { f[4].into() },
+                    offered, ..Package::default()
+                }),
+            }
         }
     }
-
-    if !rec.name.is_empty() {
-        Some(rec)
-    } else {
-        None
-    }
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list
 }
 
-fn parse_synced_index(data: &[u8]) -> Vec<PkgRecord> {
-    let s = String::from_utf8_lossy(data);
-    let mut out = Vec::new();
-    let mut lines = s.lines();
-    if lines.next() != Some("tmt-index 1") {
-        return out;
+/// The last line of a command's output. A progress bar draws over itself with \r.
+fn last_line(out: &str) -> String {
+    let mut s = String::new();
+    let mut esc = false;
+    let line = out.trim_end().rsplit(|c| c == '\n' || c == '\r').find(|l| !l.trim().is_empty()).unwrap_or("");
+    for c in line.chars() {
+        if c == '\x1b' { esc = true; } else if esc { esc = !c.is_ascii_alphabetic(); } else if !c.is_control() { s.push(c); }
     }
-    for line in lines {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() >= 7 {
-            let name = String::from(parts[0]);
-            let version = String::from(parts[1]);
-            let deps = if parts[4] == "-" || parts[4].is_empty() {
-                Vec::new()
-            } else {
-                parts[4].split(',').map(String::from).collect()
-            };
-            let desc = String::from(parts[6]);
-            let has_gui = desc.to_ascii_lowercase().contains("gui")
-                || desc.to_ascii_lowercase().contains("interface")
-                || deps.iter().any(|d| d == "oos-ui");
-
-            out.push(PkgRecord {
-                name,
-                version,
-                description: desc,
-                depends: deps,
-                files: Vec::new(),
-                installed: false,
-                has_gui,
-                desktop_file: None,
-            });
-        }
-    }
-    out
+    s
 }
+
+#[derive(Default)]
+pub struct TomatoGuiApp {
+    win: WinId,
+    search: NodeId,
+    tabs: NodeId,
+    update: NodeId,
+    list: NodeId,
+    name: NodeId,
+    version: NodeId,
+    about: NodeId,
+    more: NodeId,
+    get: NodeId,
+    drop: NodeId,
+    open: NodeId,
+    status: NodeId,
+
+    packages: Vec<Package>,
+    /// Packages in the list, in its order.
+    shown: Vec<usize>,
+    /// Name of the selected package: it stays selected when the list changes.
+    current: Option<String>,
+    tab: usize,
+    /// The command that runs and what is said when it is done.
+    job: Option<(u32, String)>,
+    dialog: Option<(DialogId, String)>,
+}
+
+const TABS: [&str; 3] = ["All", "Installed", "Updates"];
 
 impl TomatoGuiApp {
-    pub fn reload_catalog(&mut self, cx: &mut Ctx) {
-        self.packages.clear();
+    fn selected(&self) -> Option<&Package> { self.packages.iter().find(|p| Some(&p.name) == self.current.as_ref()) }
 
-        // 1. Scan installed packages in /var/lib/tomato/local
-        if let Some(entries) = cx.platform().list_dir("/var/lib/tomato/local") {
-            for entry in entries {
-                if !entry.is_dir && !entry.name.starts_with('.') {
-                    let path = format!("/var/lib/tomato/local/{}", entry.name);
-                    if let Some(data) = cx.platform().read_file(&path) {
-                        if let Some(rec) = parse_record_file(&data) {
-                            self.packages.push(rec);
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Scan synced repository index in /var/lib/tomato/sync/index
-        if let Some(idx_data) = cx.platform().read_file("/var/lib/tomato/sync/index") {
-            let remote_pkgs = parse_synced_index(&idx_data);
-            for r in remote_pkgs {
-                if !self.packages.iter().any(|p| p.name == r.name) {
-                    self.packages.push(r);
-                }
-            }
-        }
-
-        // 3. Fallback discovery from /usr/share/applications or standard apps if empty
-        if self.packages.is_empty() {
-            // Built-in OS packages
-            self.packages.push(PkgRecord {
-                name: String::from("sysmon"),
-                version: String::from("0.1.0"),
-                description: String::from("System Monitor for ospab.os (CPU, RAM, Tasks, SMP)"),
-                depends: vec![String::from("oos-ui")],
-                files: vec![
-                    String::from("/usr/bin/sysmon"),
-                    String::from("/usr/share/applications/sysmon.desktop"),
-                ],
-                installed: true,
-                has_gui: true,
-                desktop_file: Some(String::from("/usr/share/applications/sysmon.desktop")),
-            });
-            self.packages.push(PkgRecord {
-                name: String::from("tomato-gui"),
-                version: String::from("0.1.0"),
-                description: String::from("Tomato Software Store and Package Manager (GUI)"),
-                depends: vec![String::from("oos-ui")],
-                files: vec![
-                    String::from("/usr/bin/tomato-gui"),
-                    String::from("/usr/share/applications/tomato.desktop"),
-                ],
-                installed: true,
-                has_gui: true,
-                desktop_file: Some(String::from("/usr/share/applications/tomato.desktop")),
-            });
-            self.packages.push(PkgRecord {
-                name: String::from("hello-gui"),
-                version: String::from("0.1.0"),
-                description: String::from("Template GUI application for ospab.os"),
-                depends: vec![String::from("oos-ui")],
-                files: vec![String::from("/usr/bin/hello-gui")],
-                installed: true,
-                has_gui: true,
-                desktop_file: None,
-            });
-            self.packages.push(PkgRecord {
-                name: String::from("desktop"),
-                version: String::from("0.1.0"),
-                description: String::from("Desktop Environment (oos-ui spatial window manager)"),
-                depends: vec![String::from("oos-ui")],
-                files: vec![String::from("/usr/bin/desktop")],
-                installed: true,
-                has_gui: true,
-                desktop_file: None,
-            });
-            self.packages.push(PkgRecord {
-                name: String::from("ostp"),
-                version: String::from("1.0.0"),
-                description: String::from("Secure Mesh VPN Tunnel and Client"),
-                depends: Vec::new(),
-                files: vec![String::from("/usr/bin/ostp")],
-                installed: true,
-                has_gui: false,
-                desktop_file: None,
-            });
-            self.packages.push(PkgRecord {
-                name: String::from("cowsay"),
-                version: String::from("0.1.0"),
-                description: String::from("Configurable talking cow CLI program"),
-                depends: Vec::new(),
-                files: vec![String::from("/usr/bin/cowsay")],
-                installed: true,
-                has_gui: false,
-                desktop_file: None,
-            });
-            self.packages.push(PkgRecord {
-                name: String::from("calc"),
-                version: String::from("0.1.0"),
-                description: String::from("Arithmetic calculator utility"),
-                depends: Vec::new(),
-                files: vec![String::from("/usr/bin/calc")],
-                installed: true,
-                has_gui: false,
-                desktop_file: None,
-            });
-        }
-
-        self.apply_filter(cx);
+    fn reload(&mut self, cx: &mut Ctx) {
+        self.packages = load(cx.platform());
+        self.fill(cx);
     }
 
-    pub fn apply_filter(&mut self, cx: &mut Ctx) {
-        self.visible_indices.clear();
-        let query = self.search_query.trim().to_ascii_lowercase();
-
-        for (i, pkg) in self.packages.iter().enumerate() {
-            // Filter mode check
-            match self.filter_mode {
-                0 => {
-                    // GUI only (default)
-                    if !pkg.has_gui {
-                        continue;
-                    }
-                }
-                2 => {
-                    // Installed only
-                    if !pkg.installed {
-                        continue;
-                    }
-                }
-                _ => {} // 1 = All packages
-            }
-
-            // Search query check
-            if !query.is_empty() {
-                let name_match = pkg.name.to_ascii_lowercase().contains(&query);
-                let desc_match = pkg.description.to_ascii_lowercase().contains(&query);
-                if !name_match && !desc_match {
-                    continue;
-                }
-            }
-
-            self.visible_indices.push(i);
+    /// Fill the list for the tab and the search text.
+    fn fill(&mut self, cx: &mut Ctx) {
+        let Some(ui) = cx.ui(self.win) else { return };
+        let want = ui.text(self.search).trim().to_lowercase();
+        self.shown = (0..self.packages.len()).filter(|&i| {
+            let p = &self.packages[i];
+            let tab = match self.tab { 1 => p.installed.is_some(), 2 => p.newer(), _ => true };
+            tab && (p.name.to_lowercase().contains(&want) || p.description.to_lowercase().contains(&want))
+        }).collect();
+        let rows = self.shown.iter().map(|&i| ListItem::new(&[&self.packages[i].name, &self.packages[i].state()])).collect();
+        if let Some(l) = ui.list_items_mut(self.list) { *l = rows; }
+        let at = self.shown.iter().position(|&i| Some(&self.packages[i].name) == self.current.as_ref()).or(if self.shown.is_empty() { None } else { Some(0) });
+        ui.set_selected(self.list, at);
+        self.current = at.map(|a| self.packages[self.shown[a]].name.clone());
+        if self.job.is_none() && !self.packages.iter().any(|p| p.offered.is_some()) {
+            ui.set_text(self.status, "Only installed packages are known. “Update the list” asks the repository for the rest.");
         }
-
-        self.update_list_and_details(cx);
+        self.details(cx);
     }
 
-    pub fn update_list_and_details(&mut self, cx: &mut Ctx) {
-        let win = self.win;
-        let Some(ui) = cx.ui(win) else { return };
-
-        let items: Vec<ListItem> = self
-            .visible_indices
-            .iter()
-            .map(|&idx| {
-                let pkg = &self.packages[idx];
-                let status_str = if pkg.installed { "Installed" } else { "Available" };
-                let type_str = if pkg.has_gui { "GUI" } else { "CLI" };
-                ListItem::new(&[
-                    &pkg.name,
-                    &pkg.version,
-                    type_str,
-                    status_str,
-                ])
-                .icon(if pkg.has_gui { Icon::Grid } else { Icon::Terminal }, None)
-            })
-            .collect();
-
-        if let Some(list_items) = ui.list_items_mut(self.package_list) {
-            *list_items = items;
+    fn details(&mut self, cx: &mut Ctx) {
+        let p = self.selected().cloned();
+        let idle = self.job.is_none();
+        let Some(ui) = cx.ui(self.win) else { return };
+        ui.set_enabled(self.update, idle);
+        let Some(p) = p else {
+            ui.set_text(self.name, if self.tab == 2 { "Everything is up to date" } else { "Nothing found" });
+            for n in [self.version, self.about, self.more] { ui.set_text(n, ""); }
+            for n in [self.get, self.drop, self.open] { ui.set_visible(n, false); }
+            return;
+        };
+        ui.set_text(self.name, &p.name);
+        ui.set_text(self.version, &match (&p.installed, &p.offered) {
+            (Some(i), Some(o)) if p.newer() => format!("Version {} is installed, {} is available", i, o),
+            (Some(i), _) => format!("Version {} is installed", i),
+            (None, Some(o)) => format!("Version {}, not installed", o),
+            _ => String::new(),
+        });
+        ui.set_text(self.about, &p.description);
+        let mut more = if p.depends.is_empty() { String::new() } else { format!("Needs: {}. ", p.depends.replace(',', ", ")) };
+        match p.files.len() {
+            0 => {}
+            1 => more.push_str(&format!("File: {}", p.files[0])),
+            n => more.push_str(&format!("{} files, the first is {}", n, p.files[0])),
         }
+        ui.set_text(self.more, &more);
+        ui.set_visible(self.get, p.installed.is_none() || p.newer());
+        ui.set_text(self.get, if p.installed.is_some() { "Update" } else { "Install" });
+        ui.set_visible(self.drop, p.installed.is_some());
+        ui.set_visible(self.open, p.program().is_some());
+        ui.set_enabled(self.get, idle);
+        ui.set_enabled(self.drop, idle);
+    }
 
-        // Update details pane
-        if let Some(sel_idx) = self.selected_pkg {
-            if let Some(pkg) = self.packages.get(sel_idx) {
-                ui.set_text(self.name_label, &pkg.name);
-                ui.set_text(self.ver_label, &format!("Version: {}", pkg.version));
-                ui.set_text(
-                    self.type_badge,
-                    if pkg.has_gui {
-                        "[GUI Application - oos-ui]"
-                    } else {
-                        "[Command-Line Utility]"
-                    },
-                );
-                ui.set_text(self.desc_label, &pkg.description);
-
-                let files_info = if pkg.files.is_empty() {
-                    String::from("Files: (standard package location)")
-                } else {
-                    format!("Installed Files ({}):\n{}", pkg.files.len(), pkg.files.join("\n"))
-                };
-                ui.set_text(self.files_label, &files_info);
-
-                let deps_info = if pkg.depends.is_empty() {
-                    String::from("Dependencies: None")
-                } else {
-                    format!("Dependencies: {}", pkg.depends.join(", "))
-                };
-                ui.set_text(self.deps_label, &deps_info);
-
-                ui.set_text(self.install_btn, if pkg.installed { "Uninstall" } else { "Install" });
-                ui.set_visible(self.launch_btn, pkg.installed && pkg.has_gui);
-            }
-        } else if let Some(&first_idx) = self.visible_indices.first() {
-            self.selected_pkg = Some(first_idx);
-            self.update_list_and_details(cx);
-        }
+    /// Run tomato. `doing` is shown meanwhile, `done` after success.
+    fn tomato(&mut self, cx: &mut Ctx, args: &[&str], doing: &str, done: String) {
+        let mut argv = vec!["tomato"];
+        argv.extend_from_slice(args);
+        let msg = match cx.platform().run(&argv) {
+            Some(id) => { self.job = Some((id, done)); doing }
+            None => "The command tomato could not be started",
+        };
+        if let Some(ui) = cx.ui(self.win) { ui.set_text(self.status, msg); }
+        self.details(cx);
     }
 }
 
 impl Application for TomatoGuiApp {
-    fn info(&self) -> AppInfo {
-        AppInfo::new("org.ospab.tomato-store", "Tomato Store", Icon::Store)
-    }
+    fn info(&self) -> AppInfo { AppInfo::new("org.ospab.tomato-store", "Packages", Icon::Store) }
 
     fn start(&mut self, cx: &mut Ctx, _arg: Option<&str>) {
-        let theme = *cx.theme();
-        let c = theme.color;
+        let c = cx.theme().color;
         let mut ui = Ui::new(Axis::Column, c.bg1);
         let root = ui.root();
-        ui.padding(root, Insets::new(14, 16, 14, 16));
-        ui.gap(root, 10);
+        let bar = ui.row(root);
+        ui.size(bar, Length::Fill(1), Length::Px(44));
+        ui.padding(bar, Insets::xy(12, 8));
+        ui.gap(bar, 8);
+        ui.align(bar, Align::Start, Align::Center);
+        self.search = ui.text_field(bar, "", "Find a package");
+        ui.width(self.search, Length::Px(200));
+        self.tabs = ui.tabs(bar, &TABS, 0);
+        ui.spacer(bar);
+        self.update = ui.button(bar, "Update the list", ButtonKind::Secondary);
+        ui.separator(root);
 
-        // Top Toolbar: Search + Filter Tabs
-        let toolbar = ui.row(root);
-        ui.align(toolbar, Align::SpaceBetween, Align::Center);
-        ui.size(toolbar, Length::Fill(1), Length::Px(36));
-
-        self.search_field = ui.text_field(toolbar, "", "Search packages...");
-        ui.size(self.search_field, Length::Px(220), Length::Px(32));
-
-        let filters = ui.row(toolbar);
-        ui.gap(filters, 6);
-        self.filter_gui_btn = ui.button(filters, "GUI Apps", ButtonKind::Primary);
-        self.filter_all_btn = ui.button(filters, "All Packages", ButtonKind::Secondary);
-        self.filter_inst_btn = ui.button(filters, "Installed", ButtonKind::Secondary);
-
-        // Main body: Split view (Packages List on left, Details on right)
         let body = ui.row(root);
         ui.size(body, Length::Fill(1), Length::Fill(1));
-        ui.gap(body, 12);
+        let left = ui.column(body);
+        ui.size(left, Length::Px(290), Length::Fill(1));
+        self.list = ui.list(left, vec![Column::new("Package", Length::Fill(1)), Column::new("Version", Length::Px(130)).right()], true, Vec::new(), 26);
+        let sep = ui.separator(body);
+        ui.size(sep, Length::Px(1), Length::Fill(1));
+        let right = ui.column(body);
+        ui.size(right, Length::Fill(1), Length::Fill(1));
+        ui.padding(right, Insets::new(20, 16, 20, 16));
+        ui.gap(right, 8);
+        self.name = ui.label(right, "", TextRole::Headline);
+        self.version = ui.label(right, "", TextRole::Secondary);
+        self.about = ui.paragraph(right, "", TextRole::Body);
+        ui.width(self.about, Length::Fill(1));
+        self.more = ui.paragraph(right, "", TextRole::Secondary);
+        ui.width(self.more, Length::Fill(1));
+        ui.spacer(right);
+        let row = ui.row(right);
+        ui.gap(row, 8);
+        self.get = ui.button(row, "Install", ButtonKind::Primary);
+        self.open = ui.button(row, "Open", ButtonKind::Secondary);
+        self.drop = ui.button(row, "Remove", ButtonKind::Secondary);
 
-        // Left side: Packages list
-        let left_col = ui.column(body);
-        ui.size(left_col, Length::Fill(3), Length::Fill(1));
-
-        let cols = vec![
-            Column::new("Name", Length::Px(120)),
-            Column::new("Version", Length::Px(70)),
-            Column::new("Type", Length::Px(60)),
-            Column::new("Status", Length::Fill(1)),
-        ];
-        self.package_list = ui.list(left_col, cols, true, Vec::new(), 30);
-
-        // Right side: Package Details Card
-        self.detail_container = ui.container(
-            body,
-            Axis::Column,
-            BoxStyle {
-                bg: Some(c.surface),
-                border: Some(c.hairline),
-                radius: theme.radius.md,
-            },
-        );
-        ui.size(self.detail_container, Length::Fill(2), Length::Fill(1));
-        ui.padding(self.detail_container, Insets::new(16, 16, 16, 16));
-        ui.gap(self.detail_container, 8);
-
-        self.name_label = ui.label(self.detail_container, "Select a package", TextRole::Headline);
-        self.type_badge = ui.label(self.detail_container, "", TextRole::Secondary);
-        self.ver_label = ui.label(self.detail_container, "", TextRole::Caption);
-        ui.separator(self.detail_container);
-
-        self.desc_label = ui.paragraph(self.detail_container, "", TextRole::Body);
-        self.deps_label = ui.label(self.detail_container, "", TextRole::Secondary);
-        self.files_label = ui.paragraph(self.detail_container, "", TextRole::Caption);
-
-        ui.spacer(self.detail_container);
-
-        // Bottom Action buttons in details
-        let action_row = ui.row(self.detail_container);
-        ui.gap(action_row, 8);
-        self.install_btn = ui.button(action_row, "Install", ButtonKind::Primary);
-        self.launch_btn = ui.button(action_row, "Launch", ButtonKind::Secondary);
-        ui.set_visible(self.launch_btn, false);
-
-        self.win = cx.open_window(
-            WindowSpec::new("Tomato App Store", 720, 480),
-            ui,
-        );
-
-        self.reload_catalog(cx);
+        ui.separator(root);
+        let foot = ui.row(root);
+        ui.size(foot, Length::Fill(1), Length::Px(28));
+        ui.padding(foot, Insets::xy(12, 5));
+        self.status = ui.label(foot, "", TextRole::Caption);
+        ui.width(self.status, Length::Fill(1));
+        ui.set_focus(Some(self.search));
+        self.win = cx.open_window(WindowSpec::new("Packages", 740, 460).min_size(600, 320), ui);
+        self.reload(cx);
     }
 
     fn event(&mut self, cx: &mut Ctx, win: WinId, ev: &AppEvent) {
         match ev {
-            AppEvent::Action(Action::Clicked(node)) => {
-                let node = *node;
-                if node == self.filter_gui_btn {
-                    self.filter_mode = 0;
-                    self.apply_filter(cx);
-                } else if node == self.filter_all_btn {
-                    self.filter_mode = 1;
-                    self.apply_filter(cx);
-                } else if node == self.filter_inst_btn {
-                    self.filter_mode = 2;
-                    self.apply_filter(cx);
-                } else if node == self.install_btn {
-                    if let Some(idx) = self.selected_pkg {
-                        if let Some(pkg) = self.packages.get_mut(idx) {
-                            pkg.installed = !pkg.installed;
-                        }
-                        self.apply_filter(cx);
-                    }
-                } else if node == self.launch_btn {
-                    if let Some(idx) = self.selected_pkg {
-                        if let Some(pkg) = self.packages.get(idx) {
-                            let app_id = match pkg.name.as_str() {
-                                "sysmon" => "org.ospab.sysmon",
-                                "hello-gui" => "org.ospab.hello-gui",
-                                "desktop" => "org.ospab.desktop",
-                                _ => "org.ospab.app",
-                            };
-                            cx.platform().launch(app_id, None);
-                        }
-                    }
+            AppEvent::CloseRequested => cx.close_window(win),
+            AppEvent::Action(Action::TextChanged(n)) if *n == self.search => self.fill(cx),
+            AppEvent::Action(Action::Selected(n, i)) if *n == self.tabs => {
+                self.tab = *i;
+                self.fill(cx);
+            }
+            AppEvent::Action(Action::Selected(n, i)) if *n == self.list => {
+                self.current = self.shown.get(*i).map(|&i| self.packages[i].name.clone());
+                self.details(cx);
+            }
+            AppEvent::Action(Action::Clicked(n)) if *n == self.update => {
+                self.tomato(cx, &["update"], "Asking the repository…", "The list is up to date".into());
+            }
+            AppEvent::Action(Action::Clicked(n)) => {
+                let Some(p) = self.selected().cloned() else { return };
+                if *n == self.get {
+                    self.tomato(cx, &["install", &p.name, "-y"], &format!("Installing {}…", p.name), format!("{} is installed", p.name));
+                } else if *n == self.drop {
+                    let msg = format!("{} and its {} files will be removed.", p.name, p.files.len());
+                    self.dialog = Some((cx.confirm(win, "Remove", &msg, "Remove", true), p.name));
+                } else if *n == self.open {
+                    if let Some(f) = p.program() { cx.platform().launch(f, None); }
                 }
             }
-            AppEvent::Action(Action::Selected(id, index)) if *id == self.package_list => {
-                if let Some(&pkg_idx) = self.visible_indices.get(*index) {
-                    self.selected_pkg = Some(pkg_idx);
-                    self.update_list_and_details(cx);
-                }
-            }
-            AppEvent::Action(Action::TextChanged(node)) if *node == self.search_field => {
-                if let Some(ui) = cx.ui(win) {
-                    if let oos_ui::ui::Widget::TextField { text, .. } = &ui.node(self.search_field).widget {
-                        self.search_query = text.clone();
+            AppEvent::Dialog(id, res) => {
+                if let Some((_, name)) = self.dialog.take_if(|d| d.0 == *id) {
+                    if *res == DialogResult::Ok {
+                        self.tomato(cx, &["remove", &name], &format!("Removing {}…", name), format!("{} was removed", name));
                     }
                 }
-                self.apply_filter(cx);
-            }
-            AppEvent::CloseRequested if win == self.win => {
-                cx.close_window(win);
             }
             _ => {}
         }
     }
+
+    fn tick(&mut self, cx: &mut Ctx) {
+        let Some((id, _)) = &self.job else { return };
+        let Some((_, out)) = cx.platform().poll(*id) else { return };
+        let Some((_, done)) = self.job.take() else { return };
+        // tomato reports a failure in words, not with its exit status.
+        let error = out.lines().rev().find(|l| l.contains("tomato: ") && !l.contains("warning"));
+        let msg = match error {
+            Some(l) => last_line(l),
+            None => done,
+        };
+        if let Some(ui) = cx.ui(self.win) { ui.set_text(self.status, &msg); }
+        self.reload(cx);
+    }
+}
+
+/// Checks of the parsers, run by the host preview.
+pub fn self_check() {
+    assert!(older("0.1.0", "0.2.0") && older("0.9", "0.10") && !older("1.0", "1.0.0") && !older("2", "1.9"));
+    assert_eq!(last_line("a\r\x1b[31mtomato: no\x1b[0m\n"), "tomato: no");
+    let p = Package { name: "x".into(), files: vec!["/usr/bin/a".into(), "/usr/bin/b".into()], ..Package::default() };
+    assert_eq!(p.program(), None);
+    let p = Package { name: "c".into(), files: vec!["/usr/share/z".into(), "/usr/bin/b".into()], ..Package::default() };
+    assert_eq!(p.program(), Some("/usr/bin/b"));
 }

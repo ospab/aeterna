@@ -14,5 +14,6 @@ pub mod fd;
 pub mod pipe;
 pub mod proc;
 pub mod stdin;
+pub mod superprogram;
 pub mod tty;
 pub mod selftest;

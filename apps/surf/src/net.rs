@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Network access through the kernel (`liboos::ostp::http_fetch`, syscall 280 op 9).
+//! Network access through the kernel (`liboos::http::http_fetch`, syscall 280 op 9).
 //! The kernel resolves, connects (TLS for https), follows up to 5 redirects and caps the body.
 
 use alloc::format;
@@ -14,7 +14,7 @@ pub struct KernelFetcher;
 
 impl Fetcher for KernelFetcher {
     fn fetch(&mut self, url: &str) -> Result<Response, String> {
-        match liboos::ostp::http_fetch(url, MAX_BODY) {
+        match liboos::http::http_fetch(url, MAX_BODY) {
             Ok(r) => Ok(Response {
                 status: r.status,
                 content_type: r.content_type,

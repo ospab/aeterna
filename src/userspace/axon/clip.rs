@@ -3,7 +3,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 Copyright (c) 2026 ospab
 clip — the host clipboard (VMware; see drivers/gpu/vmclip.rs)
 
-  clip              print the host clipboard text      e.g. ostp sub add $(clip)
+  clip              print the host clipboard text      e.g. curl $(clip)
   clip set <text>   put text on the host clipboard     e.g. clip set "$(hostname)"
   Ctrl+V in the console pastes the clipboard directly.
 */

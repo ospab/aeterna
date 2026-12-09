@@ -16,12 +16,12 @@ use alloc::collections::VecDeque;
 use liboos::println;
 use oos_ui::app::AppHost;
 use oos_ui::session::Session;
-use oos_ui::theme::DARK;
+use oos_ui::theme::DAY;
 
 liboos::entry!(main);
 
 fn main(_args: liboos::Args) -> i32 {
-    let theme = DARK;
+    let theme = DAY;
     let mut text = oos_ui::fonts::default_text_engine();
     let mut session = Session::new(800, 600);
     session.add_app(Box::new(AppHost::new(Box::new(hello_gui::HelloGui::default()), None)), VecDeque::new());

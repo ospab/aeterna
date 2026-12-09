@@ -99,9 +99,12 @@ pub mod console {
     fn hook() -> Option<fn(&str, u32)> { unsafe { super::SCREEN_HOOK } }
 
     pub fn draw_string(s: &str, fg: u32, bg: u32) {
+        if super::to_stream(s, fg) { return; }
         match hook() { Some(h) => h(s, fg), None => fb::draw_string(s, fg, bg) }
     }
     pub fn draw_char(c: char, fg: u32, bg: u32) {
+        let mut b = [0u8; 4];
+        if super::to_stream(c.encode_utf8(&mut b), fg) { return; }
         match hook() {
             Some(h) => { let mut b = [0u8; 4]; h(c.encode_utf8(&mut b), fg) }
             None => fb::draw_char(c, fg, bg),
@@ -120,6 +123,48 @@ pub mod console {
         if hook().is_some() { unsafe { super::HOOK_ROWS } } else { fb::screen_rows() }
     }
 }
+/// Text that a command draws on the console belongs to its stdout: while that is a pipe, a file
+/// or a capture, put it there and return true.
+fn to_stream(s: &str, color: u32) -> bool {
+    if editing() && crate::core::scheduler::current_pid() == 0 { return false; }
+    unsafe {
+        let n = STACK.len();
+        let caught = out_owner(n).is_some_and(|i| matches!(STACK[i].out, Sink::Capture | Sink::Null));
+        if caught { write_out_from(n, s, color); }
+        caught
+    }
+}
+
+// ─── Messages from the background ───────────────────────────────────────────
+//
+// A message that comes while the user types at the prompt (a phone was connected, a background
+// program prints something) must not land in the typed line. It waits here as whole lines; the
+// line editor prints them above the prompt and draws the prompt and the typed text again.
+
+static EDITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static NOTICES: crate::core::sync::IrqSpinLock<String> =
+    crate::core::sync::IrqSpinLock::new("NOTICES", crate::core::sync::rank::DEV, String::new());
+const MAX_NOTICES: usize = 4096;
+
+/// The line editor of the console is waiting for input.
+pub fn editing() -> bool { EDITING.load(core::sync::atomic::Ordering::Relaxed) }
+pub fn set_editing(on: bool) { EDITING.store(on, core::sync::atomic::Ordering::Relaxed); }
+
+/// Show `text` (with its line feeds) above the prompt, at the latest when the running command
+/// has ended.
+pub fn notice(text: &str) {
+    let mut n = NOTICES.lock();
+    if n.len() + text.len() <= MAX_NOTICES { n.push_str(text); }
+}
+
+/// The complete lines that wait.
+pub fn take_notices() -> Option<String> {
+    let mut n = NOTICES.lock();
+    let end = n.rfind('\n')? + 1;
+    let rest = n.split_off(end);
+    Some(core::mem::replace(&mut *n, rest))
+}
+
 /// Set when a command wrote to stderr (used as a default non-zero status).
 static mut ERR_WRITTEN: bool = false;
 /// Explicit status set by the running command.

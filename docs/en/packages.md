@@ -21,10 +21,10 @@ Versions are the ones in `apps/pkg/`. This list does not say what is uploaded to
 
 | Package | Version | Contents |
 |---|---|---|
-| `desktop` | 0.1.2 | the desktop and its applications ([GUI](gui.md)) |
+| `desktop` | 0.2.0 | the desktop and its applications ([GUI](gui.md)) |
 | `surf` | 0.3.0 | web browser ([Surf](surf.md)) |
 | `sysmon` | 0.2.0 | system monitor ([sysmon](sysmon.md)) |
-| `tomato-gui` | 0.1.0 | graphical package store |
+| `tomato-gui` | 0.2.0 | package list and installer, the Packages window of the desktop |
 | `ostp` | 0.2.0 | OSTP client and proxy ([Networking](networking.md)) |
 | `testbox` | 0.2.0 | tests and benchmark ([Testing](dev/testing.md)) |
 | `drv-e1000`, `drv-rtl8139` | 0.1.0 | ring-3 network drivers ([Drivers](dev/drivers.md)) |

@@ -22,7 +22,7 @@ pub mod drv;
 pub mod libc;
 pub mod net;
 pub mod objects;
-pub mod ostp;
+pub mod http;
 pub mod process;
 pub mod screen;
 
@@ -94,8 +94,8 @@ pub enum SyscallNumber {
     /// see docs/en/syscall-abi.md (dispatched from DISPATCH_TABLE).
     HandleClose = 200,
 
-    /// OSTP control: tunnel setup, ping, status, dns, proxy
-    OstpCtl = 280,
+    /// The kernel's HTTP client (core/syscall/http.rs)
+    Http = 280,
 }
 
 /// Syscall result codes
@@ -216,8 +216,8 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (273, |a| audio::audio_queued(a.arg1)),
     (274, |a| audio::audio_close(a.arg1)),
     (275, |a| audio::audio_volume(a.arg1, a.arg2)),
-    // OSTP control (tunnel, status, ping, dns, proxy)
-    (280, |a| ostp::ostp_ctl(a.arg1, a.arg2, a.arg3, a.arg4, a.arg5)),
+    // The kernel's HTTP client
+    (280, |a| http::http(a.arg1, a.arg2)),
     // UDP and TCP sockets for ring 3 (docs/en/syscall-abi.md, "Sockets")
     (340, |a| net::sock_open(a.arg1)),
     (341, |a| net::sock_bind(a.arg1, a.arg2, a.arg3)),
@@ -276,6 +276,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (299, |a| drv::netdrv_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
     // System monitor (docs/en/sysmon.md)
     (300, |a| proc_signal(a.arg1, a.arg2)),
+    (301, |a| screen::superprogram(a.arg1)),
     // Pipes, descriptors, processes (docs/en/syscall-abi.md, "Processes and descriptors")
     (400, |a| process::pipe(a.arg1, a.arg2)),
     (401, |a| process::dup(a.arg1)),
@@ -684,7 +685,10 @@ fn console_write(fd: u64, buf_ptr: u64, len: usize) -> i64 {
         // stdout/stderr goes (screen, pipe or redirect): the shell waits for the program.
         if CONSOLE_STDOUT.load(core::sync::atomic::Ordering::Relaxed) {
             let text = alloc::string::String::from_utf8_lossy(&buf);
-            if fd == 1 {
+            if crate::userspace::plum::io::editing() {
+                // The shell is at its prompt, so this program runs in the background.
+                crate::userspace::plum::io::notice(&text);
+            } else if fd == 1 {
                 crate::userspace::plum::io::out(&text);
             } else {
                 crate::userspace::plum::io::err(&text);

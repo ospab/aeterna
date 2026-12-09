@@ -218,7 +218,7 @@ Implementation: `core/tty.rs`, `core/syscall/kcmd.rs`; wrappers in `user/liboos/
 
 | No. | Call | Arguments → result |
 |---|---|---|
-| 407 | tty_create | fds_out* (three u32) → 0. Needs Framebuf or System. Writes: the slave descriptor (kind Tty), the master read end (what clients wrote), the master write end (what clients read). The caller becomes the console server |
+| 407 | tty_create | fds_out* (three u32) → 0. Needs Framebuf or System. Writes: the slave descriptor (kind Tty), the master read end (what clients wrote), the master write end (what clients read). The caller becomes the console server, unless there is one or the caller is a superprogram |
 | 408 | tty_ctl | fd (a Tty descriptor), op, a, b → value |
 | 409 | kcmd | req*, req_len → exit status of the command. Needs Spawn or System |
 
@@ -326,8 +326,8 @@ needs the Framebuf capability (the shell gives it to every program it starts).
 | 270 | clock_ns | → monotonic nanoseconds since boot |
 | 310 | screen_wait_vblank | → 0 after the start of a vertical blank, -7 if not supported |
 
-screen_acquire: maps the boot framebuffer into the caller (read/write, no-execute, uncached,
-as an MmioRegion mapping) and writes 32 bytes to `info*`: `addr: u64`, `width: u32`,
+screen_acquire: maps the boot framebuffer into the caller (read/write, no-execute,
+write-combining: write whole rows, do not read it back) and writes 32 bytes to `info*`: `addr: u64`, `width: u32`,
 `height: u32`, `pitch: u32` (bytes per line), `bpp: u32`, `red_shift`, `green_shift`,
 `blue_shift` (one byte each), one pad byte. `addr` already includes the offset inside the first
 page. From now on the kernel console keeps its text in the shadow buffer but draws no pixels
@@ -430,6 +430,13 @@ New Resource kind `PCI` (2): list and claim PCI functions. Only the kernel creat
 | 297 | fs_readdir | path*, length, buf*, buf length → bytes; names separated by `\n`, `/` after a directory. Needs FsRead |
 | 298 | klog_write | level, msg*, length (at most 160) → 0; the line goes to the serial log (`[drv] ...`) and to the kernel event log (`dmesg` and `dmesg -e` show it). Needs Serial |
 | 300 | proc_signal | pid, signal. Same effect as the shell's `kill`, for ring-3 processes only. Needs Framebuf or System. 0 = done, -2 = no capability, -1 = kernel thread, pid 0/1 or unknown pid. liboos: `sys::proc_signal` |
+| 301 | superprogram | on (1 or 0) → 0. Needs Framebuf or System; -5 if another superprogram is alive. liboos: `screen::superprogram` |
+
+superprogram: the caller is the session, not a program in it (`core/superprogram.rs`). Ctrl+C is an
+ordinary key for it; neither the kernel nor the shell that waits for it ends it. There is one at a
+time, until it ends or calls `superprogram(0)`. Its children are ordinary programs. `kill` still
+ends it, and so does Ctrl+Alt+Backspace (exit code 137 or 130), so that a hanging one can be left.
+The desktop is a superprogram.
 | 299 | netdrv_ctl | op, a, b, c. Op 0: attach (a device, b notification WRITE, c MemoryRegion that is contiguous DMA memory) the packet ring to the kernel network stack; 1: poll, run the stack's receive path now; 2: detach; 3: status. Ring layout: `net/ext.rs` |
 
 Changed: `mem_create_contig` (243) takes a third argument, `flags` (bit 0: map uncached), and
@@ -494,9 +501,8 @@ loop).
 
 ## Kernel HTTP client (280)
 
-Implementation: `core/syscall/ostp.rs`; wrappers `http_get` and `http_fetch` in
-`user/liboos/src/ostp.rs`. Needs Net or System. The number is historical: it used to control an
-OSTP client inside the kernel. That client is removed.
+Implementation: `core/syscall/http.rs`; wrappers `http_get` and `http_fetch` in
+`user/liboos/src/http.rs`. Needs Net or System. The operation numbers are historical.
 
 | No. | Call | Arguments → result |
 |---|---|---|

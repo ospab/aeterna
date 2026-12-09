@@ -107,7 +107,7 @@ after another. Not yet in either: job control (`fg`), here-documents, arrays.
   `lspci`, `irqstat`, `shutdown`, `reboot`.
 - Disks: `lsblk`, `fdisk -l`, `mkfs`, `mount`, `fsck`, `snap`, `install`.
 - Network: `ip` (`ip a`, `ip link`, `ip r`), `ping`, `nslookup`, `curl`, `traceroute`,
-  `netstat`, `ntpdate`. See [Networking](networking.md); `ostp` is a package.
+  `netstat`, `ntpdate`. See [Networking](networking.md).
 - Apps: `grape` (text editor), `tomato` (packages), `doom`, `soundtest`, `vol`, `clip`.
 - Display: `display` (see below).
 
@@ -156,7 +156,7 @@ stays in the editor until you press Enter.
 ```
 # clip                          print the host clipboard
 # clip set hello                copy text to the host clipboard
-# ostp sub add $(clip)          use the clipboard in a command
+# curl $(clip)                  use the clipboard in a command
 ```
 
 The console also accepts input from the first serial port. In VMware add a serial port using a

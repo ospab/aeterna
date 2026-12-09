@@ -149,8 +149,12 @@ pub fn tty_create(out_ptr: u64) -> i64 {
         drop(d);
         return E::from(e) as i64;
     }
-    CONSOLE_PID.store(scheduler::current_pid(), Ordering::Relaxed);
-    READY.store(false, Ordering::Relaxed);
+    // A terminal window of the desktop does not make the desktop the console server.
+    let (me, console) = (scheduler::current_pid(), console_pid());
+    if !crate::core::superprogram::is(me) && (console == 0 || console == me || !scheduler::task_alive(console)) {
+        CONSOLE_PID.store(me, Ordering::Relaxed);
+        READY.store(false, Ordering::Relaxed);
+    }
     0
 }
 

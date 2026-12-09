@@ -2,9 +2,7 @@
 // Copyright (c) 2026 ospab
 //! Syscall 280: the kernel's HTTP and TLS client for ring 3.
 //!
-//! The number and the operation codes are historical: 280 used to control an OSTP client inside
-//! the kernel (operations 1-5, 7, 8). That client is gone; OSTP is the ring-3 package `ostp` on
-//! the socket calls 340-354. The removed operations return InvalidArgument.
+//! The operation codes are historical (1-5, 7 and 8 are removed and return InvalidArgument).
 //!
 //!   OP 6: http_get(WireHttpExchange) -> bytes_read
 //!   OP 9: http_fetch(WireHttpFetch) -> body bytes; status, type, final URL in WireHttpInfo
@@ -66,7 +64,7 @@ unsafe fn read_val<T: Copy>(src: u64) -> Result<T, E> {
     Ok(val)
 }
 
-pub fn ostp_ctl(op: u64, a1: u64, _a2: u64, _a3: u64, _a4: u64) -> i64 {
+pub fn http(op: u64, a1: u64) -> i64 {
     if !can_net() {
         return E::PermissionDenied as i64;
     }

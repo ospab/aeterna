@@ -19,6 +19,9 @@ pub enum Icon {
     ChevronLeft,
     ChevronRight,
     ChevronDown,
+    /// Arrow with a shaft: the folder above.
+    ArrowUp,
+    Clock,
     Close,
     Minimize,
     Check,
@@ -115,6 +118,13 @@ pub fn draw(c: &mut Canvas, icon: Icon, r: Rect, color: Color) {
         Icon::ChevronLeft => { line(c, (10.0, 3.5), (5.5, 8.0)); line(c, (5.5, 8.0), (10.0, 12.5)); }
         Icon::ChevronRight => { line(c, (6.0, 3.5), (10.5, 8.0)); line(c, (10.5, 8.0), (6.0, 12.5)); }
         Icon::ChevronDown => { line(c, (3.5, 6.0), (8.0, 10.5)); line(c, (8.0, 10.5), (12.5, 6.0)); }
+        Icon::ArrowUp => { line(c, (8.0, 3.0), (8.0, 13.0)); line(c, (4.0, 7.0), (8.0, 3.0)); line(c, (8.0, 3.0), (12.0, 7.0)); }
+        Icon::Clock => {
+            let (cx, cy) = p(8.0, 8.0);
+            c.stroke_circle(cx, cy, 6.5 * s, lw, color);
+            line(c, (8.0, 4.5), (8.0, 8.0));
+            line(c, (8.0, 8.0), (10.5, 9.5));
+        }
         Icon::Close => { line(c, (4.0, 4.0), (12.0, 12.0)); line(c, (12.0, 4.0), (4.0, 12.0)); }
         Icon::Minimize => { line(c, (4.0, 8.0), (12.0, 8.0)); }
         Icon::Check => { line(c, (3.5, 8.5), (6.5, 11.5)); line(c, (6.5, 11.5), (12.5, 4.5)); }

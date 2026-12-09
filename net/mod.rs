@@ -172,18 +172,17 @@ pub fn usb_link_changed() {
         return;
     }
     let s = crate::arch::x86_64::serial::write_str;
-    // A line on the screen only while plum (pid 0) waits for input: a ring-3 program,
-    // such as the desktop, owns the screen otherwise.
+    // Printed by the line editor above its prompt, not into the line the user is typing.
     let show = |msg: &str| {
-        if crate::core::syscall::console_stdout() && crate::core::scheduler::current_pid() == 0 {
-            crate::userspace::plum::io::out(msg);
+        if crate::core::syscall::console_stdout() {
+            crate::userspace::plum::io::notice(msg);
         }
     };
     if !usbnet::link_up() {
         if active_nic() == NIC_USB {
             s("[NET] USB network adapter removed\r\n");
             crate::klog::boot("USB network adapter removed");
-            show("\n[net] USB network adapter removed\n");
+            show("[net] USB network adapter removed\n");
         }
     } else if active_nic() != NIC_NONE && active_nic() != NIC_USB && link_up() {
         s("[NET] USB network adapter found, keeping the current NIC\r\n");
@@ -198,7 +197,7 @@ pub fn usb_link_changed() {
         s("\r\n");
         configure_ip();
         let ip = unsafe { OUR_IP };
-        show(&alloc::format!("\n[net] {}: {}.{}.{}.{}{}\n", usbnet::nic_name(), ip[0], ip[1], ip[2], ip[3],
+        show(&alloc::format!("[net] {}: {}.{}.{}.{}{}\n", usbnet::nic_name(), ip[0], ip[1], ip[2], ip[3],
             if ip[0] == 169 && ip[1] == 254 { " (DHCP failed)" } else { "" }));
         crate::klog::boot("USB network adapter up");
     }

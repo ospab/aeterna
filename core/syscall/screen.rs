@@ -82,7 +82,7 @@ fn map_framebuffer(fb: &crate::arch::x86_64::framebuffer::Framebuffer) -> Result
     let off = phys % PAGE;
     let bytes = fb.pitch * fb.height + off;
     let size = (bytes + PAGE - 1) / PAGE * PAGE;
-    let id = object::kernel_new_mmio(phys - off, size).ok_or(E::NotSupported as i64)?;
+    let id = object::kernel_new_framebuffer(phys - off, size).ok_or(E::NotSupported as i64)?;
     let me = scheduler::current_pid();
     let rights = object::rights::MAP | object::rights::READ | object::rights::WRITE;
     let h = match object::kernel_install(me, id, rights) {
@@ -127,6 +127,20 @@ pub fn screen_flush_rect(xy: u64, wh: u64) -> i64 {
         return E::PermissionDenied as i64;
     }
     crate::drivers::gpu::flush_rect(xy as u32, (xy >> 32) as u32, wh as u32, (wh >> 32) as u32);
+    0
+}
+
+/// 301: the caller becomes the superprogram (1) or an ordinary program again (0).
+pub fn superprogram(on: u64) -> i64 {
+    if !can_screen() {
+        return E::PermissionDenied as i64;
+    }
+    let pid = scheduler::current_pid();
+    if on == 0 {
+        crate::core::superprogram::leave(pid);
+    } else if !crate::core::superprogram::enter(pid) {
+        return E::Busy as i64;
+    }
     0
 }
 
@@ -254,6 +268,12 @@ fn check_interrupt() {
     if me == crate::core::tty::console_pid() {
         return;
     }
+    if crate::core::superprogram::is(me) {
+        if crate::core::superprogram::take_force_end(me) {
+            super::syscall_exit(137);
+        }
+        return;
+    }
     let owner = crate::arch::x86_64::keyboard::raw_owner() == me
         || crate::arch::x86_64::framebuffer::screen_owner() == me;
     if owner && crate::arch::x86_64::keyboard::take_interrupt() {
@@ -279,6 +299,7 @@ pub fn sleep_ms(ms: u64) -> i64 {
 pub fn process_gone(pid: u32) {
     super::audio::process_gone(pid);
     super::net::process_gone(pid);
+    crate::core::superprogram::leave(pid);
     crate::arch::x86_64::keyboard::raw_release(pid);
     crate::arch::x86_64::framebuffer::release_screen(pid);
 }

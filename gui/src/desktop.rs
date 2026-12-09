@@ -1,79 +1,96 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Compositor and window manager for ospab.os (server side of [`crate::proto`]).
+//! The endless desk: compositor and window manager (server side of [`crate::proto`]).
 //!
-//! Windows 11 / KDE Plasma inspired desktop environment with an Endless Spatial Canvas:
-//! - Bottom Taskbar with Start (Aet) menu, search, task view, window tabs with active indicators, system tray & calendar.
-//! - Aero Snap (edge snapping to left/right/maximize with acrylic preview overlay).
-//! - Quick Settings flyout with interactive volume slider and toggles.
-//! - Calendar & Clock flyout with monthly grid.
-//! - Toast notifications system.
-//! - Desktop right-click context menu.
-//! - Endless 2D Canvas with smooth camera lerp, spatial navigation (Aet + Arrows) and minimap radar.
+//! The desk is an unbounded plane. Every window has a place on it and no two windows overlap
+//! (dialogs lie on their parent). The screen is a camera over the plane:
+//!
+//! - at scale 1 the windows are used;
+//! - zoomed out the desk is seen as a whole: windows are picked and moved, not used.
+//!
+//! There is no task bar, no tray and no minimise. What replaces them:
+//!
+//! - *markers*: a label on the screen edge for each window that is out of view, on the side
+//!   where it lies. A click flies there;
+//! - the *prompt*: one text line that lists what can be opened. The session fills it
+//!   ([`Desktop::set_entries`]); the desk only shows it and reports the choice by id;
+//! - the *corner block*: position, scale and clock.
+//!
+//! The desk never decides what an entry means: choices go out as [`ShellAction`] with the id the
+//! session gave, so the list on the screen and the code that runs cannot get out of step.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::canvas::Canvas;
-use crate::color::Color;
+use crate::backdrop::{Backdrop, Background};
+use crate::canvas::{Canvas, Filter};
 use crate::cursor;
 use crate::damage::Damage;
 use crate::event::{CursorShape, Event, Key, Modifiers, MouseButton};
 use crate::geom::{Point, Rect};
 use crate::icons::{self, Icon};
 use crate::math;
-use crate::menu::{MenuItem};
 use crate::proto::{Bus, SharedSurface, ToClient, ToServer, WinId};
-use crate::shadow::{Shadow, ShadowCache};
+use crate::style::{self, Style};
 use crate::surface::Surface;
 use crate::text::TextEngine;
-use crate::theme::Theme;
+use crate::theme::{Theme, ACCENTS, MONO};
 
-pub const TASKBAR_H: i32 = 46;
+/// Positions are shown in this unit; it is also the distance between fine grid lines.
+pub const CELL: i32 = 40;
+/// Every n-th line is a strong one.
+const STRONG: i32 = 5;
+/// Free space kept between windows.
+const GAP: i32 = 40;
+/// Screen margin a filled window leaves for the markers and the corner block.
+const MARGIN_X: i32 = 34;
+const MARGIN_Y: i32 = 32;
+const LABEL_H: i32 = 24;
+const ROW_H: i32 = 28;
+const PROMPT_ROWS: usize = 10;
+const INPUT_H: i32 = 44;
 
-/// Shell status shown in the taskbar tray (provided by the session).
+/// The keys the desk itself handles: what the Keys page of the settings shows.
+pub const KEYS: &[(&str, &str)] = &[
+    ("Æ", "Open the prompt"),
+    ("Æ + arrow", "Go to the next window on that side"),
+    ("Æ + Shift + arrow", "Move the window to that side"),
+    ("Æ + Space", "See the whole desk, and back"),
+    ("Æ + Enter", "Fill the view, or the old size"),
+    ("Æ + Tab", "Go to the window used before"),
+    ("Æ + Home", "Go to the middle of the desk"),
+    ("Æ + Q, Alt + F4", "Close the window"),
+    ("Wheel on the desk", "Zoom (with Æ: anywhere)"),
+    ("Drag the desk", "Look around (middle button: anywhere)"),
+    ("Double click on the desk", "Open something at that place"),
+];
+
+/// What the session reports for the corner block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShellStatus {
     pub clock: String,
-    /// "10.0.2.15", "Offline", ...
-    pub net: String,
-    pub net_up: bool,
-    pub ostp: bool,
-    pub volume: Option<u8>,
 }
 
-#[derive(Clone, Debug)]
-pub struct DockItem {
-    pub name: String,
+/// One line of the prompt. `id` belongs to the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub id: u32,
+    pub label: String,
+    pub hint: String,
     pub icon: Icon,
-    pub running: bool,
 }
 
-/// Actions the shell chrome emits to the system session.
+/// What the desk reports to the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellAction {
-    Launcher(usize),
-    Dock(usize),
-    Status,
+    /// The prompt was opened or its text changed: call [`Desktop::set_entries`].
+    Query,
+    /// The entry with this id was chosen.
+    Open(u32),
+    /// The clock was clicked.
     Clock,
-    Logout,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShellFlyout {
-    None,
-    Start,
-    QuickSettings,
-    Calendar,
-    ContextMenu { x: i32, y: i32 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Grab {
-    Move { id: WinId, dx: i32, dy: i32 },
-    Resize { id: WinId, edges: u8, start: Rect, px: i32, py: i32 },
-    PanCanvas { start_px: i32, start_py: i32, start_cam_x: f32, start_cam_y: f32 },
-    VolumeSlider,
+    /// `Æ` + a key the desk does not use (lower case).
+    Key(char),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,30 +101,42 @@ pub enum Direction {
     Down,
 }
 
-fn arrow_dir(k: Key) -> Option<Direction> {
-    match k {
-        Key::Left => Some(Direction::Left),
-        Key::Right => Some(Direction::Right),
-        Key::Up => Some(Direction::Up),
-        Key::Down => Some(Direction::Down),
-        _ => None,
+impl Direction {
+    fn of(k: Key) -> Option<Direction> {
+        match k {
+            Key::Left => Some(Direction::Left),
+            Key::Right => Some(Direction::Right),
+            Key::Up => Some(Direction::Up),
+            Key::Down => Some(Direction::Down),
+            _ => None,
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Direction::Left => "to the left of",
+            Direction::Right => "to the right of",
+            Direction::Up => "above",
+            Direction::Down => "below",
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SnapSide {
-    Left,
-    Right,
-    Maximize,
-    Restore,
+pub enum Cell {
+    Open,
+    Place,
+    Scale,
+    Clock,
 }
 
-#[derive(Clone, Debug)]
-pub struct Toast {
-    pub title: String,
-    pub body: String,
-    pub icon: Icon,
-    pub expire_at: u64,
+#[derive(Clone, Copy, Debug)]
+enum Grab {
+    /// Window `id` follows the pointer; `wx, wy` is the pointer's offset in it on the desk. It
+    /// starts to move once the pointer has left (px, py); without that it was a click.
+    Move { id: WinId, wx: f32, wy: f32, px: i32, py: i32, moving: bool },
+    Resize { id: WinId, edges: u8, start: Rect, px: i32, py: i32 },
+    Pan { px: i32, py: i32, cx: f32, cy: f32 },
 }
 
 const E_L: u8 = 1;
@@ -121,15 +150,44 @@ pub struct WmWindow {
     pub id: WinId,
     pub title: String,
     pub icon: Icon,
+    /// Place on the desk.
     pub rect: Rect,
     pub min: (i32, i32),
     pub surface: SharedSurface,
-    pub minimized: bool,
+    /// Place and size before it filled the view.
     pub saved: Option<Rect>,
     pub focused: bool,
     pub cursor: CursorShape,
     pub resizable: bool,
-    mapped: bool,
+    pub parent: Option<WinId>,
+}
+
+struct Prompt {
+    /// A question with fixed answers instead of the text line.
+    question: Option<String>,
+    text: String,
+    entries: Vec<Entry>,
+    sel: usize,
+    top: usize,
+    /// Desk point where the next window goes; None = beside the active window.
+    at: Option<Point>,
+    side: Direction,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Marker {
+    id: WinId,
+    rect: Rect,
+    dir: Direction,
+    icon: Icon,
+    title: String,
+    compact: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    Side(Direction),
+    At(Point),
 }
 
 pub struct Desktop {
@@ -137,420 +195,528 @@ pub struct Desktop {
     pub height: i32,
     pub back: Surface,
     pub windows: Vec<WmWindow>,
-    /// Stacking order, last = topmost.
+    /// Order of use, last = most recent. Dialogs come after their parents.
     pub order: Vec<WinId>,
-    shadows: ShadowCache,
     pub cursor: Point,
     pub cursor_shape: CursorShape,
     pub show_cursor: bool,
+    pub mods: Modifiers,
+    pub status: ShellStatus,
+    pub actions: Vec<ShellAction>,
+
     grab: Option<Grab>,
     capture: Option<WinId>,
     hover_win: Option<WinId>,
-    buttons: u8,
-    pub mods: Modifiers,
-
-    // Taskbar and Flyouts
-    pub flyout: ShellFlyout,
-    pub search_input: String,
-    pub snap_preview: Option<Rect>,
-    pub overview_mode: bool,
-    pub toasts: Vec<Toast>,
-    pub launcher_items: Vec<MenuItem>,
-    pub dock: Vec<DockItem>,
-    pub status: ShellStatus,
-    pub actions: Vec<ShellAction>,
-    switcher: Option<usize>,
+    left_down: bool,
     damage: Damage,
-    placed: i32,
 
-    // Endless Spatial Canvas Camera & Zoom
-    pub cam_x: f32,
-    pub cam_y: f32,
-    pub target_cam_x: f32,
-    pub target_cam_y: f32,
-    pub zoom: f32,
-    pub target_zoom: f32,
-    last_click_pos: Point,
-    last_click_win: Option<WinId>,
+    // Camera: the desk point in the middle of the screen, and desk units per pixel (1 / zoom).
+    // Both are animated with the same factor, so a zoom keeps the point under the pointer.
+    cx: f32,
+    cy: f32,
+    inv: f32,
+    to_cx: f32,
+    to_cy: f32,
+    to_inv: f32,
+    last_tick: u64,
 
-    // Aet / Meta Key tap vs hold combo detection
+    prompt: Option<Prompt>,
+    next_place: Option<Place>,
+    held_dir: Option<Direction>,
     aet_down: bool,
     aet_combo: bool,
-    /// Arrow key held right now: a window created meanwhile opens on that side of the focused one.
-    held_dir: Option<Direction>,
+    /// Windows in order of use while `Æ + Tab` is repeated, and the current one.
+    cycle: Option<(Vec<WinId>, usize)>,
+    last_click: Option<(Point, u64)>,
 
-    // Hover detection on Taskbar & Flyouts
-    hover_start: bool,
-    hover_search: bool,
-    hover_overview: bool,
-    hover_taskbar_item: Option<WinId>,
-    hover_dock_item: Option<usize>,
-    hover_tray: bool,
-    hover_clock: bool,
-    hover_peek: bool,
-    start_hover_app: Option<usize>,
-    start_hover_power: bool,
-    quick_hover_tile: Option<usize>,
-    ctx_hover_item: Option<usize>,
+    markers: Vec<Marker>,
+    cells: Vec<(Cell, Rect, String)>,
+    hover_marker: Option<WinId>,
+    hover_cell: Option<Cell>,
+    notice: Option<(String, u64)>,
+
+    style: Style,
+    backdrop: Option<Backdrop>,
+    /// The backdrop must be computed (at the start, for a new style or screen size).
+    backdrop_old: bool,
 }
 
 impl Desktop {
     pub fn new(width: i32, height: i32) -> Desktop {
         let mut d = Desktop {
             width, height, back: Surface::new(width, height), windows: Vec::new(), order: Vec::new(),
-            shadows: ShadowCache::new(), cursor: Point::new(width / 2, height / 2), cursor_shape: CursorShape::Arrow,
-            show_cursor: true, grab: None, capture: None, hover_win: None, buttons: 0, mods: Modifiers::NONE,
-            flyout: ShellFlyout::None, search_input: String::new(), snap_preview: None, overview_mode: false,
-            toasts: Vec::new(), launcher_items: Vec::new(), dock: Vec::new(), status: ShellStatus::default(),
-            actions: Vec::new(), switcher: None, damage: Damage::new(), placed: 0,
-            cam_x: 0.0, cam_y: 0.0, target_cam_x: 0.0, target_cam_y: 0.0,
-            zoom: 1.0, target_zoom: 1.0,
-            last_click_pos: Point::new(0, 0), last_click_win: None,
-            aet_down: false, aet_combo: false, held_dir: None,
-            hover_start: false, hover_search: false, hover_overview: false, hover_taskbar_item: None,
-            hover_dock_item: None,
-            hover_tray: false, hover_clock: false, hover_peek: false, start_hover_app: None,
-            start_hover_power: false, quick_hover_tile: None, ctx_hover_item: None,
+            cursor: Point::new(width / 2, height / 2), cursor_shape: CursorShape::Arrow, show_cursor: true,
+            mods: Modifiers::NONE, status: ShellStatus::default(), actions: Vec::new(),
+            grab: None, capture: None, hover_win: None, left_down: false, damage: Damage::new(),
+            cx: 0.0, cy: 0.0, inv: 1.0, to_cx: 0.0, to_cy: 0.0, to_inv: 1.0, last_tick: 0,
+            prompt: None, next_place: None, held_dir: None, aet_down: false, aet_combo: false, cycle: None, last_click: None,
+            markers: Vec::new(), cells: Vec::new(), hover_marker: None, hover_cell: None, notice: None,
+            style: style::DEFAULT, backdrop: None, backdrop_old: true,
         };
         d.damage.max_rects = 32;
-        d.damage.add(Rect::from_size(width, height));
+        d.invalidate_all();
         d
     }
 
     pub fn screen(&self) -> Rect { Rect::from_size(self.width, self.height) }
     pub fn invalidate_all(&mut self) { self.damage.add(self.screen()); }
 
-    /// Area windows maximize into (full screen above bottom taskbar).
-    pub fn work_area(&self, _theme: &Theme) -> Rect {
-        Rect::new(0, 0, self.width, (self.height - TASKBAR_H).max(0))
+    /// Change the background and the corner block. The colours of windows come with the theme.
+    pub fn set_style(&mut self, s: Style) {
+        self.backdrop_old |= (s.background, s.accent, s.night) != (self.style.background, self.style.accent, self.style.night);
+        self.style = s;
+        self.invalidate_all();
     }
 
-    pub fn taskbar_rect(&self) -> Rect {
-        Rect::new(0, self.height - TASKBAR_H, self.width, TASKBAR_H)
+    /// Size a window gets when it fills the view.
+    pub fn view_size(&self) -> (i32, i32) { (self.width - 2 * MARGIN_X, self.height - 2 * MARGIN_Y) }
+
+    /// The whole desk is shown: windows are picked and moved, not used.
+    pub fn overview(&self) -> bool { self.to_inv > 1.01 }
+
+    fn moving(&self) -> bool { self.cx != self.to_cx || self.cy != self.to_cy || self.inv != self.to_inv }
+
+    // ─── Geometry ──────────────────────────────────────────────────────────────────────────
+
+    fn idx(&self, id: WinId) -> Option<usize> { self.windows.iter().position(|w| w.id == id) }
+    pub fn window(&self, id: WinId) -> Option<&WmWindow> { self.windows.iter().find(|w| w.id == id) }
+    pub fn focused(&self) -> Option<WinId> { self.windows.iter().find(|w| w.focused).map(|w| w.id) }
+
+    /// The window that has a place on the desk: the window itself, or the parent of a dialog.
+    fn owner(&self, id: WinId) -> WinId {
+        let mut id = id;
+        for _ in 0..8 {
+            match self.window(id).and_then(|w| w.parent).filter(|p| self.window(*p).is_some()) { Some(p) => id = p, None => break }
+        }
+        id
     }
 
-    pub fn taskbar_layout(&self, avail: i32, count: usize) -> (i32, bool, usize) {
-        if count == 0 || avail <= 0 { return (0, false, 0); }
-        let per_tab = avail / count as i32;
-        if per_tab >= 80 {
-            (per_tab.min(160), false, count)
-        } else {
-            let icon_w = per_tab.clamp(32, 42);
-            let mut visible = (avail / icon_w) as usize;
-            if visible < count {
-                visible = ((avail - 38) / icon_w).max(1) as usize;
-            }
-            (icon_w, true, visible.min(count))
+    /// Windows with a place of their own, in order of use.
+    fn placed(&self) -> impl DoubleEndedIterator<Item = &WmWindow> {
+        self.order.iter().filter_map(|&id| self.window(id)).filter(|w| self.owner(w.id) == w.id)
+    }
+
+    fn sx(&self, x: i32) -> i32 {
+        if self.inv == 1.0 { x - math::round(self.cx) + self.width / 2 } else { math::round((x as f32 - self.cx) / self.inv) + self.width / 2 }
+    }
+    fn sy(&self, y: i32) -> i32 {
+        if self.inv == 1.0 { y - math::round(self.cy) + self.height / 2 } else { math::round((y as f32 - self.cy) / self.inv) + self.height / 2 }
+    }
+
+    /// Desk rectangle to screen rectangle.
+    fn to_screen(&self, r: Rect) -> Rect {
+        if self.inv == 1.0 { return Rect::new(self.sx(r.x), self.sy(r.y), r.w, r.h); }
+        Rect::from_ltrb(self.sx(r.x), self.sy(r.y), self.sx(r.right()), self.sy(r.bottom()))
+    }
+
+    pub fn window_screen_rect(&self, w: &WmWindow) -> Rect { self.to_screen(w.rect) }
+
+    /// Screen point to desk point.
+    fn to_desk(&self, x: i32, y: i32) -> (f32, f32) {
+        (self.cx + (x - self.width / 2) as f32 * self.inv, self.cy + (y - self.height / 2) as f32 * self.inv)
+    }
+
+    /// Screen area a window can paint to (its frame and label in the overview included).
+    fn extent(r: Rect) -> Rect { Rect::new(r.x - 4, r.y - LABEL_H - 6, r.w.max(220) + 8, r.h + LABEL_H + 12) }
+
+    fn damage_win(&mut self, id: WinId) {
+        if let Some(w) = self.window(id) {
+            let r = Self::extent(self.to_screen(w.rect));
+            self.damage.add(r);
         }
     }
 
-    pub fn start_menu_rect(&self) -> Rect {
-        Rect::new(8, (self.height - TASKBAR_H - 450).max(10), 360, 442)
+    // ─── Camera ────────────────────────────────────────────────────────────────────────────
+
+    /// Advance the camera. `now` in milliseconds.
+    pub fn tick(&mut self, now: u64) {
+        let dt = now.saturating_sub(self.last_tick).min(50) as f32;
+        self.last_tick = now;
+        if self.moving() {
+            let k = 1.0 - libm::expf(-dt / 65.0);
+            self.cx += (self.to_cx - self.cx) * k;
+            self.cy += (self.to_cy - self.cy) * k;
+            self.inv += (self.to_inv - self.inv) * k;
+            let near = |a: f32, b: f32, e: f32| (a - b).abs() < e;
+            if near(self.cx, self.to_cx, 0.6) && near(self.cy, self.to_cy, 0.6) && near(self.inv, self.to_inv, 0.003) {
+                self.cx = self.to_cx;
+                self.cy = self.to_cy;
+                self.inv = self.to_inv;
+            }
+            self.invalidate_all();
+        }
+        if matches!(self.notice, Some((_, until)) if now >= until) {
+            self.notice = None;
+            self.invalidate_all();
+        }
     }
 
-    pub fn quick_settings_rect(&self) -> Rect {
-        Rect::new((self.width - 328).max(10), (self.height - TASKBAR_H - 260).max(10), 318, 250)
+    /// Finish a camera flight at once (screenshots).
+    pub fn jump(&mut self) {
+        self.cx = self.to_cx;
+        self.cy = self.to_cy;
+        self.inv = self.to_inv;
+        self.invalidate_all();
     }
 
-    pub fn calendar_rect(&self) -> Rect {
-        Rect::new((self.width - 280).max(10), (self.height - TASKBAR_H - 280).max(10), 270, 270)
+    fn fly(&mut self, x: f32, y: f32, inv: f32) {
+        self.to_cx = x;
+        self.to_cy = y;
+        self.to_inv = inv;
     }
 
-    pub fn context_menu_rect(&self, x: i32, y: i32) -> Rect {
-        let (w, h) = (200, 190);
-        let rx = x.min(self.width - w - 8).max(8);
-        let ry = y.min(self.height - TASKBAR_H - h - 8).max(8);
-        Rect::new(rx, ry, w, h)
+    /// Show a window at scale 1. One larger than the view is shown from its top left corner.
+    pub fn go_to(&mut self, id: WinId) {
+        let Some(r) = self.window(self.owner(id)).map(|w| w.rect) else { return };
+        let (vw, vh) = self.view_size();
+        let x = if r.w <= vw { r.x + r.w / 2 } else { r.x - MARGIN_X + self.width / 2 };
+        let y = if r.h <= vh { r.y + r.h / 2 } else { r.y - MARGIN_Y + self.height / 2 };
+        self.fly(x as f32, y as f32, 1.0);
     }
 
-    pub fn radar_rect(&self) -> Rect {
-        Rect::new(self.width - 128, self.height - TASKBAR_H - 84, 120, 76)
+    /// The middle of all windows and the scale at which every one is visible.
+    fn whole_desk(&self) -> (f32, f32, f32) {
+        let mut b: Option<Rect> = None;
+        for w in self.placed() { b = Some(b.map_or(w.rect, |b| b.union(&w.rect))); }
+        let Some(b) = b else { return (0.0, 0.0, 2.0) };
+        let (vw, vh) = (self.width - 120, self.height - 160);
+        let inv = (b.w as f32 / vw.max(1) as f32).max(b.h as f32 / vh.max(1) as f32).clamp(1.4, 12.0);
+        (b.x as f32 + b.w as f32 / 2.0, b.y as f32 + b.h as f32 / 2.0, inv)
     }
 
-    /// Change the screen size (display mode switch).
-    pub fn resize_screen(&mut self, w: i32, h: i32, bus: &mut Bus, theme: &Theme) {
+    pub fn toggle_overview(&mut self) {
+        if self.overview() {
+            match self.focused() {
+                Some(f) => self.go_to(f),
+                None => self.fly(self.to_cx, self.to_cy, 1.0),
+            }
+        } else {
+            let (x, y, inv) = self.whole_desk();
+            self.fly(x, y, inv);
+        }
+    }
+
+    /// Zoom so that the desk point under (px, py) stays there.
+    fn zoom_at(&mut self, px: i32, py: i32, factor: f32) {
+        let (wx, wy) = self.to_desk(px, py);
+        let max = (self.whole_desk().2 * 1.5).min(12.0);
+        let mut inv = (self.to_inv * factor).clamp(1.0, max);
+        if inv < 1.06 { inv = 1.0; }
+        let (ox, oy) = ((px - self.width / 2) as f32, (py - self.height / 2) as f32);
+        self.fly(wx - ox * inv, wy - oy * inv, inv);
+    }
+
+    // ─── Places ────────────────────────────────────────────────────────────────────────────
+
+    fn free(&self, r: &Rect, except: WinId) -> bool {
+        !self.placed().any(|w| w.id != except && w.rect.outset(GAP / 2).intersects(r))
+    }
+
+    /// The free place for `r` that is nearest to where it is.
+    fn nearest_free(&self, r: Rect, except: WinId) -> Rect {
+        if self.free(&r, except) { return r; }
+        let mut xs = alloc::vec![r.x];
+        let mut ys = alloc::vec![r.y];
+        for o in self.placed().filter(|w| w.id != except).map(|w| w.rect) {
+            xs.extend([o.right() + GAP, o.x - GAP - r.w]);
+            ys.extend([o.bottom() + GAP, o.y - GAP - r.h]);
+        }
+        let mut best = r;
+        let mut best_d = i64::MAX;
+        for &x in &xs {
+            for &y in &ys {
+                let (dx, dy) = ((x - r.x) as i64, (y - r.y) as i64);
+                let d = dx * dx + dy * dy;
+                let c = Rect::new(x, y, r.w, r.h);
+                if d < best_d && self.free(&c, except) { best = c; best_d = d; }
+            }
+        }
+        best
+    }
+
+    /// Place for a `w` x `h` window beside `a` on side `dir`, past everything in the way.
+    fn beside(&self, a: Rect, w: i32, h: i32, dir: Direction, except: WinId) -> Rect {
+        let next_to = |o: Rect, r: Rect| match dir {
+            Direction::Right => Rect::new(o.right() + GAP, r.y, w, h),
+            Direction::Left => Rect::new(o.x - GAP - w, r.y, w, h),
+            Direction::Down => Rect::new(r.x, o.bottom() + GAP, w, h),
+            Direction::Up => Rect::new(r.x, o.y - GAP - h, w, h),
+        };
+        let mut r = next_to(a, Rect::new(a.x, a.y, w, h));
+        for _ in 0..self.windows.len() + 1 {
+            let hit = self.placed().filter(|o| o.id != except).map(|o| o.rect).find(|o| o.outset(GAP / 2).intersects(&r));
+            match hit { Some(o) => r = next_to(o, r), None => break }
+        }
+        r
+    }
+
+    /// The nearest window on side `dir` of desk rectangle `from`.
+    fn neighbour(&self, from: Rect, except: WinId, dir: Direction) -> Option<WinId> {
+        let c = from.center();
+        self.placed()
+            .filter(|w| w.id != except)
+            .filter_map(|w| {
+                let o = w.rect.center();
+                let (dx, dy) = ((o.x - c.x) as i64, (o.y - c.y) as i64);
+                let (along, across) = match dir {
+                    Direction::Left => (-dx, dy),
+                    Direction::Right => (dx, dy),
+                    Direction::Up => (-dy, dx),
+                    Direction::Down => (dy, dx),
+                };
+                if along <= 0 { None } else { Some((along * along + 3 * across * across, w.id)) }
+            })
+            .min()
+            .map(|(_, id)| id)
+    }
+
+    /// Focus the nearest window in a direction; at scale 1 the camera follows.
+    pub fn navigate(&mut self, dir: Direction, bus: &mut Bus) {
+        let Some(cur) = self.focused().or_else(|| self.order.last().copied()).map(|id| self.owner(id)) else { return };
+        let Some(r) = self.window(cur).map(|w| w.rect) else { return };
+        if let Some(id) = self.neighbour(r, cur, dir) {
+            self.activate(id, bus);
+            if !self.overview() { self.go_to(id); }
+        } else if !self.overview() {
+            self.go_to(cur);
+        }
+    }
+
+    /// Move a window, with the dialogs that lie on it.
+    fn set_place(&mut self, id: WinId, to: Rect) {
+        let Some(i) = self.idx(id) else { return };
+        let (dx, dy) = (to.x - self.windows[i].rect.x, to.y - self.windows[i].rect.y);
+        let with: Vec<WinId> = self.windows.iter().map(|w| w.id).filter(|&w| w == id || self.owner(w) == id).collect();
+        for w in with {
+            self.damage_win(w);
+            if let Some(j) = self.idx(w) { self.windows[j].rect = self.windows[j].rect.offset(dx, dy); }
+            self.damage_win(w);
+        }
+        self.windows[i].rect = to;
+        self.damage_win(id);
+    }
+
+    fn move_focused(&mut self, dir: Direction) {
+        let Some(id) = self.focused().map(|f| self.owner(f)) else { return };
+        let Some(r) = self.window(id).map(|w| w.rect) else { return };
+        let to = match self.neighbour(r, id, dir).and_then(|n| self.window(n)).map(|n| n.rect) {
+            Some(n) => self.beside(n, r.w, r.h, dir, id),
+            None => match dir {
+                Direction::Left => r.offset(-5 * CELL, 0),
+                Direction::Right => r.offset(5 * CELL, 0),
+                Direction::Up => r.offset(0, -5 * CELL),
+                Direction::Down => r.offset(0, 5 * CELL),
+            },
+        };
+        self.set_place(id, to);
+        if !self.overview() { self.go_to(id); }
+    }
+
+    fn configure(&mut self, id: WinId, r: Rect, bus: &mut Bus) {
+        self.set_place(id, r);
+        bus.to_client.push_back(ToClient::Configure { id, w: r.w, h: r.h });
+    }
+
+    /// Give a window the size of the view, or its old size back.
+    pub fn toggle_fill(&mut self, id: WinId, bus: &mut Bus) {
+        let (vw, vh) = self.view_size();
+        let Some(i) = self.idx(id).filter(|&i| self.windows[i].resizable) else { return };
+        let w = &mut self.windows[i];
+        let to = match w.saved.take() {
+            Some(s) => s,
+            None => {
+                w.saved = Some(w.rect);
+                let c = w.rect.center();
+                let (nw, nh) = (vw.max(w.min.0), vh.max(w.min.1));
+                Rect::new(c.x - nw / 2, c.y - nh / 2, nw, nh)
+            }
+        };
+        let to = self.nearest_free(to, id);
+        self.configure(id, to, bus);
+        self.go_to(id);
+    }
+
+    /// Change the screen size.
+    pub fn resize_screen(&mut self, w: i32, h: i32, bus: &mut Bus) {
         self.width = w;
         self.height = h;
         self.back = Surface::new(w, h);
-        let wa = self.work_area(theme);
-        for win in self.windows.iter_mut() {
-            if win.saved.is_some() {
-                win.rect = wa;
-                bus.to_client.push_back(ToClient::Configure { id: win.id, w: win.rect.w, h: win.rect.h });
-            }
+        self.backdrop_old = true;
+        let (vw, vh) = self.view_size();
+        let filled: Vec<(WinId, Rect)> = self.windows.iter().filter(|w| w.saved.is_some()).map(|w| (w.id, w.rect)).collect();
+        for (id, r) in filled {
+            let r = self.nearest_free(Rect::new(r.x, r.y, vw, vh), id);
+            self.configure(id, r, bus);
         }
         self.cursor = Point::new(self.cursor.x.min(w - 1), self.cursor.y.min(h - 1));
         self.invalidate_all();
     }
 
-    fn idx(&self, id: WinId) -> Option<usize> { self.windows.iter().position(|w| w.id == id) }
-    pub fn window(&self, id: WinId) -> Option<&WmWindow> { self.windows.iter().find(|w| w.id == id) }
+    // ─── Focus ─────────────────────────────────────────────────────────────────────────────
 
-    #[inline]
-    pub fn window_screen_rect(&self, w: &WmWindow) -> Rect {
-        if (self.zoom - 1.0).abs() < 0.005 {
-            Rect::new(
-                w.rect.x - math::round(self.cam_x),
-                w.rect.y - math::round(self.cam_y),
-                w.rect.w,
-                w.rect.h,
-            )
-        } else {
-            let scx = self.width as f32 * 0.5;
-            let scy = (self.height - TASKBAR_H) as f32 * 0.5;
-            let cx = self.cam_x + scx;
-            let cy = self.cam_y + scy;
-            let sx = math::round(scx + (w.rect.x as f32 - cx) * self.zoom);
-            let sy = math::round(scy + (w.rect.y as f32 - cy) * self.zoom);
-            let sw = math::round(w.rect.w as f32 * self.zoom).max(48);
-            let sh = math::round(w.rect.h as f32 * self.zoom).max(36);
-            Rect::new(sx, sy, sw, sh)
+    /// Focus a window. If a dialog lies on it, the dialog gets the focus.
+    pub fn activate(&mut self, id: WinId, bus: &mut Bus) {
+        let mut id = id;
+        for _ in 0..8 {
+            match self.windows.iter().rev().find(|w| w.parent == Some(id)) { Some(c) => id = c.id, None => break }
         }
-    }
-
-    fn extent(r: Rect) -> Rect { r.outset(40).offset(0, 12) }
-
-    fn damage_win(&mut self, id: WinId) {
-        if let Some(i) = self.idx(id) {
-            let sr = self.window_screen_rect(&self.windows[i]);
-            self.damage.add(Self::extent(sr));
-        }
-    }
-
-    pub fn center_on_window(&mut self, id: WinId) {
-        if let Some(w) = self.window(id) {
-            let (rx, ry, rw, rh) = (w.rect.x, w.rect.y, w.rect.w, w.rect.h);
-            self.target_cam_x = (rx + rw / 2 - self.width / 2) as f32;
-            self.target_cam_y = (ry + rh / 2 - (self.height - TASKBAR_H) / 2) as f32;
-        }
-    }
-
-    pub fn snap_focused(&mut self, side: SnapSide, bus: &mut Bus, theme: &Theme) {
-        let Some(id) = self.focused() else { return };
-        let Some(i) = self.idx(id) else { return };
-        if !self.windows[i].resizable { return; }
-        let wa = self.work_area(theme);
-        self.damage_win(id);
-        let w = &mut self.windows[i];
-        if w.saved.is_none() {
-            w.saved = Some(w.rect);
-        }
-        let cam_ix = math::round(self.cam_x);
-        let cam_iy = math::round(self.cam_y);
-        match side {
-            SnapSide::Left => w.rect = Rect::new(cam_ix, cam_iy, self.width / 2, wa.h),
-            SnapSide::Right => w.rect = Rect::new(cam_ix + self.width / 2, cam_iy, self.width / 2, wa.h),
-            SnapSide::Maximize => w.rect = Rect::new(cam_ix, cam_iy, wa.w, wa.h),
-            SnapSide::Restore => {
-                if let Some(saved) = w.saved.take() {
-                    w.rect = saved;
-                }
+        if self.idx(id).is_none() { return; }
+        let owner = self.owner(id);
+        self.order.retain(|&o| o != id && o != owner);
+        self.order.push(owner);
+        if owner != id { self.order.push(id); }
+        for i in 0..self.windows.len() {
+            let f = self.windows[i].id == id;
+            if self.windows[i].focused != f {
+                self.windows[i].focused = f;
+                let w = self.windows[i].id;
+                bus.to_client.push_back(ToClient::Focus { id: w, focused: f });
+                self.damage_win(w);
             }
         }
-        let (nw, nh) = (w.rect.w, w.rect.h);
-        bus.to_client.push_back(ToClient::Configure { id, w: nw, h: nh });
-        self.damage_win(id);
-        self.invalidate_all();
     }
 
-    pub fn tick(&mut self, now: u64) {
-        // Camera smooth lerp
-        let dx = self.target_cam_x - self.cam_x;
-        let dy = self.target_cam_y - self.cam_y;
-        if dx.abs() > 0.5 || dy.abs() > 0.5 {
-            let factor = 0.28;
-            self.cam_x += dx * factor;
-            self.cam_y += dy * factor;
-            self.invalidate_all();
-        } else if self.cam_x != self.target_cam_x || self.cam_y != self.target_cam_y {
-            self.cam_x = self.target_cam_x;
-            self.cam_y = self.target_cam_y;
-            self.invalidate_all();
-        }
-
-        // Zoom smooth lerp
-        let dz = self.target_zoom - self.zoom;
-        if dz.abs() > 0.004 {
-            self.zoom += dz * 0.25;
-            self.invalidate_all();
-        } else if self.zoom != self.target_zoom {
-            self.zoom = self.target_zoom;
-            self.invalidate_all();
-        }
-
-        // Expire toast notifications
-        let old_count = self.toasts.len();
-        self.toasts.retain(|t| t.expire_at > now);
-        if self.toasts.len() != old_count {
-            self.invalidate_all();
-        }
-    }
-
-    pub fn toggle_overview(&mut self) {
-        if self.overview_mode || self.target_zoom < 0.85 {
-            self.target_zoom = 1.0;
-            self.overview_mode = false;
-            if let Some(f) = self.focused() {
-                self.center_on_window(f);
-            }
-        } else {
-            self.target_zoom = 0.55;
-            self.overview_mode = true;
-        }
-        self.invalidate_all();
-    }
-
-    pub fn push_toast(&mut self, title: &str, body: &str, icon: Icon, duration_ms: u64, now: u64) {
-        self.toasts.push(Toast {
-            title: title.into(),
-            body: body.into(),
-            icon,
-            expire_at: now + duration_ms,
-        });
-        self.invalidate_all();
-    }
-
-    pub fn navigate_direction(&mut self, dir: Direction, bus: &mut Bus, theme: &Theme) {
-        let Some(cur_id) = self.focused().or_else(|| self.order.last().copied()) else { return };
-        let Some(cur_win) = self.window(cur_id) else { return };
-        let cur_c = cur_win.rect.center();
-
-        let mut best_id: Option<WinId> = None;
-        let mut best_score = i64::MAX;
-
-        for w in &self.windows {
-            if w.id == cur_id || !w.mapped || w.minimized { continue; }
-            let c = w.rect.center();
-            let dx = c.x - cur_c.x;
-            let dy = c.y - cur_c.y;
-
-            let in_dir = match dir {
-                Direction::Left => dx < 0,
-                Direction::Right => dx > 0,
-                Direction::Up => dy < 0,
-                Direction::Down => dy > 0,
-            };
-
-            if !in_dir { continue; }
-
-            let (primary, secondary) = match dir {
-                Direction::Left | Direction::Right => (dx.abs() as i64, dy.abs() as i64),
-                Direction::Up | Direction::Down => (dy.abs() as i64, dx.abs() as i64),
-            };
-
-            let score = primary * primary + secondary * secondary * 3;
-            if score < best_score {
-                best_score = score;
-                best_id = Some(w.id);
-            }
-        }
-
-        if let Some(target_id) = best_id {
-            self.activate(target_id, bus, theme);
-            self.center_on_window(target_id);
-        }
-    }
-
-    /// Where a new `w`x`h` window goes on the endless desk: next to the focused window on side
-    /// `dir`, top or left edges aligned, never overlapping another window (it moves further in
-    /// that direction until there is room). The first window sits in the middle of the view.
-    fn place_new(&self, w: i32, h: i32, dir: Direction) -> Rect {
-        const GAP: i32 = 48;
-        let anchor = self.focused().or_else(|| self.order.last().copied()).and_then(|id| self.window(id)).map(|f| f.rect);
-        let Some(a) = anchor else {
-            let vx = math::round(self.cam_x) + (self.width - w) / 2;
-            let vy = math::round(self.cam_y) + (self.height - TASKBAR_H - h) / 2;
-            return Rect::new(vx, vy.max(math::round(self.cam_y) + 16), w, h);
+    /// `Æ + Tab`: go through the windows in order of last use.
+    fn cycle(&mut self, back: bool, bus: &mut Bus) {
+        let (list, cur) = match self.cycle.take() {
+            Some(c) => c,
+            None => (self.placed().rev().map(|w| w.id).collect(), 0),
         };
-        let mut r = match dir {
-            Direction::Right => Rect::new(a.right() + GAP, a.y, w, h),
-            Direction::Left => Rect::new(a.x - GAP - w, a.y, w, h),
-            Direction::Down => Rect::new(a.x, a.bottom() + GAP, w, h),
-            Direction::Up => Rect::new(a.x, a.y - GAP - h, w, h),
-        };
-        // Step past every window in the way (bounded: the desk has a finite number of windows).
-        for _ in 0..self.windows.len() + 1 {
-            let hit = self.windows.iter().filter(|o| o.mapped).map(|o| o.rect).find(|o| o.outset(GAP / 2).intersects(&r));
-            let Some(o) = hit else { break };
-            r = match dir {
-                Direction::Right => Rect::new(o.right() + GAP, r.y, w, h),
-                Direction::Left => Rect::new(o.x - GAP - w, r.y, w, h),
-                Direction::Down => Rect::new(r.x, o.bottom() + GAP, w, h),
-                Direction::Up => Rect::new(r.x, o.y - GAP - h, w, h),
-            };
+        if list.is_empty() { return; }
+        let n = list.len();
+        let next = if back { (cur + n - 1) % n } else { (cur + 1) % n };
+        // The windows passed on the way do not count as used.
+        self.order.sort_by_key(|id| core::cmp::Reverse(list.iter().position(|l| l == id).unwrap_or(0)));
+        self.activate(list[next], bus);
+        if !self.overview() { self.go_to(list[next]); }
+        self.cycle = Some((list, next));
+    }
+
+    // ─── Prompt ────────────────────────────────────────────────────────────────────────────
+
+    pub fn prompt_open(&self) -> bool { self.prompt.is_some() }
+    pub fn prompt_text(&self) -> &str { self.prompt.as_ref().map_or("", |p| p.text.as_str()) }
+
+    /// Open the prompt. `at`: the desk point where the next window goes.
+    pub fn open_prompt(&mut self, at: Option<Point>) {
+        self.prompt = Some(Prompt { question: None, text: String::new(), entries: Vec::new(), sel: 0, top: 0, at, side: Direction::Right });
+        self.actions.push(ShellAction::Query);
+        self.hover_marker = None;
+        self.hover_cell = None;
+        self.invalidate_all();
+    }
+
+    /// Ask a question; the answer comes as [`ShellAction::Open`]. Esc leaves it unanswered.
+    pub fn ask(&mut self, question: &str, answers: Vec<Entry>) {
+        self.prompt = Some(Prompt { question: Some(question.into()), text: String::new(), entries: answers, sel: 0, top: 0, at: None, side: Direction::Right });
+        self.invalidate_all();
+    }
+
+    /// Nothing will be opened for the last choice: drop the place meant for it.
+    pub fn drop_place(&mut self) { self.next_place = None; }
+
+    pub fn close_prompt(&mut self) {
+        if self.prompt.take().is_some() { self.invalidate_all(); }
+    }
+
+    /// The entries for the current text, best first.
+    pub fn set_entries(&mut self, entries: Vec<Entry>) {
+        let r = self.prompt_rect();
+        if let Some(p) = &mut self.prompt {
+            p.sel = 0;
+            p.top = 0;
+            p.entries = entries;
+            self.damage.add(r);
         }
+    }
+
+    /// Largest area the prompt can take (its height follows the number of entries).
+    fn prompt_rect(&self) -> Rect {
+        let w = 560.min(self.width - 40);
+        let h = INPUT_H + PROMPT_ROWS as i32 * ROW_H + 8 + 30;
+        Rect::new((self.width - w) / 2, (self.height / 6).min((self.height - h).max(0) / 2).max(8), w, h)
+    }
+
+    fn prompt_rows(&self) -> Rect {
+        let r = self.prompt_rect();
+        let n = self.prompt.as_ref().map_or(0, |p| p.entries.len().min(PROMPT_ROWS)) as i32;
+        Rect::new(r.x, r.y + INPUT_H + 4, r.w, n * ROW_H)
+    }
+
+    /// The part of `prompt_rect` in use now.
+    fn prompt_box(&self) -> Rect {
+        let mut r = self.prompt_rect();
+        let footer = if self.prompt.as_ref().is_some_and(|p| p.question.is_some()) { 5 } else { 34 };
+        r.h = self.prompt_rows().bottom() + footer - r.y;
         r
     }
 
-    fn visible(&self, id: WinId) -> bool {
-        self.window(id).map_or(false, |w| w.mapped && !w.minimized)
+    fn prompt_choose(&mut self, i: usize) {
+        let Some(p) = &self.prompt else { return };
+        let Some(e) = p.entries.get(i) else { return };
+        self.next_place = Some(match p.at { Some(a) => Place::At(a), None => Place::Side(p.side) });
+        self.actions.push(ShellAction::Open(e.id));
+        self.close_prompt();
     }
 
-    pub fn focused(&self) -> Option<WinId> { self.windows.iter().find(|w| w.focused).map(|w| w.id) }
-
-    /// Raise, un-minimise and focus a window.
-    pub fn activate(&mut self, id: WinId, bus: &mut Bus, _theme: &Theme) {
-        let Some(i) = self.idx(id) else { return };
-        self.windows[i].minimized = false;
-        let cam_ix = math::round(self.cam_x);
-        let cam_iy = math::round(self.cam_y);
-        for w in self.windows.iter_mut() {
-            let f = w.id == id;
-            if w.focused != f {
-                w.focused = f;
-                bus.to_client.push_back(ToClient::Focus { id: w.id, focused: f });
-                let sr = Rect::new(w.rect.x - cam_ix, w.rect.y - cam_iy, w.rect.w, w.rect.h);
-                self.damage.add(Self::extent(sr));
-            }
-        }
-        self.order.retain(|&o| o != id);
-        self.order.push(id);
-        self.damage_win(id);
-        self.damage_taskbar();
-    }
-
-    fn focus_next(&mut self, bus: &mut Bus, theme: &Theme) {
-        let next = self.order.iter().rev().copied().find(|&o| self.visible(o) && !self.windows[self.idx(o).unwrap()].focused);
-        for w in self.windows.iter_mut() {
-            if w.focused && (w.minimized || Some(w.id) != next) {
-                w.focused = false;
-                bus.to_client.push_back(ToClient::Focus { id: w.id, focused: false });
-            }
-        }
-        if let Some(n) = next { self.activate(n, bus, theme); }
-        self.damage_taskbar();
-    }
-
-    pub fn damage_taskbar(&mut self) {
-        self.damage.add(self.taskbar_rect());
-    }
-
-    pub fn set_dock_running(&mut self, running: &[bool]) {
+    fn prompt_key(&mut self, key: Key, mods: Modifiers, text: Option<char>) {
+        let r = self.prompt_rect();
+        let Some(p) = &mut self.prompt else { return };
+        let n = p.entries.len();
         let mut changed = false;
-        for (d, &r) in self.dock.iter_mut().zip(running.iter()) {
-            if d.running != r { d.running = r; changed = true; }
+        match key {
+            Key::Escape => return self.close_prompt(),
+            Key::Enter => { let i = p.sel; return self.prompt_choose(i); }
+            Key::Left => { p.at = None; p.side = Direction::Left; }
+            Key::Right => { p.at = None; p.side = Direction::Right; }
+            Key::Up if mods.shift => { p.at = None; p.side = Direction::Up; }
+            Key::Down if mods.shift => { p.at = None; p.side = Direction::Down; }
+            Key::Up if n > 0 => p.sel = if p.sel == 0 { n - 1 } else { p.sel - 1 },
+            Key::Down | Key::Tab if n > 0 => p.sel = (p.sel + 1) % n,
+            _ if p.question.is_some() => {}
+            Key::Backspace => changed = p.text.pop().is_some(),
+            Key::Char('u') if mods.ctrl => { changed = !p.text.is_empty(); p.text.clear(); }
+            _ => if let Some(c) = text.filter(|c| !c.is_control()) { p.text.push(c); changed = true; },
         }
-        if changed { self.damage_taskbar(); }
+        if p.sel < p.top { p.top = p.sel; }
+        if p.sel >= p.top + PROMPT_ROWS { p.top = p.sel + 1 - PROMPT_ROWS; }
+        if changed { self.actions.push(ShellAction::Query); }
+        self.damage.add(r);
     }
 
-    pub fn set_status(&mut self, s: ShellStatus, _theme: &Theme) {
-        if s != self.status {
-            self.status = s;
-            self.damage_taskbar();
+    /// Where the next window goes, in words.
+    fn prompt_place(&self, p: &Prompt) -> String {
+        let name = self.placed().next_back().map(|w| short_title(&w.title));
+        match (p.at, name) {
+            (Some(_), _) => "Opens at the place you clicked.".into(),
+            (None, Some(n)) => format!("Opens {} {}. Other side: Left, Right, Shift+Up, Shift+Down.", p.side.words(), n),
+            (None, None) => "Opens in the middle of the desk.".into(),
         }
     }
+
+    /// A line of text at the top of the screen for some seconds.
+    pub fn say(&mut self, msg: &str) {
+        self.notice = Some((msg.into(), self.last_tick + 5000));
+        self.invalidate_all();
+    }
+
+    pub fn set_status(&mut self, s: ShellStatus) { self.status = s; }
+
+    // ─── Input ─────────────────────────────────────────────────────────────────────────────
 
     fn edges_at(&self, i: usize, x: i32, y: i32) -> u8 {
         let w = &self.windows[i];
-        if w.saved.is_some() || !w.resizable { return 0; }
-        let r = self.window_screen_rect(w);
+        if !w.resizable || self.overview() { return 0; }
+        let r = self.to_screen(w.rect);
         if !r.outset(RESIZE_OUT).contains(x, y) || r.inset(RESIZE_IN).contains(x, y) { return 0; }
-        let corner = 14;
+        const CORNER: i32 = 14;
+        let (on_l, on_r) = (x < r.x + RESIZE_IN, x >= r.right() - RESIZE_IN);
+        let (on_t, on_b) = (y < r.y + RESIZE_IN, y >= r.bottom() - RESIZE_IN);
         let mut e = 0;
-        if x < r.x + RESIZE_IN || (x < r.x + corner && (y < r.y + RESIZE_IN || y >= r.bottom() - RESIZE_IN)) { e |= E_L; }
-        if x >= r.right() - RESIZE_IN || (x >= r.right() - corner && (y < r.y + RESIZE_IN || y >= r.bottom() - RESIZE_IN)) { e |= E_R; }
-        if y < r.y + RESIZE_IN || (y < r.y + corner && (x < r.x + RESIZE_IN || x >= r.right() - RESIZE_IN)) { e |= E_T; }
-        if y >= r.bottom() - RESIZE_IN || (y >= r.bottom() - corner && (x < r.x + RESIZE_IN || x >= r.right() - RESIZE_IN)) { e |= E_B; }
+        if on_l || ((on_t || on_b) && x < r.x + CORNER) { e |= E_L; }
+        if on_r || ((on_t || on_b) && x >= r.right() - CORNER) { e |= E_R; }
+        if on_t || ((on_l || on_r) && y < r.y + CORNER) { e |= E_T; }
+        if on_b || ((on_l || on_r) && y >= r.bottom() - CORNER) { e |= E_B; }
         e
     }
 
@@ -563,17 +729,16 @@ impl Desktop {
         }
     }
 
-    fn window_at(&self, x: i32, y: i32, with_border: bool) -> Option<usize> {
-        for &id in self.order.iter().rev() {
-            let i = self.idx(id).unwrap();
+    fn window_at(&self, x: i32, y: i32) -> Option<usize> {
+        let border = if self.overview() { 0 } else { RESIZE_OUT };
+        self.order.iter().rev().filter_map(|&id| self.idx(id)).find(|&i| {
             let w = &self.windows[i];
-            if !w.mapped || w.minimized { continue; }
-            let sr = self.window_screen_rect(w);
-            let r = if with_border && w.saved.is_none() { sr.outset(RESIZE_OUT) } else { sr };
-            if r.contains(x, y) { return Some(i); }
-        }
-        None
+            self.to_screen(w.rect).outset(if w.resizable { border } else { 0 }).contains(x, y)
+        })
     }
+
+    fn marker_at(&self, x: i32, y: i32) -> Option<WinId> { self.markers.iter().find(|m| m.rect.contains(x, y)).map(|m| m.id) }
+    fn cell_at(&self, x: i32, y: i32) -> Option<Cell> { self.cells.iter().find(|c| c.1.contains(x, y)).map(|c| c.0) }
 
     fn set_cursor_shape(&mut self, s: CursorShape) {
         if s != self.cursor_shape {
@@ -583,833 +748,471 @@ impl Desktop {
         }
     }
 
-    fn send_input(&mut self, i: usize, ev: Event, bus: &mut Bus) {
+    fn send(&mut self, i: usize, ev: Event, bus: &mut Bus) {
         let w = &self.windows[i];
-        let sr = self.window_screen_rect(w);
-        let ev = ev.translated(-sr.x, -sr.y);
-        bus.to_client.push_back(ToClient::Input { id: w.id, ev });
+        let r = self.to_screen(w.rect);
+        bus.to_client.push_back(ToClient::Input { id: w.id, ev: ev.translated(-r.x, -r.y) });
     }
 
-    pub fn toggle_flyout(&mut self, target: ShellFlyout) {
-        if self.flyout == target {
-            self.flyout = ShellFlyout::None;
-        } else {
-            self.flyout = target;
-            if target == ShellFlyout::Start {
-                self.search_input.clear();
+    /// Feed a device event (screen coordinates).
+    pub fn handle(&mut self, ev: &Event, bus: &mut Bus, _text: &mut TextEngine, _theme: &Theme) {
+        if let Some((x, y)) = ev.pos() {
+            let p = Point::new(x.clamp(0, self.width - 1), y.clamp(0, self.height - 1));
+            if p != self.cursor {
+                self.damage.add(cursor::bounds(self.cursor_shape, self.cursor.x, self.cursor.y));
+                self.cursor = p;
+                self.damage.add(cursor::bounds(self.cursor_shape, p.x, p.y));
+            }
+        }
+        match *ev {
+            Event::KeyDown { key, mods, text } => { self.mods = mods; self.key_down(key, mods, text, bus); }
+            Event::KeyUp { key, mods } => { self.mods = mods; self.key_up(key, mods, bus); }
+            Event::PointerMove { .. } => self.pointer_move(bus),
+            Event::PointerDown { button, .. } => self.pointer_down(button, bus),
+            Event::PointerUp { button, .. } => self.pointer_up(button, bus),
+            Event::Wheel { dy, .. } => self.wheel(dy, bus),
+            _ => {}
+        }
+    }
+
+    fn key_down(&mut self, key: Key, mods: Modifiers, text: Option<char>, bus: &mut Bus) {
+        if let Some(d) = Direction::of(key) { self.held_dir = Some(d); }
+        if key == Key::Meta {
+            if !self.aet_down { self.aet_down = true; self.aet_combo = false; }
+            return;
+        }
+        if self.aet_down { self.aet_combo = true; }
+
+        if key == Key::F(4) && mods.alt { return self.close_focused(bus); }
+        if key == Key::Tab && (mods.alt || mods.meta) {
+            self.close_prompt();
+            return self.cycle(mods.shift, bus);
+        }
+        if mods.meta {
+            if let Some(d) = Direction::of(key) {
+                self.close_prompt();
+                return if mods.shift { self.move_focused(d) } else { self.navigate(d, bus) };
+            }
+            match key {
+                Key::Char(' ') => { self.close_prompt(); self.toggle_overview(); }
+                Key::Enter => if let Some(f) = self.focused() { let f = self.owner(f); self.toggle_fill(f, bus); },
+                Key::Home => self.fly(0.0, 0.0, 1.0),
+                Key::Char('q') | Key::Char('Q') => self.close_focused(bus),
+                Key::Char(c) => { self.close_prompt(); self.actions.push(ShellAction::Key(c.to_ascii_lowercase())); }
+                _ => {}
+            }
+            return;
+        }
+        if self.prompt.is_some() { return self.prompt_key(key, mods, text); }
+        if self.overview() {
+            match key {
+                Key::Enter | Key::Escape => self.toggle_overview(),
+                _ => if let Some(d) = Direction::of(key) { self.navigate(d, bus); },
+            }
+            return;
+        }
+        self.key_to_window(Event::KeyDown { key, mods, text }, bus);
+    }
+
+    fn key_up(&mut self, key: Key, mods: Modifiers, bus: &mut Bus) {
+        if Direction::of(key).is_some() && Direction::of(key) == self.held_dir { self.held_dir = None; }
+        if key == Key::Meta || key == Key::Alt { self.cycle = None; }
+        if key == Key::Meta {
+            let tap = self.aet_down && !self.aet_combo;
+            self.aet_down = false;
+            if tap {
+                if self.prompt.is_some() { self.close_prompt(); } else { self.open_prompt(None); }
+            }
+            return;
+        }
+        if self.prompt.is_none() { self.key_to_window(Event::KeyUp { key, mods }, bus); }
+    }
+
+    fn key_to_window(&mut self, ev: Event, bus: &mut Bus) {
+        if let Some(id) = self.focused() { bus.to_client.push_back(ToClient::Input { id, ev }); }
+    }
+
+    fn close_focused(&mut self, bus: &mut Bus) {
+        if let Some(id) = self.focused() { bus.to_client.push_back(ToClient::CloseRequested { id }); }
+    }
+
+    fn pointer_move(&mut self, bus: &mut Bus) {
+        let (px, py) = (self.cursor.x, self.cursor.y);
+        if let Some(g) = self.grab { return self.drag(g, px, py, bus); }
+        if let Some(id) = self.capture {
+            if let Some(i) = self.idx(id) { self.send(i, Event::PointerMove { x: px, y: py }, bus); }
+            return;
+        }
+        // The prompt lies above everything.
+        if self.prompt.is_some() {
+            let (rows, r) = (self.prompt_rows(), self.prompt_rect());
+            if let Some(p) = self.prompt.as_mut().filter(|_| rows.contains(px, py)) {
+                let i = p.top + ((py - rows.y) / ROW_H) as usize;
+                if i != p.sel && i < p.entries.len() { p.sel = i; self.damage.add(r); }
+            }
+            return self.set_cursor_shape(CursorShape::Arrow);
+        }
+        let marker = self.marker_at(px, py);
+        let cell = if marker.is_some() { None } else { self.cell_at(px, py) };
+        if cell != self.hover_cell || marker != self.hover_marker {
+            self.hover_cell = cell;
+            self.hover_marker = marker;
+            self.invalidate_all();
+        }
+        let over = if marker.is_some() || cell.is_some() { None } else { self.window_at(px, py) };
+        let over_id = if self.overview() { None } else { over.map(|i| self.windows[i].id) };
+        if over_id != self.hover_win {
+            if let Some(id) = self.hover_win { bus.to_client.push_back(ToClient::Input { id, ev: Event::PointerLeave }); }
+            self.hover_win = over_id;
+        }
+        let shape = match over {
+            _ if marker.is_some() || cell.is_some() => CursorShape::Hand,
+            Some(_) if self.overview() => CursorShape::Hand,
+            Some(i) => match self.edges_at(i, px, py) {
+                0 => {
+                    self.send(i, Event::PointerMove { x: px, y: py }, bus);
+                    self.windows[i].cursor
+                }
+                e => Self::edge_cursor(e),
+            },
+            None => CursorShape::Arrow,
+        };
+        self.set_cursor_shape(shape);
+    }
+
+    fn pointer_down(&mut self, button: MouseButton, bus: &mut Bus) {
+        let (px, py) = (self.cursor.x, self.cursor.y);
+        if button == MouseButton::Left { self.left_down = true; }
+        if self.aet_down { self.aet_combo = true; }
+        if self.prompt.is_some() {
+            let rows = self.prompt_rows();
+            if rows.contains(px, py) {
+                let i = self.prompt.as_ref().map_or(0, |p| p.top) + ((py - rows.y) / ROW_H) as usize;
+                self.prompt_choose(i);
+            } else if !self.prompt_box().contains(px, py) {
+                self.close_prompt();
+            }
+            return;
+        }
+        let pan = Grab::Pan { px, py, cx: self.cx, cy: self.cy };
+        if button == MouseButton::Middle {
+            self.grab = Some(pan);
+            return self.set_cursor_shape(CursorShape::Move);
+        }
+        if button == MouseButton::Left {
+            if let Some(id) = self.marker_at(px, py) {
+                self.activate(id, bus);
+                return self.go_to(id);
+            }
+            if let Some(c) = self.cell_at(px, py) {
+                return match c {
+                    Cell::Open => self.open_prompt(None),
+                    Cell::Scale => self.toggle_overview(),
+                    Cell::Clock => self.actions.push(ShellAction::Clock),
+                    Cell::Place => match self.focused() {
+                        Some(f) => self.go_to(f),
+                        None => self.fly(0.0, 0.0, 1.0),
+                    },
+                };
+            }
+        }
+        match self.window_at(px, py) {
+            Some(i) => {
+                let id = self.windows[i].id;
+                if !self.windows[i].focused { self.activate(id, bus); }
+                // A dialog on the window took the focus: the window itself gets no input.
+                if self.focused() != Some(id) && !self.overview() { return; }
+                let edges = self.edges_at(i, px, py);
+                if button == MouseButton::Left && (self.overview() || self.mods.meta) {
+                    let id = self.owner(id);
+                    self.start_move(id);
+                } else if button == MouseButton::Left && edges != 0 {
+                    self.grab = Some(Grab::Resize { id, edges, start: self.windows[i].rect, px, py });
+                } else if !self.overview() {
+                    self.capture = Some(id);
+                    self.send(i, Event::PointerDown { x: px, y: py, button }, bus);
+                }
+            }
+            None => {
+                let (dx, dy) = self.to_desk(px, py);
+                let at = Point::new(dx as i32, dy as i32);
+                let double = matches!(self.last_click, Some((p, t))
+                    if self.last_tick.saturating_sub(t) < 400 && (p.x - px).abs() < 6 && (p.y - py).abs() < 6);
+                self.last_click = if double { None } else { Some((Point::new(px, py), self.last_tick)) };
+                if button == MouseButton::Right || double { return self.open_prompt(Some(at)); }
+                self.grab = Some(pan);
+                self.set_cursor_shape(CursorShape::Move);
+            }
+        }
+    }
+
+    fn start_move(&mut self, id: WinId) {
+        let (px, py) = (self.cursor.x, self.cursor.y);
+        let (x, y) = self.to_desk(px, py);
+        if let Some(r) = self.window(id).map(|w| w.rect) {
+            self.grab = Some(Grab::Move { id, wx: x - r.x as f32, wy: y - r.y as f32, px, py, moving: false });
+            self.capture = None;
+        }
+    }
+
+    fn pointer_up(&mut self, button: MouseButton, bus: &mut Bus) {
+        let (px, py) = (self.cursor.x, self.cursor.y);
+        if button == MouseButton::Left { self.left_down = false; }
+        match self.grab.take() {
+            Some(Grab::Pan { .. }) => self.set_cursor_shape(CursorShape::Arrow),
+            Some(Grab::Move { id, moving: true, .. }) => if let Some(r) = self.window(id).map(|w| w.rect) {
+                let snap = |v: i32| (v + CELL / 4).div_euclid(CELL / 2) * (CELL / 2);
+                let to = self.nearest_free(Rect::new(snap(r.x), snap(r.y), r.w, r.h), id);
+                self.set_place(id, to);
+            },
+            Some(Grab::Move { id, .. }) => if self.overview() { self.go_to(id) },
+            Some(Grab::Resize { id, .. }) => if let Some(r) = self.window(id).map(|w| w.rect) {
+                let to = self.nearest_free(r, id);
+                self.set_place(id, to);
+            },
+            None => if let Some(i) = self.capture.take().and_then(|id| self.idx(id)) {
+                self.send(i, Event::PointerUp { x: px, y: py, button }, bus);
+            },
+        }
+    }
+
+    fn wheel(&mut self, dy: i32, bus: &mut Bus) {
+        let (px, py) = (self.cursor.x, self.cursor.y);
+        if self.prompt.is_some() {
+            let r = self.prompt_rect();
+            if let Some(p) = &mut self.prompt {
+                let max = p.entries.len().saturating_sub(PROMPT_ROWS);
+                p.top = if dy > 0 { p.top.saturating_sub(3) } else { (p.top + 3).min(max) };
+                p.sel = p.sel.clamp(p.top, p.top + PROMPT_ROWS - 1).min(p.entries.len().saturating_sub(1));
+                self.damage.add(r);
+            }
+            return;
+        }
+        match self.window_at(px, py).filter(|_| !self.mods.meta && !self.overview()) {
+            Some(i) => self.send(i, Event::Wheel { x: px, y: py, dy }, bus),
+            None => {
+                if self.aet_down { self.aet_combo = true; }
+                self.zoom_at(px, py, if dy > 0 { 1.0 / 1.25 } else { 1.25 });
+            }
+        }
+    }
+
+    fn drag(&mut self, g: Grab, px: i32, py: i32, bus: &mut Bus) {
+        match g {
+            Grab::Pan { px: x0, py: y0, cx, cy } => {
+                self.cx = cx - (px - x0) as f32 * self.inv;
+                self.cy = cy - (py - y0) as f32 * self.inv;
+                // A flight in progress ends here: the desk is in the user's hand now.
+                self.to_cx = self.cx;
+                self.to_cy = self.cy;
+                self.to_inv = if self.overview() { self.inv } else { 1.0 };
+                self.invalidate_all();
+            }
+            Grab::Move { id, wx, wy, px: x0, py: y0, moving } => {
+                if !moving && (px - x0).abs() < 5 && (py - y0).abs() < 5 { return; }
+                if !moving { self.grab = Some(Grab::Move { id, wx, wy, px: x0, py: y0, moving: true }); }
+                let (x, y) = self.to_desk(px, py);
+                if let Some(r) = self.window(id).map(|w| w.rect) {
+                    self.set_place(id, Rect::new(math::round(x - wx), math::round(y - wy), r.w, r.h));
+                }
+            }
+            Grab::Resize { id, edges, start, px: x0, py: y0 } => {
+                let Some(i) = self.idx(id) else { return };
+                let (mw, mh) = self.windows[i].min;
+                let (dx, dy) = (px - x0, py - y0);
+                let (mut l, mut t, mut r, mut b) = (start.x, start.y, start.right(), start.bottom());
+                if edges & E_L != 0 { l = (l + dx).min(r - mw); }
+                if edges & E_R != 0 { r = (r + dx).max(l + mw); }
+                if edges & E_T != 0 { t = (t + dy).min(b - mh); }
+                if edges & E_B != 0 { b = (b + dy).max(t + mh); }
+                let to = Rect::from_ltrb(l, t, r, b);
+                if to != self.windows[i].rect {
+                    self.windows[i].saved = None;
+                    self.configure(id, to, bus);
+                }
+            }
+        }
+    }
+
+    // ─── Client requests ───────────────────────────────────────────────────────────────────
+
+    /// Apply client requests.
+    pub fn apply(&mut self, bus: &mut Bus, _theme: &Theme) {
+        while let Some(m) = bus.to_server.pop_front() {
+            match m {
+                ToServer::Create { id, title, icon, size, min, resizable, parent, surface } => {
+                    let (vw, vh) = self.view_size();
+                    let (w, h) = (size.0.min(vw).max(min.0), size.1.min(vh).max(min.1));
+                    let parent = parent.filter(|p| self.window(*p).is_some());
+                    let rect = self.place_new(w, h, parent);
+                    self.windows.push(WmWindow {
+                        id, title, icon, rect, min, surface, saved: None, focused: false,
+                        cursor: CursorShape::Arrow, resizable, parent,
+                    });
+                    self.order.push(id);
+                    if (w, h) != size { bus.to_client.push_back(ToClient::Configure { id, w, h }); }
+                    self.activate(id, bus);
+                    self.invalidate_all();
+                    if parent.is_none() || !self.view_shows(rect) { self.go_to(id); }
+                }
+                ToServer::SetTitle { id, title } => if let Some(i) = self.idx(id) {
+                    self.windows[i].title = title;
+                    if self.overview() { self.damage_win(id); }
+                },
+                ToServer::Damage { id, rects } => if let Some(w) = self.window(id) {
+                    let sr = self.to_screen(w.rect);
+                    if self.inv == 1.0 {
+                        for r in rects { self.damage.add(r.offset(sr.x, sr.y).intersect(&sr)); }
+                    } else {
+                        self.damage.add(sr);
+                    }
+                },
+                ToServer::BeginMove { id } => if self.left_down && self.idx(id).is_some() {
+                    let id = self.owner(id);
+                    self.start_move(id);
+                },
+                ToServer::ToggleFill { id } => self.toggle_fill(id, bus),
+                ToServer::SetCursor { id, shape } => if let Some(i) = self.idx(id) {
+                    self.windows[i].cursor = shape;
+                    if self.hover_win == Some(id) && self.grab.is_none() { self.set_cursor_shape(shape); }
+                },
+                ToServer::Destroy { id } => self.destroy(id, bus),
+                ToServer::Activate { id } => {
+                    self.activate(id, bus);
+                    self.go_to(id);
+                }
+            }
+        }
+    }
+
+    fn view_shows(&self, r: Rect) -> bool { !self.overview() && self.screen().contains_rect(&self.to_screen(r)) }
+
+    fn place_new(&mut self, w: i32, h: i32, parent: Option<WinId>) -> Rect {
+        if let Some(p) = parent.and_then(|p| self.window(p)) {
+            let c = p.rect.center();
+            return Rect::new(c.x - w / 2, (c.y - h / 2).max(p.rect.y + 28), w, h);
+        }
+        match self.next_place.take().unwrap_or(Place::Side(self.held_dir.unwrap_or(Direction::Right))) {
+            Place::At(p) => self.nearest_free(Rect::new(p.x - w / 2, p.y - 14, w, h), 0),
+            Place::Side(dir) => match self.placed().next_back().map(|a| a.rect) {
+                Some(a) => self.beside(a, w, h, dir, 0),
+                None => Rect::new(-w / 2, -h / 2, w, h),
+            },
+        }
+    }
+
+    fn destroy(&mut self, id: WinId, bus: &mut Bus) {
+        let Some(i) = self.idx(id) else { return };
+        let gone = self.windows.remove(i);
+        self.order.retain(|&o| o != id);
+        if self.capture == Some(id) { self.capture = None; }
+        if self.hover_win == Some(id) { self.hover_win = None; }
+        if matches!(self.grab, Some(Grab::Move { id: g, .. } | Grab::Resize { id: g, .. }) if g == id) { self.grab = None; }
+        if gone.focused {
+            // A dialog gives the focus back to its window; a window to the one used before it,
+            // and the camera follows, so the view is never left on an empty place.
+            match gone.parent.filter(|p| self.window(*p).is_some()) {
+                Some(p) => self.activate(p, bus),
+                None => if let Some(n) = self.order.last().copied() {
+                    self.activate(n, bus);
+                    if !self.overview() && gone.parent.is_none() { self.go_to(n); }
+                },
             }
         }
         self.invalidate_all();
     }
 
-    pub fn open_launcher(&mut self, _text: &mut TextEngine, _theme: &Theme) {
-        self.toggle_flyout(ShellFlyout::Start);
+    // ─── Painting ──────────────────────────────────────────────────────────────────────────
+
+    /// Labels on the screen edge for the windows that are out of view.
+    fn layout_markers(&self, text: &mut TextEngine, theme: &Theme) -> Vec<Marker> {
+        if self.overview() || self.inv > 1.2 { return Vec::new(); }
+        let st = theme.text.body;
+        let scr = self.screen();
+        let (hw, hh) = (self.width / 2, self.height / 2);
+        let open = self.cells.iter().find(|c| c.0 == Cell::Open).map_or(0, |c| c.1.right());
+        let block_x = self.cells.iter().filter(|c| c.0 != Cell::Open).map(|c| c.1.x).min().unwrap_or(self.width);
+        let in_view: Vec<Rect> = self.placed().map(|w| self.to_screen(w.rect)).filter(|r| r.intersects(&scr)).collect();
+        let mut out: Vec<Marker> = Vec::new();
+        for w in self.placed() {
+            let r = self.to_screen(w.rect);
+            // A part large enough to see and to click needs no label.
+            let part = r.intersect(&scr);
+            if part.w >= 64 && part.h >= 48 { continue; }
+            let c = r.center();
+            let (dx, dy) = (c.x - hw, c.y - hh);
+            let title = short_title(&w.title);
+            let lw = text.measure(st.font, st.size, &title).min(160) + 34;
+            let sideways = dx.abs() as i64 * self.height as i64 >= dy.abs() as i64 * self.width as i64;
+            let (dir, mut rect) = if sideways {
+                let y = hh as i64 + dy as i64 * hw as i64 / dx.abs().max(1) as i64;
+                let y = (y as i32 - LABEL_H / 2).clamp(MARGIN_Y, (self.height - MARGIN_Y - LABEL_H).max(MARGIN_Y));
+                let dir = if dx < 0 { Direction::Left } else { Direction::Right };
+                (dir, Rect::new(if dx < 0 { 5 } else { self.width - 5 - lw }, y, lw, LABEL_H))
+            } else {
+                let x = hw as i64 + dx as i64 * hh as i64 / dy.abs().max(1) as i64;
+                let (lo, hi) = if dy < 0 { (MARGIN_X, self.width - MARGIN_X) } else { (open + 10, block_x - 10) };
+                let x = (x as i32 - lw / 2).clamp(lo, (hi - lw).max(lo));
+                let dir = if dy < 0 { Direction::Up } else { Direction::Down };
+                (dir, Rect::new(x, if dy < 0 { 4 } else { self.height - 4 - LABEL_H }, lw, LABEL_H))
+            };
+            // Over a window the label shrinks to its icon until the pointer is on it.
+            let compact = sideways && self.hover_marker != Some(w.id) && in_view.iter().any(|v| v.intersects(&rect));
+            if compact {
+                rect = Rect::new(if dx < 0 { 5 } else { self.width - 5 - LABEL_H }, rect.y, LABEL_H, LABEL_H);
+            }
+            out.push(Marker { id: w.id, rect, dir, icon: w.icon, title, compact });
+        }
+        // Two labels on one side never cover each other.
+        let sideways = |d: Direction| matches!(d, Direction::Left | Direction::Right);
+        out.sort_by_key(|m| (m.dir as u8, if sideways(m.dir) { m.rect.y } else { m.rect.x }, m.id));
+        for i in 1..out.len() {
+            if out[i].dir != out[i - 1].dir { continue; }
+            let prev = out[i - 1].rect;
+            let dir = out[i].dir;
+            let r = &mut out[i].rect;
+            if sideways(dir) { r.y = r.y.max(prev.bottom() + 4) } else { r.x = r.x.max(prev.right() + 4) }
+        }
+        out
     }
 
-    fn switch_list(&self) -> Vec<WinId> {
-        self.order.iter().rev().copied().filter(|&id| self.window(id).map_or(false, |w| w.mapped)).collect()
-    }
-
-    fn switcher_rect(&self, n: usize) -> Rect {
-        let item = 104;
-        let w = n as i32 * item + 24;
-        Rect::new((self.width - w) / 2, (self.height - 128) / 2, w, 128)
-    }
-
-    /// Feed a device event (screen coordinates).
-    pub fn handle(&mut self, ev: &Event, bus: &mut Bus, text: &mut TextEngine, theme: &Theme) {
-        if let Some((x, y)) = ev.pos() {
-            let (x, y) = (x.clamp(0, self.width - 1), y.clamp(0, self.height - 1));
-            if x != self.cursor.x || y != self.cursor.y {
-                self.damage.add(cursor::bounds(self.cursor_shape, self.cursor.x, self.cursor.y));
-                self.cursor = Point::new(x, y);
-                self.damage.add(cursor::bounds(self.cursor_shape, x, y));
-            }
+    /// "Open" at the bottom left; position, scale, network and clock at the bottom right.
+    fn layout_cells(&self, text: &mut TextEngine) -> Vec<(Cell, Rect, String)> {
+        let y = self.height - 4 - LABEL_H;
+        let mut width = |s: &str| text.measure(MONO, 12, s) + 20;
+        let grid = |v: f32| math::round(v / CELL as f32);
+        let mut out = alloc::vec![(Cell::Open, Rect::new(5, y, width("Open") + 20, LABEL_H), String::from("Open"))];
+        let texts = [
+            (Cell::Clock, self.status.clock.clone()),
+            (Cell::Scale, if self.style.place { format!("{:>3}%", math::round(100.0 / self.inv)) } else { String::new() }),
+            (Cell::Place, if self.style.place { format!("x{:<4} y{:<4}", grid(self.cx), grid(self.cy)) } else { String::new() }),
+        ];
+        let mut x = self.width - 5;
+        for (c, s) in texts {
+            if s.is_empty() { continue; }
+            let w = width(&s);
+            x -= w;
+            out.push((c, Rect::new(x, y, w, LABEL_H), s));
         }
-        let (px, py) = (self.cursor.x, self.cursor.y);
-        let ev = ev.translated(0, 0);
-        match ev {
-            Event::PointerDown { button: MouseButton::Left, .. } => self.buttons |= 1,
-            Event::PointerUp { button: MouseButton::Left, .. } => self.buttons &= !1,
-            Event::PointerDown { button: MouseButton::Right, .. } => self.buttons |= 2,
-            Event::PointerUp { button: MouseButton::Right, .. } => self.buttons &= !2,
-            _ => {}
-        }
-
-        if let Event::KeyDown { mods, .. } | Event::KeyUp { mods, .. } = ev {
-            self.mods = mods;
-        }
-        // Remember a held arrow for the placement of the next window.
-        match ev {
-            Event::KeyDown { key, .. } => if let Some(d) = arrow_dir(key) { self.held_dir = Some(d); },
-            Event::KeyUp { key, .. } => if arrow_dir(key).is_some() && arrow_dir(key) == self.held_dir { self.held_dir = None; },
-            _ => {}
-        }
-
-        // ── Keyboard shell shortcuts ──────────────────────────────────────────
-        if let Event::KeyDown { key, mods, .. } = ev {
-            // Track Aet/Meta tap vs combo
-            if key == Key::Meta {
-                self.aet_down = true;
-                self.aet_combo = false;
-                return;
-            }
-            if self.aet_down {
-                self.aet_combo = true;
-            }
-
-            // Aet + Digit (1..9): Launch or switch dock item
-            if mods.meta {
-                if let Key::Char(c) = key {
-                    if ('1'..='9').contains(&c) {
-                        let idx = (c as u8 - b'1') as usize;
-                        self.actions.push(ShellAction::Dock(idx));
-                        return;
-                    }
-                }
-            }
-
-            // Aet + Space / Aet + O: Toggle Endless Canvas Overview
-            if mods.meta && (key == Key::Char(' ') || key == Key::Char('o') || key == Key::Char('O')) {
-                self.toggle_overview();
-                return;
-            }
-
-            // Aet + D: Show Desktop / Minimize All
-            if mods.meta && (key == Key::Char('d') || key == Key::Char('D')) {
-                let any_unminimized = self.windows.iter().any(|w| w.mapped && !w.minimized);
-                for w in self.windows.iter_mut() {
-                    if w.mapped {
-                        w.minimized = any_unminimized;
-                    }
-                }
-                if any_unminimized {
-                    for w in self.windows.iter_mut() {
-                        if w.focused {
-                            w.focused = false;
-                            bus.to_client.push_back(ToClient::Focus { id: w.id, focused: false });
-                        }
-                    }
-                } else {
-                    self.focus_next(bus, theme);
-                }
-                self.invalidate_all();
-                return;
-            }
-
-            // Aet + Q / Alt + F4: Close active window
-            if (mods.meta && (key == Key::Char('q') || key == Key::Char('Q'))) || (mods.alt && key == Key::F(4)) {
-                if let Some(f) = self.focused() {
-                    bus.to_client.push_back(ToClient::CloseRequested { id: f });
-                }
-                return;
-            }
-
-            // Aet + S: Open Settings
-            if mods.meta && (key == Key::Char('s') || key == Key::Char('S')) {
-                self.actions.push(ShellAction::Launcher(6));
-                return;
-            }
-
-            // Aet + T: Open Terminal
-            if mods.meta && (key == Key::Char('t') || key == Key::Char('T')) {
-                self.actions.push(ShellAction::Launcher(0));
-                return;
-            }
-
-            // Aet + E: Open Files
-            if mods.meta && (key == Key::Char('e') || key == Key::Char('E')) {
-                self.actions.push(ShellAction::Launcher(1));
-                return;
-            }
-
-            // Aet + B / Aet + W: Open Browser (Surf)
-            if mods.meta && (key == Key::Char('b') || key == Key::Char('B') || key == Key::Char('w') || key == Key::Char('W')) {
-                self.actions.push(ShellAction::Launcher(3));
-                return;
-            }
-
-            // Aet + A: Toggle Quick Settings / Action Center
-            if mods.meta && (key == Key::Char('a') || key == Key::Char('A')) {
-                self.toggle_flyout(ShellFlyout::QuickSettings);
-                return;
-            }
-
-            // Aet + C: Toggle Calendar
-            if mods.meta && (key == Key::Char('c') || key == Key::Char('C')) {
-                self.toggle_flyout(ShellFlyout::Calendar);
-                return;
-            }
-
-            // Aet + Home: Reset canvas camera origin
-            if mods.meta && key == Key::Home {
-                self.target_cam_x = 0.0;
-                self.target_cam_y = 0.0;
-                self.invalidate_all();
-                return;
-            }
-
-            // Aet + Arrow: move to the nearest window in that direction on the endless desk.
-            if mods.meta && !mods.ctrl {
-                if let Some(d) = arrow_dir(key) {
-                    self.navigate_direction(d, bus, theme);
-                    return;
-                }
-            }
-
-            // Aet + Ctrl + Arrow: fit the focused window to the left/right half or the whole view.
-            if mods.meta && mods.ctrl {
-                match key {
-                    Key::Left => { self.snap_focused(SnapSide::Left, bus, theme); return; }
-                    Key::Right => { self.snap_focused(SnapSide::Right, bus, theme); return; }
-                    Key::Up => { self.snap_focused(SnapSide::Maximize, bus, theme); return; }
-                    Key::Down => { self.snap_focused(SnapSide::Restore, bus, theme); return; }
-                    _ => {}
-                }
-            }
-
-            // Overview Mode Spatial Keyboard Navigation
-            if (self.overview_mode || self.zoom < 0.85) && self.flyout == ShellFlyout::None {
-                match key {
-                    Key::Left => { self.navigate_direction(Direction::Left, bus, theme); return; }
-                    Key::Right => { self.navigate_direction(Direction::Right, bus, theme); return; }
-                    Key::Up => { self.navigate_direction(Direction::Up, bus, theme); return; }
-                    Key::Down => { self.navigate_direction(Direction::Down, bus, theme); return; }
-                    Key::Enter | Key::Escape => {
-                        self.toggle_overview();
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-
-            // Alt+Tab / Aet+Tab Window Switcher
-            if key == Key::Tab && (mods.alt || mods.meta) {
-                let list = self.switch_list();
-                if list.is_empty() { return; }
-                let n = list.len();
-                let cur = self.switcher.unwrap_or(0);
-                let next = if self.switcher.is_none() { if n > 1 { 1 } else { 0 } } else if mods.shift { (cur + n - 1) % n } else { (cur + 1) % n };
-                self.switcher = Some(next);
-                self.damage.add(self.switcher_rect(n).outset(40));
-                return;
-            }
-            if self.switcher.is_some() && key == Key::Escape {
-                self.switcher = None;
-                self.invalidate_all();
-                return;
-            }
-
-            // Start Menu search input & keyboard navigation
-            if self.flyout == ShellFlyout::Start {
-                match key {
-                    Key::Up => {
-                        self.start_hover_app = Some(self.start_hover_app.map_or(0, |i| i.saturating_sub(1)));
-                        self.damage.add(self.start_menu_rect());
-                        return;
-                    }
-                    Key::Down => {
-                        self.start_hover_app = Some(self.start_hover_app.map_or(0, |i| (i + 1).min(5)));
-                        self.damage.add(self.start_menu_rect());
-                        return;
-                    }
-                    Key::Char(c) => {
-                        self.search_input.push(c);
-                        self.damage.add(self.start_menu_rect());
-                        return;
-                    }
-                    Key::Backspace => {
-                        self.search_input.pop();
-                        self.damage.add(self.start_menu_rect());
-                        return;
-                    }
-                    Key::Escape => {
-                        self.flyout = ShellFlyout::None;
-                        self.invalidate_all();
-                        return;
-                    }
-                    Key::Enter => {
-                        let idx = self.start_hover_app.unwrap_or(0);
-                        self.actions.push(ShellAction::Launcher(idx));
-                        self.flyout = ShellFlyout::None;
-                        self.invalidate_all();
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if let Event::KeyUp { key, .. } = ev {
-            // Short tap of Aet/Meta without combos opens/closes Start Menu
-            if key == Key::Meta {
-                let was_down = self.aet_down;
-                let had_combo = self.aet_combo;
-                self.aet_down = false;
-                self.aet_combo = false;
-                if was_down && !had_combo {
-                    self.toggle_flyout(ShellFlyout::Start);
-                }
-                return;
-            }
-
-            if key == Key::Alt || (key == Key::Meta && self.switcher.is_some()) {
-                if let Some(sel) = self.switcher.take() {
-                    let list = self.switch_list();
-                    self.damage.add(self.switcher_rect(list.len()).outset(40));
-                    if let Some(&id) = list.get(sel) { self.activate(id, bus, theme); }
-                    return;
-                }
-            }
-        }
-
-        // ── Flyout active click & dismiss handling ───────────────────────────
-        if self.flyout != ShellFlyout::None {
-            if let Event::PointerDown { button: MouseButton::Left, .. } = ev {
-                let sm = self.start_menu_rect();
-                let qs = self.quick_settings_rect();
-                let cal = self.calendar_rect();
-
-                match self.flyout {
-                    ShellFlyout::Start if sm.contains(px, py) => {
-                        // Clicked inside Start Menu
-                        if let Some(app_idx) = self.start_hover_app {
-                            self.actions.push(ShellAction::Launcher(app_idx));
-                            self.flyout = ShellFlyout::None;
-                            self.invalidate_all();
-                        } else if self.start_hover_power {
-                            self.actions.push(ShellAction::Logout);
-                            self.flyout = ShellFlyout::None;
-                            self.invalidate_all();
-                        }
-                        return;
-                    }
-                    ShellFlyout::QuickSettings if qs.contains(px, py) => {
-                        // Quick Settings interaction
-                        let slider_track = Rect::new(qs.x + 36, qs.y + 160, qs.w - 90, 8);
-                        if slider_track.outset(10).contains(px, py) {
-                            let rel = (px - slider_track.x).clamp(0, slider_track.w);
-                            let vol = (rel * 100 / slider_track.w.max(1)) as u8;
-                            self.status.volume = Some(vol);
-                            self.grab = Some(Grab::VolumeSlider);
-                            self.damage.add(qs);
-                            self.actions.push(ShellAction::Status);
-                            return;
-                        }
-                        if let Some(tile) = self.quick_hover_tile {
-                            match tile {
-                                0 => self.status.ostp = !self.status.ostp,
-                                1 => self.actions.push(ShellAction::Status),
-                                2 => self.invalidate_all(),
-                                3 => {}
-                                _ => {}
-                            }
-                            self.damage.add(qs);
-                            return;
-                        }
-                        return;
-                    }
-                    ShellFlyout::Calendar if cal.contains(px, py) => {
-                        return;
-                    }
-                    ShellFlyout::ContextMenu { x, y } => {
-                        let cm = self.context_menu_rect(x, y);
-                        if cm.contains(px, py) {
-                            if let Some(item) = self.ctx_hover_item {
-                                match item {
-                                    0 => self.actions.push(ShellAction::Launcher(0)), // Terminal
-                                    1 => self.actions.push(ShellAction::Launcher(1)), // Files
-                                    2 => { self.overview_mode = !self.overview_mode; self.invalidate_all(); }
-                                    3 => { self.target_cam_x = 0.0; self.target_cam_y = 0.0; }
-                                    4 => self.actions.push(ShellAction::Launcher(3)), // Settings
-                                    _ => {}
-                                }
-                            }
-                            self.flyout = ShellFlyout::None;
-                            self.invalidate_all();
-                            return;
-                        }
-                    }
-                    _ => {}
-                }
-
-                // If clicked outside flyout (and outside taskbar buttons that opened it), close flyout
-                let tb = self.taskbar_rect();
-                if !tb.contains(px, py) {
-                    self.flyout = ShellFlyout::None;
-                    self.invalidate_all();
-                }
-            }
-        }
-
-        // ── Mouse & Pointer Event Handling ───────────────────────────────────
-        match ev {
-            Event::PointerMove { .. } => {
-                if let Some(g) = self.grab {
-                    self.drag_to(g, px, py, bus, theme);
-                    return;
-                }
-                if let Some(id) = self.capture {
-                    if let Some(i) = self.idx(id) { self.send_input(i, Event::PointerMove { x: px, y: py }, bus); }
-                    return;
-                }
-
-                let tb = self.taskbar_rect();
-                let in_taskbar = tb.contains(px, py);
-
-                // Update Taskbar Hover items
-                let old_h_start = self.hover_start;
-                let old_h_search = self.hover_search;
-                let old_h_overview = self.hover_overview;
-                let old_h_tray = self.hover_tray;
-                let old_h_clock = self.hover_clock;
-                let old_h_peek = self.hover_peek;
-                let old_h_item = self.hover_taskbar_item;
-                let old_h_dock = self.hover_dock_item;
-
-                self.hover_start = in_taskbar && Rect::new(6, tb.y + 4, 38, 38).contains(px, py);
-                self.hover_search = in_taskbar && Rect::new(48, tb.y + 4, 36, 38).contains(px, py);
-                self.hover_overview = in_taskbar && Rect::new(88, tb.y + 4, 36, 38).contains(px, py);
-                self.hover_peek = in_taskbar && Rect::new(self.width - 8, tb.y, 8, TASKBAR_H).contains(px, py);
-
-                let cw = text.measure(theme.text.body.font, theme.text.body.size, &self.status.clock) + 20;
-                let clock_r = Rect::new(self.width - 8 - cw - 8, tb.y + 4, cw, 38);
-                self.hover_clock = in_taskbar && clock_r.contains(px, py);
-                let tray_r = Rect::new(clock_r.x - 94, tb.y + 4, 90, 38);
-                self.hover_tray = in_taskbar && tray_r.contains(px, py);
-
-                self.hover_dock_item = None;
-                self.hover_taskbar_item = None;
-
-                let mut dock_end_x = 138;
-                if !self.dock.is_empty() {
-                    let dock_len = self.dock.len() as i32;
-                    let dock_total_w = dock_len * 42;
-                    if in_taskbar && px >= 138 && px < 138 + dock_total_w {
-                        let idx = ((px - 138) / 42) as usize;
-                        if idx < self.dock.len() {
-                            self.hover_dock_item = Some(idx);
-                        }
-                    }
-                    dock_end_x = 138 + dock_total_w + 8;
-                }
-
-                if in_taskbar && px >= dock_end_x && px < tray_r.x - 8 {
-                    let items = self.windows.iter().filter(|w| w.mapped).collect::<Vec<_>>();
-                    let n = items.len();
-                    if n > 0 {
-                        let avail = (tray_r.x - 8 - dock_end_x).max(40);
-                        let (item_w, _, visible_count) = self.taskbar_layout(avail, n);
-                        let rel_x = px - dock_end_x;
-                        let idx = (rel_x / item_w) as usize;
-                        if idx < visible_count && idx < n {
-                            self.hover_taskbar_item = Some(items[idx].id);
-                        }
-                    }
-                }
-
-                if old_h_start != self.hover_start || old_h_search != self.hover_search || old_h_overview != self.hover_overview
-                    || old_h_tray != self.hover_tray || old_h_clock != self.hover_clock || old_h_peek != self.hover_peek
-                    || old_h_item != self.hover_taskbar_item || old_h_dock != self.hover_dock_item {
-                    self.damage_taskbar();
-                }
-
-                // Start Menu hover items
-                if self.flyout == ShellFlyout::Start {
-                    let sm = self.start_menu_rect();
-                    self.start_hover_app = None;
-                    self.start_hover_power = false;
-                    for i in 0..6 {
-                        let r = Rect::new(sm.x + 16, sm.y + 64 + i as i32 * 50, sm.w - 32, 44);
-                        if r.contains(px, py) { self.start_hover_app = Some(i); break; }
-                    }
-                    let pwr_r = Rect::new(sm.right() - 44, sm.bottom() - 44, 34, 34);
-                    self.start_hover_power = pwr_r.contains(px, py);
-                    self.damage.add(sm);
-                }
-
-                // Window under pointer
-                let target = if in_taskbar { None } else { self.window_at(px, py, true) };
-                let tid = target.map(|i| self.windows[i].id);
-                if tid != self.hover_win {
-                    if let Some(o) = self.hover_win { bus.to_client.push_back(ToClient::Input { id: o, ev: Event::PointerLeave }); }
-                    self.hover_win = tid;
-                }
-
-                let shape = match target {
-                    Some(i) => {
-                        let e = self.edges_at(i, px, py);
-                        if e != 0 { Self::edge_cursor(e) } else {
-                            self.send_input(i, Event::PointerMove { x: px, y: py }, bus);
-                            self.windows[i].cursor
-                        }
-                    }
-                    None => CursorShape::Arrow,
-                };
-                self.set_cursor_shape(shape);
-            }
-
-            Event::PointerDown { button, .. } => {
-                if self.aet_down {
-                    self.aet_combo = true;
-                }
-                let tb = self.taskbar_rect();
-
-                // 1. Taskbar interaction
-                if tb.contains(px, py) {
-                    if self.hover_start {
-                        self.toggle_flyout(ShellFlyout::Start);
-                        return;
-                    }
-                    if self.hover_search {
-                        self.flyout = ShellFlyout::Start;
-                        self.invalidate_all();
-                        return;
-                    }
-                    if self.hover_overview {
-                        self.toggle_overview();
-                        return;
-                    }
-                    if self.hover_tray {
-                        self.toggle_flyout(ShellFlyout::QuickSettings);
-                        return;
-                    }
-                    if self.hover_clock {
-                        self.toggle_flyout(ShellFlyout::Calendar);
-                        return;
-                    }
-                    if self.hover_peek {
-                        self.target_cam_x = 0.0;
-                        self.target_cam_y = 0.0;
-                        return;
-                    }
-                    if let Some(i) = self.hover_dock_item {
-                        self.actions.push(ShellAction::Dock(i));
-                        return;
-                    }
-                    if let Some(id) = self.hover_taskbar_item {
-                        if let Some(i) = self.idx(id) {
-                            if self.windows[i].focused && !self.windows[i].minimized {
-                                // Minimize active window
-                                self.windows[i].minimized = true;
-                                self.focus_next(bus, theme);
-                            } else {
-                                // Activate and center camera
-                                self.activate(id, bus, theme);
-                                self.center_on_window(id);
-                            }
-                        }
-                        return;
-                    }
-                    return;
-                }
-
-                // 2. Middle click or Aet + Left Click anywhere pans the canvas
-                if button == MouseButton::Middle || (button == MouseButton::Left && self.mods.meta) {
-                    self.grab = Some(Grab::PanCanvas {
-                        start_px: px,
-                        start_py: py,
-                        start_cam_x: self.cam_x,
-                        start_cam_y: self.cam_y,
-                    });
-                    self.set_cursor_shape(CursorShape::Move);
-                    return;
-                }
-
-                // 3. Right-click on empty desktop -> Context Menu
-                if button == MouseButton::Right && self.window_at(px, py, true).is_none() {
-                    self.flyout = ShellFlyout::ContextMenu { x: px, y: py };
-                    self.invalidate_all();
-                    return;
-                }
-
-                // 4. Click on window
-                if let Some(i) = self.window_at(px, py, true) {
-                    let id = self.windows[i].id;
-                    if self.overview_mode || self.zoom < 0.85 {
-                        self.activate(id, bus, theme);
-                        self.toggle_overview();
-                        return;
-                    }
-                    if !self.windows[i].focused || self.order.last() != Some(&id) { self.activate(id, bus, theme); }
-
-                    let is_double_click = (px - self.last_click_pos.x).abs() < 8
-                        && (py - self.last_click_pos.y).abs() < 8
-                        && self.last_click_win == Some(id);
-
-                    if is_double_click {
-                        self.last_click_win = None;
-                        self.center_on_window(id);
-                    } else {
-                        self.last_click_win = Some(id);
-                    }
-                    self.last_click_pos = Point::new(px, py);
-
-                    let e = self.edges_at(i, px, py);
-                    if e != 0 && button == MouseButton::Left {
-                        self.grab = Some(Grab::Resize { id, edges: e, start: self.windows[i].rect, px, py });
-                    } else {
-                        self.capture = Some(id);
-                        self.send_input(i, Event::PointerDown { x: px, y: py, button }, bus);
-                    }
-                } else {
-                    // Click on empty canvas background
-                    let is_double_click = (px - self.last_click_pos.x).abs() < 8
-                        && (py - self.last_click_pos.y).abs() < 8
-                        && self.last_click_win.is_none();
-
-                    if is_double_click {
-                        if self.overview_mode || self.zoom < 0.85 {
-                            self.toggle_overview();
-                        } else if let Some(f) = self.focused() {
-                            self.center_on_window(f);
-                        } else {
-                            self.target_cam_x = 0.0;
-                            self.target_cam_y = 0.0;
-                        }
-                    } else if button == MouseButton::Left {
-                        self.grab = Some(Grab::PanCanvas {
-                            start_px: px,
-                            start_py: py,
-                            start_cam_x: self.cam_x,
-                            start_cam_y: self.cam_y,
-                        });
-                        self.set_cursor_shape(CursorShape::Move);
-                    }
-                    self.last_click_win = None;
-                    self.last_click_pos = Point::new(px, py);
-                }
-            }
-
-            Event::PointerUp { button, .. } => {
-                // If snapping window on drop
-                if let Some(target) = self.snap_preview.take() {
-                    if let Some(Grab::Move { id, .. }) = self.grab.take() {
-                        if let Some(i) = self.idx(id) {
-                            self.damage_win(id);
-                            let w = &mut self.windows[i];
-                            if w.saved.is_none() { w.saved = Some(w.rect); }
-                            w.rect = target;
-                            bus.to_client.push_back(ToClient::Configure { id, w: target.w, h: target.h });
-                            self.damage_win(id);
-                            self.invalidate_all();
-                            return;
-                        }
-                    }
-                }
-
-                if let Some(Grab::PanCanvas { .. }) = self.grab {
-                    self.grab = None;
-                    self.set_cursor_shape(CursorShape::Arrow);
-                    return;
-                }
-                if let Some(Grab::VolumeSlider) = self.grab {
-                    self.grab = None;
-                    return;
-                }
-                if self.grab.take().is_some() { return; }
-                if let Some(id) = self.capture.take() {
-                    if let Some(i) = self.idx(id) { self.send_input(i, Event::PointerUp { x: px, y: py, button }, bus); }
-                }
-            }
-
-            Event::Wheel { dy, .. } => {
-                let on_win = self.window_at(px, py, false);
-                if self.mods.ctrl || on_win.is_none() {
-                    let step = if dy > 0 { 0.1 } else { -0.1 };
-                    self.target_zoom = (self.target_zoom + step).clamp(0.4, 1.4);
-                    self.overview_mode = self.target_zoom < 0.85;
-                    self.invalidate_all();
-                } else if let Some(i) = on_win {
-                    self.send_input(i, Event::Wheel { x: px, y: py, dy }, bus);
-                }
-            }
-
-            Event::KeyDown { .. } | Event::KeyUp { .. } => {
-                if let Some(f) = self.focused() { bus.to_client.push_back(ToClient::Input { id: f, ev }); }
-            }
-            _ => {}
-        }
-    }
-
-    fn drag_to(&mut self, g: Grab, px: i32, py: i32, bus: &mut Bus, theme: &Theme) {
-        match g {
-            Grab::PanCanvas { start_px, start_py, start_cam_x, start_cam_y } => {
-                let ddx = px - start_px;
-                let ddy = py - start_py;
-                self.cam_x = start_cam_x - ddx as f32;
-                self.cam_y = start_cam_y - ddy as f32;
-                self.target_cam_x = self.cam_x;
-                self.target_cam_y = self.cam_y;
-                self.invalidate_all();
-            }
-            Grab::VolumeSlider => {
-                let qs = self.quick_settings_rect();
-                let slider_track = Rect::new(qs.x + 36, qs.y + 160, qs.w - 90, 8);
-                let rel = (px - slider_track.x).clamp(0, slider_track.w);
-                let vol = (rel * 100 / slider_track.w.max(1)) as u8;
-                self.status.volume = Some(vol);
-                self.damage.add(qs);
-                self.actions.push(ShellAction::Status);
-            }
-            Grab::Move { id, dx, dy } => {
-                let Some(i) = self.idx(id) else { return };
-                let mut r = self.windows[i].rect;
-                let cam_ix = math::round(self.cam_x);
-                let cam_iy = math::round(self.cam_y);
-
-                // Aero Snap Edge detection while dragging
-                let wa = self.work_area(theme);
-                let old_preview = self.snap_preview;
-                if px <= 8 {
-                    self.snap_preview = Some(Rect::new(0, 0, self.width / 2, wa.h));
-                } else if px >= self.width - 8 {
-                    self.snap_preview = Some(Rect::new(self.width / 2, 0, self.width / 2, wa.h));
-                } else if py <= 6 {
-                    self.snap_preview = Some(wa);
-                } else {
-                    self.snap_preview = None;
-                }
-                if old_preview != self.snap_preview {
-                    self.invalidate_all();
-                }
-
-                if let Some(saved) = self.windows[i].saved.take() {
-                    let sr_x = r.x - cam_ix;
-                    let fx = (px - sr_x) * saved.w / r.w.max(1);
-                    r = Rect::new(px + cam_ix - fx, py + cam_iy - dy, saved.w, saved.h);
-                    self.grab = Some(Grab::Move { id, dx: fx, dy });
-                    bus.to_client.push_back(ToClient::Configure { id, w: r.w, h: r.h });
-                } else {
-                    r.x = px + cam_ix - dx;
-                    r.y = py + cam_iy - dy;
-                }
-                if r != self.windows[i].rect {
-                    self.damage_win(id);
-                    self.windows[i].rect = r;
-                    self.damage_win(id);
-                }
-            }
-            Grab::Resize { id, edges, start, px: sx, py: sy } => {
-                let Some(i) = self.idx(id) else { return };
-                let (mw, mh) = self.windows[i].min;
-                let (ddx, ddy) = (px - sx, py - sy);
-                let mut l = start.x;
-                let mut t = start.y;
-                let mut r = start.right();
-                let mut b = start.bottom();
-                if edges & E_L != 0 { l = (start.x + ddx).min(r - mw); }
-                if edges & E_R != 0 { r = (start.right() + ddx).max(l + mw); }
-                if edges & E_T != 0 { t = (start.y + ddy).min(b - mh); }
-                if edges & E_B != 0 { b = (start.bottom() + ddy).max(t + mh); }
-                let nr = Rect::from_ltrb(l, t, r, b);
-                if nr != self.windows[i].rect {
-                    self.damage_win(id);
-                    self.windows[i].rect = nr;
-                    self.damage_win(id);
-                    bus.to_client.push_back(ToClient::Configure { id, w: nr.w, h: nr.h });
-                }
-            }
-        }
-    }
-
-    /// Apply client requests.
-    pub fn apply(&mut self, bus: &mut Bus, theme: &Theme) {
-        while let Some(m) = bus.to_server.pop_front() {
-            match m {
-                ToServer::Create { id, title, icon, size, min, resizable, surface } => {
-                    let wa = self.work_area(theme);
-                    let (w, h) = (size.0.min(wa.w - 20).max(min.0.min(wa.w)), size.1.min(wa.h - 10).max(min.1.min(wa.h)));
-                    let rect = self.place_new(w, h, self.held_dir.unwrap_or(Direction::Right));
-                    let is_initial = self.placed == 0;
-                    self.placed += 1;
-                    self.windows.push(WmWindow {
-                        id, title, icon, rect, min, surface, minimized: false, saved: None,
-                        focused: false, cursor: CursorShape::Arrow, resizable, mapped: true,
-                    });
-                    self.order.push(id);
-                    if (w, h) != size { bus.to_client.push_back(ToClient::Configure { id, w, h }); }
-                    self.activate(id, bus, theme);
-                    if is_initial {
-                        self.cam_x = 0.0;
-                        self.cam_y = 0.0;
-                        self.target_cam_x = 0.0;
-                        self.target_cam_y = 0.0;
-                    } else {
-                        self.center_on_window(id);
-                    }
-                }
-                ToServer::SetTitle { id, title } => {
-                    if let Some(i) = self.idx(id) { self.windows[i].title = title; }
-                    self.damage_taskbar();
-                }
-                ToServer::Damage { id, rects } => {
-                    if let Some(i) = self.idx(id) {
-                        let w = &self.windows[i];
-                        if w.mapped && !w.minimized {
-                            let sr = self.window_screen_rect(w);
-                            for r in rects { self.damage.add(r.offset(sr.x, sr.y).intersect(&sr)); }
-                        }
-                    }
-                }
-                ToServer::BeginMove { id } => {
-                    if self.buttons & 1 != 0 {
-                        if let Some(i) = self.idx(id) {
-                            let sr = self.window_screen_rect(&self.windows[i]);
-                            self.grab = Some(Grab::Move { id, dx: self.cursor.x - sr.x, dy: self.cursor.y - sr.y });
-                            self.capture = None;
-                        }
-                    }
-                }
-                ToServer::Minimize { id } => {
-                    if let Some(i) = self.idx(id) {
-                        self.damage_win(id);
-                        self.windows[i].minimized = true;
-                        self.focus_next(bus, theme);
-                        self.damage_taskbar();
-                    }
-                }
-                ToServer::ToggleMaximize { id } => {
-                    if let Some(i) = self.idx(id).filter(|&i| self.windows[i].resizable) {
-                        self.damage_win(id);
-                        let wa = self.work_area(theme);
-                        let w = &mut self.windows[i];
-                        match w.saved.take() {
-                            Some(s) => w.rect = s,
-                            None => {
-                                w.saved = Some(w.rect);
-                                w.rect = wa;
-                            }
-                        }
-                        let r = w.rect;
-                        bus.to_client.push_back(ToClient::Configure { id, w: r.w, h: r.h });
-                        self.damage_win(id);
-                    }
-                }
-                ToServer::SetCursor { id, shape } => {
-                    if let Some(i) = self.idx(id) {
-                        self.windows[i].cursor = shape;
-                        if self.hover_win == Some(id) && self.grab.is_none() { self.set_cursor_shape(shape); }
-                    }
-                }
-                ToServer::Destroy { id } => {
-                    self.damage_win(id);
-                    let was_focused = self.window(id).map_or(false, |w| w.focused);
-                    self.windows.retain(|w| w.id != id);
-                    self.order.retain(|&o| o != id);
-                    if self.capture == Some(id) { self.capture = None; }
-                    if self.hover_win == Some(id) { self.hover_win = None; }
-                    if matches!(self.grab, Some(Grab::Move { id: g, .. }) | Some(Grab::Resize { id: g, .. }) if g == id) { self.grab = None; }
-                    if was_focused { self.focus_next(bus, theme); }
-                    self.damage_taskbar();
-                }
-                ToServer::Activate { id } => self.activate(id, bus, theme),
-            }
-        }
+        out
     }
 
     /// Composite every damaged area. Returns the changed screen rectangles.
     pub fn render(&mut self, text: &mut TextEngine, theme: &Theme) -> Vec<Rect> {
+        if self.backdrop_old {
+            self.backdrop_old = false;
+            self.backdrop = Backdrop::new(self.style.background, self.width, self.height, &ACCENTS[self.style.accent].colors(self.style.night));
+        }
+        let cells = self.layout_cells(text);
+        if cells != self.cells {
+            for c in self.cells.iter().chain(cells.iter()) { self.damage.add(c.1); }
+            self.cells = cells;
+        }
+        let markers = self.layout_markers(text, theme);
+        if markers != self.markers {
+            for m in self.markers.iter().chain(markers.iter()) { self.damage.add(m.rect); }
+            self.markers = markers;
+        }
         self.damage.clip(self.screen());
         let rects = self.damage.take();
         for r in &rects { self.compose(*r, text, theme); }
@@ -1417,511 +1220,402 @@ impl Desktop {
     }
 
     fn compose(&mut self, r: Rect, text: &mut TextEngine, theme: &Theme) {
-        let col = theme.color;
         let mut back = core::mem::replace(&mut self.back, Surface::new(0, 0));
         {
+            if let Some(b) = &self.backdrop { b.paint(&mut back, r, self.cx, self.cy); }
             let mut c = Canvas::new(back.view_mut());
             c.set_clip(r);
-            c.clear_rect(r, col.bg0.premul());
-
-            // 1. Procedural spatial dot-grid on the canvas with camera parallax
-            let grid_spacing = 40;
-            let dot_color = Color::hex(0x20232A);
-            let cam_ix = math::round(self.cam_x);
-            let cam_iy = math::round(self.cam_y);
-            let start_x = ((-cam_ix) % grid_spacing + grid_spacing) % grid_spacing;
-            let start_y = ((-cam_iy) % grid_spacing + grid_spacing) % grid_spacing;
-            let mut gx = start_x;
-            while gx < self.width {
-                let mut gy = start_y;
-                while gy < self.height {
-                    let dot_rect = Rect::new(gx, gy, 2, 2);
-                    if r.intersects(&dot_rect) {
-                        c.fill_rect(dot_rect, dot_color);
-                    }
-                    gy += grid_spacing;
-                }
-                gx += grid_spacing;
-            }
-
-            // 2. Aero Snap Preview Box (Translucent glowing acrylic overlay)
-            if let Some(snap) = self.snap_preview {
-                if snap.intersects(&r) {
-                    c.fill_round_rect(snap, 8, col.accent.with_alpha(40));
-                    c.stroke_round_rect(snap, 8, 2, col.accent.with_alpha(200));
-                }
-            }
-
-            // 3. Render Windows in world coordinates translated by camera
-            let rad = theme.radius.window;
+            if self.backdrop.is_none() { c.clear_rect(r, theme.color.mat.premul()); }
+            if self.style.background == Background::Grid { self.paint_grid(&mut c, r, text, theme); }
+            if self.windows.is_empty() && self.prompt.is_none() { self.paint_empty(&mut c, text, theme); }
             for &id in &self.order {
-                let Some(w) = self.windows.iter().find(|w| w.id == id) else { continue };
-                let sr = self.window_screen_rect(w);
-                if !w.mapped || w.minimized || !Self::extent(sr).intersects(&r) { continue; }
-                let occ = Some(sr.inset(rad));
-                let (ambient, key) = if w.focused {
-                    (Shadow { dx: 0, dy: 14, blur: 30, spread: -2, color: Color::black_a(160) },
-                     Shadow { dx: 0, dy: 2, blur: 5, spread: 0, color: Color::black_a(120) })
-                } else {
-                    (Shadow { dx: 0, dy: 8, blur: 20, spread: -4, color: Color::black_a(120) },
-                     Shadow { dx: 0, dy: 1, blur: 3, spread: 0, color: Color::black_a(100) })
-                };
-                if w.saved.is_none() {
-                    self.shadows.draw(&mut c, sr, rad, &ambient, occ);
-                    self.shadows.draw(&mut c, sr, rad, &key, occ);
-                }
-                let s = w.surface.borrow();
-                let v = s.view();
-                let src = Rect::new(0, 0, sr.w.min(v.width), sr.h.min(v.height));
-                c.blit(&v, src, sr.x, sr.y);
+                let Some(w) = self.window(id) else { continue };
+                let sr = self.to_screen(w.rect);
+                if Self::extent(sr).intersects(&r) { self.paint_window(&mut c, text, theme, w, sr); }
             }
-
-            // 4. Render Spatial Radar (Minimap) if multiple windows exist
-            if self.windows.len() > 1 && self.radar_rect().outset(12).intersects(&r) {
-                self.paint_radar(&mut c, theme);
+            for m in &self.markers {
+                if m.rect.intersects(&r) { self.paint_marker(&mut c, text, theme, m); }
             }
-
-            // 5. Render Windows 11 / KDE Plasma Taskbar at bottom
-            let tb = self.taskbar_rect();
-            if tb.intersects(&r) {
-                self.paint_taskbar(&mut c, text, theme);
+            self.paint_cells(&mut c, text, theme);
+            if let Some((msg, _)) = &self.notice {
+                let st = theme.text.body;
+                let w = text.measure(st.font, st.size, msg) + 28;
+                let b = Rect::new((self.width - w) / 2, MARGIN_Y + 4, w, 30);
+                c.fill_rect(b, theme.color.mark);
+                let lh = text.metrics(st.font, st.size).height;
+                text.draw(&mut c, b.x + 14, b.y + (b.h - lh) / 2, st.font, st.size, theme.color.mark_ink, msg);
             }
-
-            // 6. Render Active Flyouts
-            match self.flyout {
-                ShellFlyout::Start => {
-                    let sm = self.start_menu_rect();
-                    if sm.outset(20).intersects(&r) { self.paint_start_menu(&mut c, text, theme); }
-                }
-                ShellFlyout::QuickSettings => {
-                    let qs = self.quick_settings_rect();
-                    if qs.outset(20).intersects(&r) { self.paint_quick_settings(&mut c, text, theme); }
-                }
-                ShellFlyout::Calendar => {
-                    let cal = self.calendar_rect();
-                    if cal.outset(20).intersects(&r) { self.paint_calendar(&mut c, text, theme); }
-                }
-                ShellFlyout::ContextMenu { x, y } => {
-                    let cm = self.context_menu_rect(x, y);
-                    if cm.outset(20).intersects(&r) { self.paint_context_menu(&mut c, text, theme, x, y); }
-                }
-                ShellFlyout::None => {}
+            if let Some(p) = &self.prompt {
+                if self.prompt_rect().intersects(&r) { self.paint_prompt(&mut c, text, theme, p); }
             }
-
-            // 7. Alt+Tab Switcher
-            if let Some(sel) = self.switcher {
-                self.paint_switcher(&mut c, text, theme, sel);
-            }
-
-            // 8. Cursor
-            if self.show_cursor {
-                cursor::draw(&mut c, self.cursor_shape, self.cursor.x, self.cursor.y);
-            }
+            if self.show_cursor { cursor::draw(&mut c, self.cursor_shape, self.cursor.x, self.cursor.y); }
         }
         self.back = back;
     }
 
-    fn paint_radar(&mut self, c: &mut Canvas, theme: &Theme) {
-        let rd = self.radar_rect();
-        let col = theme.color;
-        self.shadows.draw(c, rd, 8, &Shadow { dx: 0, dy: 4, blur: 12, spread: 0, color: Color::black_a(140) }, Some(rd.inset(8)));
-        c.fill_round_rect(rd, 8, Color::hex(0x101216).with_alpha(220));
-        c.stroke_round_rect(rd, 8, 1, col.hairline);
-
-        let cam_ix = math::round(self.cam_x);
-        let cam_iy = math::round(self.cam_y);
-        let mut min_x = cam_ix;
-        let mut min_y = cam_iy;
-        let mut max_x = cam_ix + self.width;
-        let mut max_y = cam_iy + self.height;
-
-        for w in &self.windows {
-            if !w.mapped || w.minimized { continue; }
-            min_x = min_x.min(w.rect.x);
-            min_y = min_y.min(w.rect.y);
-            max_x = max_x.max(w.rect.right());
-            max_y = max_y.max(w.rect.bottom());
-        }
-
-        let world_w = (max_x - min_x).max(self.width);
-        let world_h = (max_y - min_y).max(self.height);
-
-        let pad = 8;
-        let inner_w = rd.w - 2 * pad;
-        let inner_h = rd.h - 2 * pad;
-
-        let scale_x = inner_w as f32 / world_w as f32;
-        let scale_y = inner_h as f32 / world_h as f32;
-        let scale = scale_x.min(scale_y);
-
-        let map_x = |wx: i32| -> i32 { rd.x + pad + ((wx - min_x) as f32 * scale) as i32 };
-        let map_y = |wy: i32| -> i32 { rd.y + pad + ((wy - min_y) as f32 * scale) as i32 };
-
-        for w in &self.windows {
-            if !w.mapped || w.minimized { continue; }
-            let x = map_x(w.rect.x);
-            let y = map_y(w.rect.y);
-            let ww = ((w.rect.w as f32 * scale) as i32).max(4);
-            let wh = ((w.rect.h as f32 * scale) as i32).max(4);
-            let r = Rect::new(x, y, ww, wh);
-            if w.focused {
-                c.fill_round_rect(r, 2, col.accent.with_alpha(200));
-            } else {
-                c.fill_round_rect(r, 2, Color::hex(0x404552).with_alpha(180));
-            }
-        }
-
-        let vx = map_x(cam_ix);
-        let vy = map_y(cam_iy);
-        let vw = ((self.width as f32 * scale) as i32).max(6);
-        let vh = ((self.height as f32 * scale) as i32).max(6);
-        let cam_rect = Rect::new(vx, vy, vw, vh);
-        c.stroke_round_rect(cam_rect, 2, 1, col.accent_text);
+    fn paint_empty(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme) {
+        let (col, st) = (&theme.color, theme.text.body);
+        let s = "Press Æ (the Windows key) or double-click anywhere to open something.";
+        let (w, lh) = (text.measure(st.font, st.size, s), text.metrics(st.font, st.size).height);
+        let b = Rect::new((self.width - w) / 2 - 16, (self.height - 36) / 2, w + 32, 36);
+        c.fill_rect(b, col.bg1);
+        text.draw(c, b.x + 16, b.y + (b.h - lh) / 2, st.font, st.size, col.text, s);
     }
 
-    /// Renders the Windows 11 / KDE Plasma unified bottom taskbar.
-    fn paint_taskbar(&mut self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme) {
+    fn paint_grid(&self, c: &mut Canvas, r: Rect, text: &mut TextEngine, theme: &Theme) {
         let col = &theme.color;
-        let tb = self.taskbar_rect();
-        c.fill_rect(tb, Color::hex(0x101216));
-        c.hline(0, self.width, tb.y, col.hairline);
-
-        // 1. Start Button (Aet Æ button)
-        let start_r = Rect::new(6, tb.y + 4, 38, 38);
-        if self.hover_start || self.flyout == ShellFlyout::Start {
-            c.fill_round_rect(start_r, 6, Color::white_a(24));
+        // Further out only every fifth, then every twenty-fifth line is drawn.
+        let mut step = 1;
+        while ((CELL * step) as f32) / self.inv < 9.0 { step *= STRONG; }
+        let (x0, y0) = self.to_desk(r.x - 1, r.y - 1);
+        let (x1, y1) = self.to_desk(r.right() + 1, r.bottom() + 1);
+        let range = |a: f32, b: f32| {
+            let s = step * CELL;
+            ((a as i32 - 1).div_euclid(s)..=(b as i32).div_euclid(s) + 1).map(move |k| k * step)
+        };
+        for strong in [false, true] {
+            let ink = if strong { col.mat_line_strong } else { col.mat_line };
+            for k in range(x0, x1).filter(|k| (k % (step * STRONG) == 0) == strong) { c.vline(self.sx(k * CELL), r.y, r.bottom(), ink); }
+            for k in range(y0, y1).filter(|k| (k % (step * STRONG) == 0) == strong) { c.hline(r.x, r.right(), self.sy(k * CELL), ink); }
         }
-        icons::draw(c, Icon::Aet, Rect::new(start_r.x + 11, start_r.y + 11, 16, 16), col.accent_text);
-
-        // 2. Search Pill Button
-        let search_r = Rect::new(48, tb.y + 4, 36, 38);
-        if self.hover_search {
-            c.fill_round_rect(search_r, 6, Color::white_a(20));
-        }
-        icons::draw(c, Icon::Search, Rect::new(search_r.x + 10, search_r.y + 11, 16, 16), col.text_secondary);
-
-        // 3. Task View / Overview Button
-        let overview_r = Rect::new(88, tb.y + 4, 36, 38);
-        if self.hover_overview || self.overview_mode {
-            c.fill_round_rect(overview_r, 6, Color::white_a(20));
-        }
-        icons::draw(c, Icon::Grid, Rect::new(overview_r.x + 10, overview_r.y + 11, 16, 16), if self.overview_mode { col.accent_text } else { col.text_secondary });
-
-        // Hairline separator
-        c.vline(128, tb.y + 10, tb.bottom() - 10, col.hairline);
-
-        // 4. Right: Desktop Peek, Clock, Quick Settings Tray
-        let peek_r = Rect::new(self.width - 8, tb.y, 8, TASKBAR_H);
-        c.vline(peek_r.x, tb.y + 8, tb.bottom() - 8, col.hairline);
-        if self.hover_peek {
-            c.fill_rect(peek_r, Color::white_a(30));
-        }
-
-        let st = theme.text.body;
-        let lm = text.metrics(st.font, st.size);
-        let cw = text.measure(st.font, st.size, &self.status.clock) + 20;
-        let clock_r = Rect::new(self.width - 8 - cw - 8, tb.y + 4, cw, 38);
-        if self.hover_clock || self.flyout == ShellFlyout::Calendar {
-            c.fill_round_rect(clock_r, 6, Color::white_a(20));
-        }
-        text.draw(c, clock_r.x + 10, clock_r.y + (clock_r.h - lm.height) / 2, st.font, st.size, col.text, &self.status.clock);
-
-        let tray_r = Rect::new(clock_r.x - 94, tb.y + 4, 90, 38);
-        if self.hover_tray || self.flyout == ShellFlyout::QuickSettings {
-            c.fill_round_rect(tray_r, 6, Color::white_a(20));
-        }
-        icons::draw(c, if self.status.ostp { Icon::Lock } else if self.status.net_up { Icon::Network } else { Icon::Close },
-                    Rect::new(tray_r.x + 8, tray_r.y + 11, 16, 16),
-                    if self.status.ostp { col.accent_text } else if self.status.net_up { col.text_secondary } else { col.text_disabled });
-        icons::draw(c, Icon::Volume, Rect::new(tray_r.x + 32, tray_r.y + 11, 16, 16), col.text_secondary);
-        if let Some(v) = self.status.volume {
-            let cap = theme.text.caption;
-            let cm = text.metrics(cap.font, cap.size);
-            text.draw(c, tray_r.x + 52, tray_r.y + (tray_r.h - cm.height) / 2, cap.font, cap.size, col.text_secondary, &format!("{}%", v));
-        }
-
-        // 5. Pinned Application Icons (Windows 11 / KDE Plasma Taskbar)
-        let mut cur_x = 138;
-        if !self.dock.is_empty() {
-            for (i, d) in self.dock.iter().enumerate() {
-                let item_r = Rect::new(cur_x, tb.y + 4, 38, 38);
-                let is_hovered = self.hover_dock_item == Some(i);
-                if is_hovered {
-                    c.fill_round_rect(item_r, 6, Color::white_a(24));
-                }
-                icons::draw(c, d.icon, Rect::new(item_r.x + 10, item_r.y + 10, 18, 18), if d.running { col.accent_text } else { col.text });
-                if d.running {
-                    c.fill_round_rect(Rect::new(item_r.x + 11, tb.bottom() - 3, 16, 2), 1, col.accent);
-                }
-                cur_x += 42;
-            }
-            c.vline(cur_x, tb.y + 10, tb.bottom() - 10, col.hairline);
-            cur_x += 8;
-        }
-
-        // 6. Running Window Tabs on Taskbar
-        let items: Vec<&WmWindow> = self.windows.iter().filter(|w| w.mapped).collect();
-        let n = items.len();
-        if n > 0 {
-            let start_x = cur_x;
-            let avail = (tray_r.x - 12 - start_x).max(40);
-            let (item_w, is_compact, visible_count) = self.taskbar_layout(avail, n);
-
-            for (i, w) in items.iter().take(visible_count).enumerate() {
-                let tab_r = Rect::new(start_x + i as i32 * item_w, tb.y + 4, item_w - 4, 38);
-                let is_hovered = self.hover_taskbar_item == Some(w.id);
-                let fill = if w.focused {
-                    Color::hex(0x22262E)
-                } else if is_hovered {
-                    Color::white_a(24)
-                } else {
-                    Color::hex(0x15171B)
-                };
-                c.fill_round_rect(tab_r, 6, fill);
-                c.stroke_round_rect(tab_r, 6, 1, if w.focused { col.accent.with_alpha(100) } else { col.hairline });
-
-                if is_compact {
-                    icons::draw(c, w.icon, Rect::new(tab_r.x + (tab_r.w - 18) / 2, tab_r.y + (tab_r.h - 18) / 2, 18, 18),
-                                if w.minimized { col.text_disabled } else if w.focused { col.accent_text } else { col.text });
-                } else {
-                    icons::draw(c, w.icon, Rect::new(tab_r.x + 8, tab_r.y + (tab_r.h - 16) / 2, 16, 16),
-                                if w.minimized { col.text_disabled } else { col.text });
-                    let tw_max = tab_r.w - 36;
-                    if tw_max > 20 {
-                        text.draw_ellipsis(c, tab_r.x + 28, tab_r.y + (tab_r.h - lm.height) / 2, tw_max, st.font, st.size,
-                                           if w.focused { col.text } else { col.text_secondary }, &w.title);
-                    }
-                }
-
-                // Active bottom indicator line
-                if w.focused {
-                    c.fill_round_rect(Rect::new(tab_r.x + 6, tb.bottom() - 3, tab_r.w - 12, 2), 1, col.accent);
-                } else if !w.minimized {
-                    c.fill_round_rect(Rect::new(tab_r.x + tab_r.w / 2 - 8, tb.bottom() - 3, 16, 2), 1, col.text_disabled);
-                }
-            }
-
-            // If windows overflow, show compact "+N" pill
-            if visible_count < n {
-                let overflow = n - visible_count;
-                let badge_r = Rect::new(start_x + visible_count as i32 * item_w, tb.y + 6, 34, 34);
-                c.fill_round_rect(badge_r, 6, Color::white_a(24));
-                let cap = theme.text.caption;
-                let cm = text.metrics(cap.font, cap.size);
-                let badge_txt = format!("+{}", overflow);
-                let bw = text.measure(cap.font, cap.size, &badge_txt);
-                text.draw(c, badge_r.x + (badge_r.w - bw) / 2, badge_r.y + (badge_r.h - cm.height) / 2,
-                          cap.font, cap.size, col.accent_text, &badge_txt);
+        // Grid numbers along the top and the left edge.
+        let ink = col.mat.mix(col.mat_ink, 150);
+        if r.y < 16 {
+            let (a, b) = (self.to_desk(r.x - 40, 0).0, self.to_desk(r.right(), 0).0);
+            for k in range(a, b).filter(|k| k % (step * STRONG) == 0) {
+                text.draw_mono(c, self.sx(k * CELL) + 4, 2, MONO, 10, ink, &format!("{}", k));
             }
         }
+        if r.x < 40 {
+            let (a, b) = (self.to_desk(0, r.y - 16).1, self.to_desk(0, r.bottom()).1);
+            for k in range(a, b).filter(|k| k % (step * STRONG) == 0) {
+                let y = self.sy(k * CELL) + 2;
+                if y > 14 { text.draw_mono(c, 4, y, MONO, 10, ink, &format!("{}", k)); }
+            }
+        }
+        // The middle of the desk.
+        let (ox, oy) = (self.sx(0), self.sy(0));
+        c.fill_rect(Rect::new(ox - 8, oy, 17, 1), col.mat_ink);
+        c.fill_rect(Rect::new(ox, oy - 8, 1, 17), col.mat_ink);
     }
 
-    /// Renders the Windows 11 / KDE Plasma floating Start Menu.
-    fn paint_start_menu(&mut self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme) {
-        let sm = self.start_menu_rect();
+    fn paint_window(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme, w: &WmWindow, sr: Rect) {
         let col = &theme.color;
-
-        self.shadows.draw(c, sm, 12, &Shadow { dx: 0, dy: 10, blur: 28, spread: 0, color: Color::black_a(180) }, Some(sm.inset(12)));
-        c.fill_round_rect(sm, 12, Color::hex(0x16181D));
-        c.stroke_round_rect(sm, 12, 1, col.hairline_strong);
-
-        // Search Input Field
-        let search_box = Rect::new(sm.x + 16, sm.y + 16, sm.w - 32, 38);
-        c.fill_round_rect(search_box, 6, Color::hex(0x0E0F12));
-        c.stroke_round_rect(search_box, 6, 1, col.accent.with_alpha(120));
-        icons::draw(c, Icon::Search, Rect::new(search_box.x + 10, search_box.y + 11, 16, 16), col.accent_text);
-
-        let st = theme.text.body;
-        let lm = text.metrics(st.font, st.size);
-        if self.search_input.is_empty() {
-            text.draw(c, search_box.x + 34, search_box.y + (search_box.h - lm.height) / 2, st.font, st.size, col.text_disabled, "Search apps, files, tools...");
-        } else {
-            text.draw(c, search_box.x + 34, search_box.y + (search_box.h - lm.height) / 2, st.font, st.size, col.text, &self.search_input);
+        let s = w.surface.borrow();
+        let v = s.view();
+        if self.inv == 1.0 {
+            c.blit_opaque(&v, Rect::new(0, 0, sr.w.min(v.width), sr.h.min(v.height)), sr.x, sr.y);
+            return;
         }
-
-        // Pinned Apps Grid
-        let apps: [(&str, Icon, &str); 6] = [
-            ("Terminal", Icon::Terminal, "plum shell & command line"),
-            ("Files", Icon::Folder, "VFS & AeternaFS file manager"),
-            ("Text Editor", Icon::FileCode, "code and document editor"),
-            ("Settings", Icon::Settings, "system configuration & display"),
-            ("DOOM", Icon::Grid, "classic game engine"),
-            ("About", Icon::Info, "ospab.os 1.1.0 (AETERNA)"),
-        ];
-
-        let cap = theme.text.caption;
-
-        for (i, (name, icon, desc)) in apps.iter().enumerate() {
-            let row = Rect::new(sm.x + 14, sm.y + 66 + i as i32 * 50, sm.w - 28, 44);
-            let hov = self.start_hover_app == Some(i);
-            if hov {
-                c.fill_round_rect(row, 6, Color::white_a(20));
-            }
-            icons::draw(c, *icon, Rect::new(row.x + 10, row.y + 12, 20, 20), if hov { col.accent_text } else { col.text });
-            text.draw(c, row.x + 38, row.y + 6, theme.text.body_strong.font, theme.text.body_strong.size, col.text, name);
-            text.draw(c, row.x + 38, row.y + 24, cap.font, cap.size, col.text_secondary, desc);
-        }
-
-        // Footer Bar: User Profile & Power button
-        c.hline(sm.x, sm.right(), sm.bottom() - 50, col.hairline);
-        let user_pill = Rect::new(sm.x + 14, sm.bottom() - 44, 180, 36);
-        icons::draw(c, Icon::Logo, Rect::new(user_pill.x + 6, user_pill.y + 8, 20, 20), col.accent_text);
-        text.draw(c, user_pill.x + 32, user_pill.y + (user_pill.h - lm.height) / 2, theme.text.body_strong.font, theme.text.body_strong.size, col.text, "ospab");
-
-        let pwr_r = Rect::new(sm.right() - 44, sm.bottom() - 44, 34, 34);
-        if self.start_hover_power {
-            c.fill_round_rect(pwr_r, 6, col.danger.with_alpha(180));
-        }
-        icons::draw(c, Icon::Power, Rect::new(pwr_r.x + 9, pwr_r.y + 9, 16, 16), if self.start_hover_power { Color::WHITE } else { col.text_secondary });
-    }
-
-    /// Renders the Windows Quick Settings / Action Center Flyout.
-    fn paint_quick_settings(&mut self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme) {
-        let qs = self.quick_settings_rect();
-        let col = &theme.color;
-
-        self.shadows.draw(c, qs, 12, &Shadow { dx: 0, dy: 10, blur: 28, spread: 0, color: Color::black_a(180) }, Some(qs.inset(12)));
-        c.fill_round_rect(qs, 12, Color::hex(0x16181D));
-        c.stroke_round_rect(qs, 12, 1, col.hairline_strong);
-
+        // While the camera moves the cheap filter is enough.
+        let filter = if self.moving() { Filter::Nearest } else { Filter::Average };
+        c.blit_scaled(&v, Rect::from_size(v.width, v.height), sr, filter);
+        if !self.overview() || self.owner(w.id) != w.id { return; }
+        let active = self.focused().map(|f| self.owner(f)) == Some(w.id);
+        if active { c.stroke_rect(sr.outset(3), 3, col.mark); }
         let st = theme.text.body_strong;
-        let lm = text.metrics(st.font, st.size);
-        text.draw(c, qs.x + 18, qs.y + 16, st.font, st.size, col.text, "Quick Settings");
-
-        // 2x2 Quick Action Tiles
-        let tiles = [
-            ("OSTP VPN", self.status.ostp, Icon::Lock),
-            ("Network", self.status.net_up, Icon::Network),
-            ("Canvas Grid", true, Icon::Grid),
-            ("Aero Snap", true, Icon::Display),
-        ];
-
-        let tw = (qs.w - 44) / 2;
-        let th = 42;
-        for (i, (name, on, icon)) in tiles.iter().enumerate() {
-            let tx = qs.x + 16 + (i % 2) as i32 * (tw + 12);
-            let ty = qs.y + 44 + (i / 2) as i32 * (th + 10);
-            let tr = Rect::new(tx, ty, tw, th);
-
-            c.fill_round_rect(tr, 8, if *on { col.accent.with_alpha(160) } else { Color::white_a(16) });
-            c.stroke_round_rect(tr, 8, 1, if *on { col.accent } else { col.hairline });
-            icons::draw(c, *icon, Rect::new(tr.x + 10, tr.y + 13, 16, 16), if *on { Color::WHITE } else { col.text_secondary });
-            text.draw(c, tr.x + 32, tr.y + (tr.h - lm.height) / 2, theme.text.caption.font, theme.text.caption.size,
-                      if *on { Color::WHITE } else { col.text }, name);
-        }
-
-        // Interactive Volume Slider
-        let slider_y = qs.y + 160;
-        icons::draw(c, Icon::Volume, Rect::new(qs.x + 16, slider_y - 4, 20, 20), col.text);
-        let track_w = qs.w - 100;
-        let track_r = Rect::new(qs.x + 44, slider_y + 4, track_w, 6);
-        c.fill_round_rect(track_r, 3, Color::white_a(30));
-
-        let vol = self.status.volume.unwrap_or(70) as i32;
-        let fill_w = track_w * vol / 100;
-        c.fill_round_rect(Rect::new(track_r.x, track_r.y, fill_w, 6), 3, col.accent);
-        c.fill_circle((track_r.x + fill_w) as f32, (track_r.y + 3) as f32, 6.0, Color::WHITE);
-        text.draw(c, track_r.right() + 12, slider_y - 2, theme.text.caption.font, theme.text.caption.size, col.text, &format!("{}%", vol));
-
-        // Footer system banner
-        c.hline(qs.x, qs.right(), qs.bottom() - 36, col.hairline);
-        let cap = theme.text.caption;
-        text.draw(c, qs.x + 18, qs.bottom() - 24, cap.font, cap.size, col.text_secondary, "ospab.os 1.1.0 · AETERNA x86_64");
+        let title = short_title(&w.title);
+        let lw = text.measure(st.font, st.size, &title).min(200);
+        // Over the window's own title, which is too small to read here.
+        let tag = Rect::new(sr.x, sr.y, (lw + 16).min(sr.w), LABEL_H);
+        c.fill_rect(tag, if active { col.mark } else { col.bg1 });
+        let lh = text.metrics(st.font, st.size).height;
+        let ink = if active { col.mark_ink } else { col.text };
+        text.draw_ellipsis(c, tag.x + 8, tag.y + (tag.h - lh) / 2, lw + 1, st.font, st.size, ink, &title);
     }
 
-    /// Renders the Windows Calendar Flyout.
-    fn paint_calendar(&mut self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme) {
-        let cal = self.calendar_rect();
+    fn paint_marker(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme, m: &Marker) {
         let col = &theme.color;
-
-        self.shadows.draw(c, cal, 12, &Shadow { dx: 0, dy: 10, blur: 28, spread: 0, color: Color::black_a(180) }, Some(cal.inset(12)));
-        c.fill_round_rect(cal, 12, Color::hex(0x16181D));
-        c.stroke_round_rect(cal, 12, 1, col.hairline_strong);
-
-        // Big Digital Clock
-        let hl = theme.text.headline;
-        let hm = text.metrics(hl.font, hl.size);
-        text.draw(c, cal.x + 18, cal.y + 16, hl.font, hl.size, col.text, &self.status.clock);
-        let cap = theme.text.caption;
-        text.draw(c, cal.x + 18, cal.y + 18 + hm.height, cap.font, cap.size, col.text_secondary, "Tuesday, Nov 3, 2026");
-
-        c.hline(cal.x + 14, cal.right() - 14, cal.y + 68, col.hairline);
-
-        // Calendar Grid Header
-        let days = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
-        let col_w = (cal.w - 28) / 7;
-        for (i, d) in days.iter().enumerate() {
-            text.draw(c, cal.x + 14 + i as i32 * col_w + 6, cal.y + 78, cap.font, cap.size, col.accent_text, d);
+        let r = m.rect;
+        c.fill_rect(r, col.mark);
+        if m.compact {
+            icons::draw(c, m.icon, Rect::new(r.x + 4, r.y + 4, 16, 16), col.mark_ink);
+            return;
         }
+        // Arrow on the side where the window lies.
+        let left = m.dir == Direction::Left;
+        let (ax, ay) = (if left { r.x + 13 } else { r.right() - 13 } as f32, r.y as f32 + r.h as f32 / 2.0);
+        let (dx, dy) = match m.dir {
+            Direction::Left => (-1.0, 0.0),
+            Direction::Right => (1.0, 0.0),
+            Direction::Up => (0.0, -1.0),
+            Direction::Down => (0.0, 1.0),
+        };
+        let tip = (ax + dx * 5.0, ay + dy * 5.0);
+        c.line(ax - dx * 5.0, ay - dy * 5.0, tip.0, tip.1, 1.6, col.mark_ink);
+        c.line(tip.0 - dx * 4.0 - dy * 4.0, tip.1 - dy * 4.0 - dx * 4.0, tip.0, tip.1, 1.6, col.mark_ink);
+        c.line(tip.0 - dx * 4.0 + dy * 4.0, tip.1 - dy * 4.0 + dx * 4.0, tip.0, tip.1, 1.6, col.mark_ink);
+        let st = theme.text.body;
+        let lh = text.metrics(st.font, st.size).height;
+        let x = if left { r.x + 25 } else { r.x + 9 };
+        text.draw_ellipsis(c, x, r.y + (r.h - lh) / 2, r.w - 33, st.font, st.size, col.mark_ink, &m.title);
+    }
 
-        // Calendar Day Numbers (Nov 2026 starts on Sunday = offset 6)
-        let offset = 6;
-        for day in 1..=30 {
-            let slot = day + offset - 1;
-            let row = slot / 7;
-            let col_i = slot % 7;
-            let dx = cal.x + 14 + col_i as i32 * col_w;
-            let dy = cal.y + 104 + row as i32 * 26;
-
-            if day == 3 {
-                // Today highlighted with accent circle
-                c.fill_circle((dx + 12) as f32, (dy + 8) as f32, 10.0, col.accent);
-                text.draw(c, dx + 8, dy, cap.font, cap.size, Color::WHITE, "3");
-            } else {
-                let s = format!("{}", day);
-                text.draw(c, if day < 10 { dx + 8 } else { dx + 4 }, dy, cap.font, cap.size, col.text, &s);
+    fn paint_cells(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme) {
+        let col = &theme.color;
+        let lh = text.metrics(MONO, 12).height;
+        for (cell, r, s) in &self.cells {
+            let hover = self.hover_cell == Some(*cell);
+            c.fill_rect(*r, if hover { col.control_hover } else { col.bg1 });
+            // A line between neighbours.
+            if r.right() < self.width - 5 && *cell != Cell::Open { c.vline(r.right() - 1, r.y + 5, r.bottom() - 5, col.hairline_strong); }
+            let mut x = r.x + 10;
+            if *cell == Cell::Open {
+                icons::draw(c, Icon::Aet, Rect::new(x - 1, r.y + 5, 14, 14), col.text);
+                x += 20;
             }
+            text.draw_mono(c, x, r.y + (r.h - lh) / 2, MONO, 12, col.text, s);
+        }
+        if let Some((cell, r, _)) = self.cells.iter().find(|x| Some(x.0) == self.hover_cell) {
+            let hint = match cell {
+                Cell::Open => "Open a program or a file",
+                Cell::Place if self.focused().is_some() => "Go to the active window",
+                Cell::Place => "Go to the middle of the desk",
+                Cell::Scale if self.overview() => "Back to the active window",
+                Cell::Scale => "See the whole desk",
+                Cell::Clock => "Time settings",
+            };
+            let st = theme.text.small;
+            let w = text.measure(st.font, st.size, hint) + 16;
+            let b = Rect::new((r.x + (r.w - w) / 2).clamp(5, (self.width - 5 - w).max(5)), r.y - 26, w, 22);
+            c.fill_rect(b, col.text);
+            let lh = text.metrics(st.font, st.size).height;
+            text.draw(c, b.x + 8, b.y + (b.h - lh) / 2, st.font, st.size, col.bg1, hint);
         }
     }
 
-    /// Renders the Desktop Right-click Context Menu.
-    fn paint_context_menu(&mut self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme, x: i32, y: i32) {
-        let cm = self.context_menu_rect(x, y);
+    fn paint_prompt(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme, p: &Prompt) {
         let col = &theme.color;
+        let rows = self.prompt_rows();
+        let r = self.prompt_box();
+        c.fill_rect(r, col.bg1);
+        c.stroke_rect(r, 1, col.text);
 
-        self.shadows.draw(c, cm, 8, &Shadow { dx: 0, dy: 6, blur: 18, spread: 0, color: Color::black_a(160) }, Some(cm.inset(8)));
-        c.fill_round_rect(cm, 8, Color::hex(0x181A1F));
-        c.stroke_round_rect(cm, 8, 1, col.hairline_strong);
-
-        let items = [
-            ("Terminal", Icon::Terminal),
-            ("New File", Icon::FileCode),
-            ("Overview (Aet + Space)", Icon::Grid),
-            ("Center Canvas (Aet + Home)", Icon::Aet),
-            ("Display Settings", Icon::Settings),
-        ];
+        let st = theme.text.title;
+        let lh = text.metrics(st.font, st.size).height;
+        let ty = r.y + (INPUT_H - lh) / 2;
+        let x = r.x + 16;
+        let room = r.w - 32;
+        // Keep the end of a long text in sight.
+        let tw = text.measure(st.font, st.size, &p.text);
+        let saved = c.save();
+        c.clip_to(Rect::new(x, r.y, room + 2, INPUT_H));
+        let tx = x - (tw - room).max(0);
+        if let Some(q) = &p.question {
+            text.draw(c, x, ty, st.font, st.size, col.text, q);
+        } else {
+            if p.text.is_empty() {
+                text.draw(c, x + 6, ty, st.font, st.size, col.text_disabled, "Program, setting, /file or command");
+            }
+            text.draw(c, tx, ty, st.font, st.size, col.text, &p.text);
+            c.fill_rect(Rect::new(tx + tw + 1, ty, 2, lh), col.text);
+        }
+        c.restore(saved);
+        c.hline(r.x + 1, r.right() - 1, r.y + INPUT_H - 1, col.hairline_strong);
 
         let st = theme.text.body;
-        let lm = text.metrics(st.font, st.size);
+        let lh = text.metrics(st.font, st.size).height;
+        for (n, e) in p.entries.iter().enumerate().skip(p.top).take(PROMPT_ROWS) {
+            let row = Rect::new(r.x + 1, rows.y + (n - p.top) as i32 * ROW_H, r.w - 2, ROW_H);
+            let sel = n == p.sel;
+            if sel { c.fill_rect(row, col.mark); }
+            let (ink, sub) = if sel { (col.mark_ink, col.mark_ink) } else { (col.text, col.text_secondary) };
+            icons::draw(c, e.icon, Rect::new(row.x + 15, row.y + 6, 16, 16), sub);
+            let y = row.y + (ROW_H - lh) / 2;
+            let hw = text.measure(st.font, st.size, &e.hint).min(row.w / 2);
+            text.draw_ellipsis(c, row.x + 42, y, row.w - 42 - 30 - hw, st.font, st.size, ink, &e.label);
+            text.draw_ellipsis(c, row.right() - 15 - hw, y, hw + 1, st.font, st.size, sub, &e.hint);
+        }
+        // Position in a list longer than the prompt.
+        if p.entries.len() > PROMPT_ROWS {
+            let h = rows.h * PROMPT_ROWS as i32 / p.entries.len() as i32;
+            let y = rows.y + (rows.h - h) * p.top as i32 / (p.entries.len() - PROMPT_ROWS) as i32;
+            c.fill_rect(Rect::new(r.right() - 5, y, 3, h), col.hairline_strong);
+        }
+        if p.question.is_some() { return; }
+        let st = theme.text.small;
+        c.hline(r.x + 1, r.right() - 1, rows.bottom() + 5, col.hairline);
+        text.draw_ellipsis(c, x, rows.bottom() + 13, room, st.font, st.size, col.text_secondary, &self.prompt_place(p));
+    }
+}
 
-        for (i, (name, icon)) in items.iter().enumerate() {
-            let row = Rect::new(cm.x + 6, cm.y + 8 + i as i32 * 34, cm.w - 12, 30);
-            let hov = self.ctx_hover_item == Some(i);
-            if hov {
-                c.fill_round_rect(row, 4, Color::white_a(24));
+/// The part of a window title that names the document or the program.
+fn short_title(t: &str) -> String { String::from(t.split(" — ").next().unwrap_or(t).trim_start_matches("• ")) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{alloc_id, new_surface};
+    use crate::theme::DAY;
+
+    struct Rig { d: Desktop, bus: Bus, text: TextEngine }
+
+    impl Rig {
+        fn new() -> Rig { Rig { d: Desktop::new(1280, 800), bus: Bus::new(), text: crate::fonts::default_text_engine() } }
+        fn open(&mut self, w: i32, h: i32, parent: Option<WinId>) -> WinId {
+            let id = alloc_id();
+            self.bus.to_server.push_back(ToServer::Create {
+                id, title: format!("w{id}"), icon: Icon::File, size: (w, h), min: (100, 100), resizable: parent.is_none(), parent,
+                surface: new_surface(w, h),
+            });
+            self.d.apply(&mut self.bus, &DAY);
+            self.settle();
+            id
+        }
+        fn settle(&mut self) {
+            self.d.jump();
+            self.d.render(&mut self.text, &DAY);
+        }
+        fn key(&mut self, key: Key, mods: Modifiers) {
+            let text = if let Key::Char(c) = key { Some(c) } else { None };
+            for ev in [Event::KeyDown { key, mods, text }, Event::KeyUp { key, mods }] {
+                self.d.handle(&ev, &mut self.bus, &mut self.text, &DAY);
             }
-            icons::draw(c, *icon, Rect::new(row.x + 8, row.y + 7, 16, 16), if hov { col.accent_text } else { col.text_secondary });
-            text.draw(c, row.x + 32, row.y + (row.h - lm.height) / 2, st.font, st.size, col.text, name);
+        }
+        fn click(&mut self, p: Point) {
+            for ev in [Event::PointerMove { x: p.x, y: p.y }, Event::PointerDown { x: p.x, y: p.y, button: MouseButton::Left },
+                       Event::PointerUp { x: p.x, y: p.y, button: MouseButton::Left }] {
+                self.d.handle(&ev, &mut self.bus, &mut self.text, &DAY);
+            }
+        }
+        fn click_cell(&mut self, c: Cell) {
+            self.settle();
+            let p = self.d.cells.iter().find(|x| x.0 == c).unwrap().1.center();
+            self.click(p);
+        }
+        fn no_overlap(&self) {
+            let v: Vec<&WmWindow> = self.d.placed().collect();
+            for (i, a) in v.iter().enumerate() {
+                for b in &v[i + 1..] { assert!(!a.rect.intersects(&b.rect), "{:?} {:?}", a.rect, b.rect); }
+            }
         }
     }
 
-    fn paint_switcher(&mut self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme, sel: usize) {
-        let list = self.switch_list();
-        if list.is_empty() { return; }
-        let col = theme.color;
-        let r = self.switcher_rect(list.len());
-        self.shadows.draw(c, r, 16, &Shadow { dx: 0, dy: 10, blur: 28, spread: 0, color: Color::black_a(160) }, Some(r.inset(16)));
-        c.fill_round_rect(r, 16, col.elevated);
-        c.stroke_round_rect(r, 16, 1, col.hairline_strong);
-        let st = theme.text.small;
-        let lm = text.metrics(st.font, st.size);
-        for (i, id) in list.iter().enumerate() {
-            let Some(w) = self.window(*id) else { continue };
-            let cell = Rect::new(r.x + 12 + i as i32 * 104, r.y + 12, 104, 104);
-            if i == sel { c.fill_round_rect(cell.inset(4), 12, col.accent_wash.mix(col.accent, 70)); }
-            icons::draw(c, w.icon, Rect::new(cell.x + 34, cell.y + 18, 36, 36), if w.minimized { col.text_secondary } else { col.text });
-            let tw = text.measure(st.font, st.size, &w.title).min(92);
-            text.draw_ellipsis(c, cell.x + (cell.w - tw) / 2, cell.y + 70 + (18 - lm.height) / 2, 92, st.font, st.size, col.text, &w.title);
+    fn entry(id: u32) -> Entry { Entry { id, label: format!("e{id}"), hint: String::new(), icon: Icon::File } }
+
+    #[test]
+    fn prompt_reports_the_id_that_is_shown() {
+        // Every row, by key and by mouse: what is on the screen is what opens.
+        for n in 0..8usize {
+            let mut t = Rig::new();
+            t.key(Key::Meta, Modifiers::NONE);
+            t.d.set_entries((100..108).map(entry).collect());
+            t.d.actions.clear();
+            for _ in 0..n { t.key(Key::Down, Modifiers::NONE); }
+            t.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(t.d.actions, [ShellAction::Open(100 + n as u32)]);
+
+            t.d.open_prompt(None);
+            t.d.set_entries((100..108).map(entry).collect());
+            t.d.actions.clear();
+            let rows = t.d.prompt_rows();
+            t.click(Point::new(rows.x + 50, rows.y + n as i32 * ROW_H + 5));
+            assert_eq!(t.d.actions, [ShellAction::Open(100 + n as u32)]);
+            assert!(!t.d.prompt_open());
+        }
+    }
+
+    #[test]
+    fn cells_do_what_their_hint_says() {
+        let mut t = Rig::new();
+        t.d.set_status(ShellStatus { clock: "12:00".into() });
+        let w = t.open(600, 400, None);
+        t.click_cell(Cell::Clock);
+        assert_eq!(t.d.actions, [ShellAction::Clock]);
+        t.click_cell(Cell::Scale);
+        assert!(t.d.overview());
+        t.click_cell(Cell::Place);
+        t.settle();
+        assert!(!t.d.overview());
+        assert!(t.d.view_shows(t.d.window(w).unwrap().rect));
+        t.click_cell(Cell::Open);
+        assert!(t.d.prompt_open());
+    }
+
+    #[test]
+    fn windows_never_overlap() {
+        let mut t = Rig::new();
+        let mut ids = Vec::new();
+        for (w, h) in [(700, 500), (300, 300), (900, 600), (500, 400), (640, 480)] {
+            t.d.next_place = Some(Place::At(Point::new(10, 10)));
+            ids.push(t.open(w, h, None));
+            t.no_overlap();
+        }
+        for _ in 0..2 {
+            for &id in &ids {
+                t.d.toggle_fill(id, &mut t.bus);
+                t.no_overlap();
+            }
+            for d in [Direction::Left, Direction::Up, Direction::Right, Direction::Down] {
+                t.d.move_focused(d);
+                t.no_overlap();
+            }
+        }
+    }
+
+    #[test]
+    fn marker_leads_to_its_window() {
+        let mut t = Rig::new();
+        let a = t.open(1100, 500, None);
+        let b = t.open(1100, 500, None);
+        assert_eq!(t.d.markers.len(), 1);
+        let m = t.d.markers[0].clone();
+        assert_eq!((m.id, m.dir), (a, Direction::Left));
+        t.click(m.rect.center());
+        assert_eq!(t.d.focused(), Some(a));
+        t.settle();
+        assert_eq!((t.d.markers[0].id, t.d.markers[0].dir), (b, Direction::Right));
+        assert!(t.d.view_shows(t.d.window(a).unwrap().rect));
+    }
+
+    #[test]
+    fn dialog_lies_on_its_window_and_returns_the_focus() {
+        let mut t = Rig::new();
+        let a = t.open(700, 500, None);
+        let dlg = t.open(400, 190, Some(a));
+        assert!(t.d.window(a).unwrap().rect.intersects(&t.d.window(dlg).unwrap().rect));
+        t.d.activate(a, &mut t.bus);
+        assert_eq!(t.d.focused(), Some(dlg));
+        t.d.destroy(dlg, &mut t.bus);
+        assert_eq!(t.d.focused(), Some(a));
+    }
+
+    #[test]
+    fn keys_walk_the_desk() {
+        let aet = Modifiers::AET;
+        let mut t = Rig::new();
+        let a = t.open(700, 500, None);
+        let b = t.open(700, 500, None);
+        t.key(Key::Left, aet);
+        assert_eq!(t.d.focused(), Some(a));
+        t.key(Key::Right, aet);
+        assert_eq!(t.d.focused(), Some(b));
+        t.key(Key::Tab, aet);
+        assert_eq!(t.d.focused(), Some(a));
+        t.key(Key::Char(' '), aet);
+        t.settle();
+        let scr = t.d.screen();
+        assert!(t.d.windows.iter().all(|w| scr.contains_rect(&t.d.window_screen_rect(w))));
+        t.key(Key::Right, Modifiers::NONE);
+        t.key(Key::Enter, Modifiers::NONE);
+        assert!(!t.d.overview());
+        assert_eq!(t.d.focused(), Some(b));
+        t.d.actions.clear();
+        t.key(Key::Char('T'), aet);
+        assert_eq!(t.d.actions, [ShellAction::Key('t')]);
+    }
+
+    #[test]
+    fn zoom_keeps_the_point_under_the_pointer() {
+        let mut t = Rig::new();
+        t.open(700, 500, None);
+        t.open(700, 500, None);
+        let before = t.d.to_desk(200, 650);
+        t.d.zoom_at(200, 650, 1.25);
+        for i in 1..6 {
+            t.d.tick(i * 16);
+            let p = t.d.to_desk(200, 650);
+            assert!((p.0 - before.0).abs() < 1.0 && (p.1 - before.1).abs() < 1.0, "{before:?} {p:?}");
         }
     }
 }

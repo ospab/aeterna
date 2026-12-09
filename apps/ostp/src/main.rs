@@ -110,7 +110,7 @@ fn save_store(st: &Store) -> Result<(), String> {
 fn fetch(url: &str) -> Result<ostp_session::ostp_core::subscription::SubscriptionDoc, String> {
     subs::check_url(url).map_err(|e| e.to_string())?;
     let shown = subs::redact_url(url);
-    let r = liboos::ostp::http_fetch(url, MAX_SUBSCRIPTION)
+    let r = liboos::http::http_fetch(url, MAX_SUBSCRIPTION)
         .map_err(|c| format!("{shown}: request failed ({}): network down, name not found, TLS error or timeout", c))?;
     match r.status {
         200 => {}

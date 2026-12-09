@@ -21,11 +21,19 @@ pub struct Editor {
     timer: u32,
     dirty: bool,
     close_dialog: Option<DialogId>,
+    save_dialog: Option<DialogId>,
+    /// The file that replaces another one once the user agrees.
+    replace: Option<(DialogId, String)>,
+    open_dialog: Option<DialogId>,
+    open_btn: NodeId,
+    save_as_btn: NodeId,
+    path_label: NodeId,
 }
 
 impl Editor {
     pub fn new() -> Editor {
-        Editor { path: None, saved: String::new(), win: 0, editor: 0, status: 0, save_btn: 0, timer: 0, dirty: false, close_dialog: None }
+        Editor { path: None, saved: String::new(), win: 0, editor: 0, status: 0, save_btn: 0, timer: 0, dirty: false, close_dialog: None,
+                 save_dialog: None, replace: None, open_dialog: None, open_btn: 0, save_as_btn: 0, path_label: 0 }
     }
 
     fn name(&self) -> &str {
@@ -33,17 +41,27 @@ impl Editor {
     }
 
     fn save(&mut self, cx: &mut Ctx) {
-        let Some(path) = self.path.clone() else {
-            cx.alert(self.win, "Save", "This document has no file name. Open a file from Files to edit it.");
-            return;
-        };
+        let Some(path) = self.path.clone() else { return self.save_as(cx) };
         let text = cx.ui(self.win).map(|u| u.editor_text(self.editor)).unwrap_or_default();
         if cx.platform().write_file(&path, text.as_bytes()) {
             self.saved = text;
         } else {
-            cx.alert(self.win, "Save failed", "The file could not be written.");
+            cx.alert(self.win, "Not saved", &alloc::format!("{} could not be written.", path));
         }
         self.sync(cx);
+    }
+
+    fn save_as(&mut self, cx: &mut Ctx) {
+        let p = self.path.clone().unwrap_or_else(|| "/home/untitled.txt".into());
+        self.save_dialog = Some(cx.ask(self.win, "Save as", "File name with the full path:", &p, "Save"));
+    }
+
+    fn set_path(&mut self, cx: &mut Ctx, p: &str) {
+        self.path = Some(p.into());
+        if let Some(ui) = cx.ui(self.win) { ui.set_text(self.path_label, p); }
+        let t = alloc::format!("{} — Text Editor", self.name());
+        cx.set_title(self.win, &t);
+        self.dirty = false;
     }
 
     /// Refresh dirty flag, title and status line.
@@ -57,7 +75,7 @@ impl Editor {
         let msg = alloc::format!("Ln {}, Col {}    {} lines    {} bytes{}", row + 1, col + 1, lines, text.len(), if dirty { "    modified" } else { "" });
         ui.set_text(st, &msg);
         let save = self.save_btn;
-        ui.set_enabled(save, dirty && self.path.is_some());
+        ui.set_enabled(save, dirty || self.path.is_none());
         if dirty != self.dirty {
             self.dirty = dirty;
             let t = alloc::format!("{}{} — Text Editor", if dirty { "• " } else { "" }, self.name());
@@ -71,9 +89,16 @@ impl Application for Editor {
 
     fn start(&mut self, cx: &mut Ctx, arg: Option<&str>) {
         let mut body = String::new();
+        let mut not_text = None;
         if let Some(p) = arg {
-            self.path = Some(p.into());
-            if let Some(d) = cx.platform().read_file(p) { body = String::from_utf8_lossy(&d).into_owned(); }
+            match cx.platform().read_file(p).map(String::from_utf8) {
+                // Saving would destroy a file that is not text, so it is not tied to the window.
+                Some(Err(_)) => not_text = Some(alloc::format!("{} is not a text file.", p)),
+                d => {
+                    self.path = Some(p.into());
+                    if let Some(Ok(t)) = d { body = t; }
+                }
+            }
         }
         self.saved = body.replace('\r', "");
         let c = cx.theme().color;
@@ -85,9 +110,11 @@ impl Application for Editor {
         ui.align(bar, Align::Start, Align::Center);
         ui.gap(bar, 8);
         self.save_btn = ui.button(bar, "Save", ButtonKind::Primary);
-        let p = self.path.clone().unwrap_or_else(|| "No file".into());
-        let l = ui.label(bar, &p, TextRole::Secondary);
-        ui.width(l, Length::Fill(1));
+        self.save_as_btn = ui.button(bar, "Save as", ButtonKind::Secondary);
+        self.open_btn = ui.button(bar, "Open", ButtonKind::Secondary);
+        let p = self.path.clone().unwrap_or_else(|| "Not saved to a file yet".into());
+        self.path_label = ui.label(bar, &p, TextRole::Secondary);
+        ui.width(self.path_label, Length::Fill(1));
         ui.separator(root);
         self.editor = ui.editor(root, &self.saved);
         ui.separator(root);
@@ -101,6 +128,7 @@ impl Application for Editor {
         self.win = cx.open_window(WindowSpec::new(&title, 700, 480).min_size(360, 240), ui);
         self.timer = cx.set_timer(300, true);
         self.sync(cx);
+        if let Some(msg) = not_text { cx.alert(self.win, "Cannot open", &msg); }
     }
 
     fn event(&mut self, cx: &mut Ctx, win: WinId, ev: &AppEvent) {
@@ -115,7 +143,35 @@ impl Application for Editor {
                 self.close_dialog = None;
                 if *res == DialogResult::Ok { cx.close_window(self.win); }
             }
+            AppEvent::Dialog(id, res) if Some(*id) == self.save_dialog => {
+                self.save_dialog = None;
+                let DialogResult::Text(p) = res else { return };
+                let p = if p.starts_with('/') { p.clone() } else { alloc::format!("/home/{}", p) };
+                if self.path.as_deref() != Some(&p) && cx.platform().read_file(&p).is_some() {
+                    let msg = alloc::format!("{} already exists. Its contents will be replaced.", p);
+                    self.replace = Some((cx.confirm(self.win, "Replace", &msg, "Replace", true), p));
+                } else {
+                    self.set_path(cx, &p);
+                    self.save(cx);
+                }
+            }
+            AppEvent::Dialog(id, res) if self.replace.as_ref().is_some_and(|r| r.0 == *id) => {
+                if let (Some((_, p)), DialogResult::Ok) = (self.replace.take(), res) {
+                    self.set_path(cx, &p);
+                    self.save(cx);
+                }
+            }
+            AppEvent::Dialog(id, res) if Some(*id) == self.open_dialog => {
+                self.open_dialog = None;
+                // A document with changes stays: the file opens in a window of its own.
+                if let DialogResult::Path(p) = res { cx.platform().launch("org.ospab.editor", Some(p)); }
+            }
             AppEvent::Action(Action::Clicked(n)) if *n == self.save_btn => self.save(cx),
+            AppEvent::Action(Action::Clicked(n)) if *n == self.save_as_btn => self.save_as(cx),
+            AppEvent::Action(Action::Clicked(n)) if *n == self.open_btn => {
+                let dir = match self.path.as_deref().and_then(|p| p.rfind('/').map(|i| String::from(&p[..i.max(1)]))) { Some(d) => d, None => "/home".into() };
+                self.open_dialog = Some(cx.open_file(self.win, &dir));
+            }
             AppEvent::Timer(_) => self.sync(cx),
             AppEvent::Key(Event::KeyDown { key: Key::Char('s'), mods, .. }) if mods.ctrl => self.save(cx),
             AppEvent::Key(Event::KeyDown { key: Key::Char('w'), mods, .. }) if mods.ctrl => {

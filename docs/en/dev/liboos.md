@@ -37,7 +37,7 @@ fn main(args: liboos::Args) -> i32 {
 | `process` | pipes, descriptors, starting and waiting for programs |
 | `fs` | whole files, directories, `stat`, rename, delete |
 | `net` | UDP and TCP sockets, name resolution, Unix time, random bytes |
-| `ostp` | HTTP and HTTPS fetch through the kernel; status of a running `ostp` session |
+| `http` | HTTP and HTTPS fetch through the kernel |
 | `sys` | raw `syscall0`..`syscall5`, call numbers (`sys::nr`), error codes (`sys::err`), `proc_signal` |
 
 Names to be aware of: `sleep_ms` and `clock_ns` are in `liboos::screen`, not at the crate root,
@@ -316,7 +316,7 @@ pub fn mouse_poll() -> Option<MousePacket>;                 // the caller must o
   use `rgb()`, or convert.
 - `pitch` can be larger than `width * 4`. Index with `y * stride() + x`.
 - `pixels()` is `unsafe` because it hands out a `&'static mut` slice. Take it once and keep it.
-- The mapping is uncached device memory. Writing is fine, but reading from it is slow. Draw into
+- The mapping is write-combining device memory. Writing is fast, reading is very slow. Draw into
   a buffer in ordinary memory and copy it to the screen with `copy_from_slice`, row by row.
 - The resolution is whatever the boot mode is (the `display` command changes it). Read
   `width` and `height`; do not hard-code them.
@@ -379,6 +379,9 @@ pub struct KeyEvent {
   cannot use Ctrl+C as a game key. The screen, keyboard and sound are released for you.
 - A program that never calls `key_event`, `flush` or `sleep_ms` cannot be stopped by Ctrl+C.
   Call at least one of them in the main loop.
+- `screen::superprogram(true)` is for a program that is the session itself, such as the desktop:
+  Ctrl+C becomes an ordinary key for it. Its children are still ended by Ctrl+C. There is one
+  superprogram at a time (-5 if another one is alive). Ctrl+Alt+Backspace ends it by force.
 
 ```rust
 liboos::screen::kbd_raw(true);
@@ -685,11 +688,11 @@ pub fn unix_secs() -> u64;
 pub fn getrandom(buf: &mut [u8]) -> Result<(), i64>;   // NOT_SUPPORTED without RDRAND
 ```
 
-## HTTP and OSTP (`ostp`)
+## HTTP (`http`)
 
-`ostp::http_get(url, max_bytes)` and `ostp::http_fetch(url, max_bytes)` fetch HTTP and HTTPS
-with the kernel's client (system call 280; limits 512 KiB and 1 MiB). `ostp::status()` and
-`ostp::close()` talk to a running `ostp connect` over UDP `127.0.0.1:1089`.
+`http::http_get(url, max_bytes)` and `http::http_fetch(url, max_bytes)` fetch HTTP and HTTPS
+with the kernel's client (system call 280; limits 512 KiB and 1 MiB). It uses the system proxy
+of `/etc/proxy.conf` if there is one.
 
 ## Raw system calls (`sys`)
 
