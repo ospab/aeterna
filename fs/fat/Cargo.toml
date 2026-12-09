@@ -1,0 +1,14 @@
+[package]
+name = "oos-fat"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "FAT12, FAT16 and FAT32 with long names for ospab.os (no_std + alloc)"
+
+# Standalone: not a member of the kernel or user workspaces.
+[workspace]
+
+[dependencies]
+
+[profile.test]
+opt-level = 2

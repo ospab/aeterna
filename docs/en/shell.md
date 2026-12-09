@@ -52,7 +52,7 @@ arrives when the command has finished.
 |---|---|
 | files | `du df tree find xxd diff awk` |
 | system | `ps kill help version uname whoami hostname date free lsmem uptime dmesg sync changelog reboot shutdown` |
-| disks, network | `lsblk fdisk mkfs mount fsck snap ip ping nslookup curl traceroute netstat ntpdate netconsole lspci irqstat` |
+| disks, network | `lsblk fdisk parted mkfs mount umount fsck snap ip ping nslookup curl traceroute netstat ntpdate netconsole lspci irqstat` |
 | apps | `tomato seed clip display soundtest vol mute dump_disk` |
 
 `grape`, `doom`, `top`, `install` and `tutor` draw on the whole screen or read the keyboard
@@ -105,7 +105,8 @@ after another. Not yet in either: job control (`fg`), here-documents, arrays.
 - System: `version [-a]`, `uname`, `date`, `uptime`, `hostname`, `free`, `lsmem`, `ps [aux]`,
   `top`, `kill`, `dmesg` (the whole kernel log; see [Networking](networking.md#kernel-log-dmesg-and-netconsole)),
   `lspci`, `irqstat`, `shutdown`, `reboot`.
-- Disks: `lsblk`, `fdisk -l`, `mkfs`, `mount`, `fsck`, `snap`, `install`.
+- Disks: `lsblk`, `fdisk -l`, `parted`, `mkfs`, `mount`, `umount`, `fsck`, `snap`, `install`. See
+  [Disks](disks.md).
 - Network: `ip` (`ip a`, `ip link`, `ip r`), `ping`, `nslookup`, `curl`, `traceroute`,
   `netstat`, `ntpdate`. See [Networking](networking.md).
 - Apps: `grape` (text editor), `tomato` (packages), `doom`, `soundtest`, `vol`, `clip`.

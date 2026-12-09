@@ -24,7 +24,7 @@
 | `arch/x86_64/` | GDT/TSS, IDT и диспетчер прерываний, PIC/APIC, TSC, клавиатура, мышь, последовательный порт, кадровый буфер и консоль, экран паники. В `boot/` лежит контракт `BootInfo` с загрузчиком |
 | `core/` | `scheduler/`, `syscall/` (`mod.rs` с таблицей, `objects.rs`, `screen.rs`, `audio.rs`, `net.rs`, `process.rs`, `drv.rs`, `http.rs`, `libc.rs`), `object.rs` (дескрипторы и объекты), `pcidev.rs`, `proc.rs`, `pipe.rs`, `elf.rs`, `fd.rs`, `stdin.rs`, `sync.rs`, `selftest.rs`. `capability/` и `ipc/` — старый код |
 | `mm/` | `physical/` (страницы), `virtual/` (таблицы страниц), `heap.rs`, `numa/`, `usercopy.rs` |
-| `vfs/` | `mod.rs` (точки монтирования, вызовы дескрипторов), `ramfs.rs`, `cow.rs`, `procfs.rs`, `aeternafs.rs`, `disk_sync.rs`, `persist.rs` |
+| `vfs/` | `mod.rs` (точки монтирования, вызовы дескрипторов), `ramfs.rs`, `cow.rs`, `procfs.rs`, `aeternafs.rs`, `disk_sync.rs`, `persist.rs`, `volumes.rs` (диски, смонтированные пользователем, FAT) |
 | `drivers/` | хранилища (`ata`, `ahci`, `nvme`, `virtio_blk`, `gpt`, `block`), `audio/`, `gpu/` (VMware SVGA, VMMouse, буфер обмена хоста), `registry.rs` |
 | `net/` | драйверы сетевых карт, Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS, SNTP, `tls/` |
 | `userland/` | `grape` (редактор), `tomato` (пакеты), `seed` (команда `seed status`); компилируются в ядро |

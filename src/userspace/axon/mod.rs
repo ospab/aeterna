@@ -129,12 +129,14 @@ pub fn run(name: &str, args: &[String]) -> bool {
             rights::run(&a);
         }
         "irqstat" => out(&crate::arch::x86_64::irq::stat_text()),
-        "fdisk" => disk_tools::run_fdisk(&joined()),
-        "lsblk" => disk_tools::run_lsblk(&joined()),
-        "mkfs" => disk_tools::run_mkfs(&joined()),
-        "fsck" => disk_tools::run_fsck(&joined()),
-        "snap" => disk_tools::run_snap(&joined()),
-        "mount" => disk_tools::run_mount(&joined()),
+        "fdisk" => disk_tools::run_fdisk(args),
+        "lsblk" => disk_tools::run_lsblk(args),
+        "parted" => disk_tools::run_parted(args),
+        "mkfs" => disk_tools::run_mkfs(args),
+        "fsck" => disk_tools::run_fsck(args),
+        "snap" => disk_tools::run_snap(args),
+        "mount" => disk_tools::run_mount(args),
+        "umount" | "unmount" => disk_tools::run_umount(args),
         "dmesg" => log_tools::cmd_dmesg(&joined()),
         "netconsole" => log_tools::cmd_netconsole(&joined()),
         _ => return false,
@@ -149,7 +151,7 @@ pub fn command_list() -> &'static [&'static str] {
         "find", "tee", "wc", "head", "tail", "grep", "egrep", "sort", "uniq", "cut", "tr", "rev",
         "nl", "xxd", "diff", "awk", "basename", "dirname", "seq", "yes", "printf", "xargs",
         "sleep", "ps", "top", "kill", "netstat", "ping", "traceroute", "ip", "curl", "nslookup",
-        "lspci", "irqstat", "fdisk", "lsblk", "mkfs", "mount", "fsck", "snap", "clip", "display",
+        "lspci", "irqstat", "fdisk", "lsblk", "parted", "mkfs", "mount", "umount", "fsck", "snap", "clip", "display",
         "dmesg", "netconsole", "rights", "trace",
     ]
 }
@@ -655,7 +657,10 @@ fn cmd_mv(args: &[String]) {
             errs(&["mv: cannot overwrite directory '", &dst, "'\n"]);
             continue;
         }
-        if exists(&dst) { fs::remove(&dst); }
+        // On FAT `a` and `A` are one file: only its name changes.
+        if fs::rename(&src, &dst) && src.to_lowercase() == dst.to_lowercase() { continue; }
+        if exists(&dst) && exists(&src) { fs::remove(&dst); }
+        if !exists(&src) && exists(&dst) { continue; }
         if fs::rename(&src, &dst) && exists(&dst) && !exists(&src) {
             continue;
         }
@@ -776,27 +781,22 @@ fn cmd_df(args: &[String]) {
     let pct = if heap_total > 0 { used * 100 / heap_total } else { 0 };
     out(&format!("{} {} {} {} {}  {}\n", pad_right("ramfs+cow", 14), pad_left(&fmt(heap_total), 10), pad_left(&fmt(used), 9),
         pad_left(&fmt(heap_free), 9), pad_left(&format!("{}%", pct), 4), "/"));
-    let vols = crate::fs::aeternafs::volumes_info();
-    for v in &vols {
-        let size = (v.total_blocks * 4096) as usize;
-        let avail = (v.free_blocks * 4096) as usize;
+    let row = |name: &str, size: u64, avail: u64, dir: &str| {
+        let (size, avail) = (size as usize, avail as usize);
         let used = size.saturating_sub(avail);
         let pct = if size > 0 { used * 100 / size } else { 0 };
-        let mount = if v.is_root { "(persistent layer of /)" } else { "" };
-        out(&format!("{} {} {} {} {}  {}\n", pad_right(&format!("aeternafs{}", v.disk), 14), pad_left(&fmt(size), 10),
-            pad_left(&fmt(used), 9), pad_left(&fmt(avail), 9), pad_left(&format!("{}%", pct), 4), mount));
+        out(&format!("{} {} {} {} {}  {}\n", pad_right(name, 14), pad_left(&fmt(size), 10),
+            pad_left(&fmt(used), 9), pad_left(&fmt(avail), 9), pad_left(&format!("{}%", pct), 4), dir));
+    };
+    if let Some(v) = crate::fs::aeternafs::root_volume_info() {
+        row(&crate::drivers::parttab::disk_path(v.disk), v.total_blocks * 4096, v.free_blocks * 4096, "(saved files of /)");
     }
-    for i in 0..crate::drivers::disk_count() {
-        if vols.iter().any(|v| v.disk == i) { continue; }
-        if let Some(info) = crate::drivers::disk_info(i) {
-            let size = info.size_mb as usize * 1024 * 1024;
-            out(&format!("{} {} {} {} {}  {}\n", pad_right(&format!("disk{}", i), 14), pad_left(&fmt(size), 10),
-                pad_left("-", 9), pad_left("-", 9), pad_left("-", 4), "(not mounted)"));
-        }
+    for m in crate::fs::volumes::mounted() {
+        if let Some(u) = m.usage() { row(&m.device, u.total, u.free, &m.dir); }
     }
     if !io::out_is_captured() {
         outc("note: the RAM part of / lives in the kernel heap. Size/Avail are the heap's (shared with the kernel);\n", io::FG_DIM);
-        outc("      Used is the total size of all files. aeternafs rows are the disk volume (see `mount`, `fsck`).\n", io::FG_DIM);
+        outc("      Used is the total size of all files. `lsblk` shows disks that are not mounted.\n", io::FG_DIM);
     }
 }
 

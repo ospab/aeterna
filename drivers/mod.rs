@@ -23,7 +23,7 @@ pub mod audio;
 pub mod gpu;
 pub mod nvme;
 pub mod virtio_blk;
-pub mod gpt;
+pub mod parttab;
 pub mod block;
 pub mod driver_trait;
 pub mod registry;
@@ -284,11 +284,12 @@ pub fn bus_label(kind: DiskKind) -> &'static str {
 pub fn dev_name_for_index(idx: usize) -> &'static str {
     if let Some(d) = disk_info(idx) {
         let before = disk_info_count_before(d.index, d.kind);
+        // As many names as DISKS has places.
         match d.kind {
-            DiskKind::Ahci => match before { 0 => "sda", 1 => "sdb", 2 => "sdc", _ => "sdX" },
-            DiskKind::Ata  => match before { 0 => "hda", 1 => "hdb", 2 => "hdc", _ => "hdX" },
+            DiskKind::Ahci => ["sda", "sdb", "sdc", "sdd", "sde", "sdf", "sdg", "sdh"][before],
+            DiskKind::Ata  => ["hda", "hdb", "hdc", "hdd", "hde", "hdf", "hdg", "hdh"][before],
             DiskKind::Nvme => "nvme0n1",
-            DiskKind::Virtio => match before { 0 => "vda", 1 => "vdb", 2 => "vdc", 3 => "vdd", _ => "vdX" },
+            DiskKind::Virtio => ["vda", "vdb", "vdc", "vdd", "vde", "vdf", "vdg", "vdh"][before],
         }
     } else {
         "unknown"

@@ -295,4 +295,9 @@ impl FdTable {
     pub fn open_count(&self) -> usize {
         self.slots.iter().filter(|s| s.is_some()).count()
     }
+
+    /// Is a file open whose path `f` accepts?
+    pub fn any_path(&self, f: &dyn Fn(&str) -> bool) -> bool {
+        self.slots.iter().flatten().any(|e| matches!(&e.ofd.kind, Kind::File(v) if f(&v.path)))
+    }
 }

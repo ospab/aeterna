@@ -246,7 +246,9 @@ pub fn command_allowed(name: &str, args: &[&str]) -> bool {
     if admin() { return true; }
     let first = args.first().copied().unwrap_or("");
     match name {
-        "mkfs" | "fdisk" | "fsck" | "mount" | "umount" | "install" | "dump_disk" | "netconsole" | "ntpdate" => false,
+        "mkfs" | "fsck" | "umount" | "unmount" | "install" | "dump_disk" | "netconsole" | "ntpdate" => false,
+        "mount" => args.is_empty(),
+        "parted" => args.len() < 2 || args[1..] == ["print"],
         "snap" => first == "list",
         "seed" => matches!(first, "" | "status" | "log"),
         "hostname" => args.is_empty(),

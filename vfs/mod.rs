@@ -28,6 +28,7 @@ pub mod cow;
 pub mod aeternafs;
 pub mod persist;
 pub mod procfs;
+pub mod volumes;
 
 // Re-export RamNode for disk_sync (old snapshot reader)
 pub use ramfs::RamNode;
@@ -257,6 +258,22 @@ pub fn mount(path: &str, fs: &'static dyn FileSystem) -> bool {
     true
 }
 
+/// Take a filesystem out of the tree. It is given back; nothing is written here
+/// (vfs/volumes.rs does that).
+pub fn unmount(path: &str) -> Option<&'static dyn FileSystem> {
+    let gone = {
+        let mut mounts = MOUNTS.lock();
+        let i = mounts.iter().position(|m| m.path == path && path != "/")?;
+        mounts.remove(i)
+    };
+    Some(gone.fs)
+}
+
+/// Every path where something is mounted.
+pub fn mounts() -> Vec<String> {
+    MOUNTS.lock().iter().map(|m| m.path.clone()).collect()
+}
+
 /// Register a userspace process as a filesystem server for a given path.
 pub fn register_userspace_fs(path: &str, server_pid: u32, channel_id: u32) -> bool {
     let name = alloc::format!("userfs-{}", server_pid);
@@ -388,10 +405,10 @@ pub fn rename(from: &str, to: &str) -> bool {
     if !allowed(from, true) || !allowed(to, true) { return false; }
     match resolve(from) {
         Some((fs, rel_from)) => {
-            // Compute relative 'to' path within the same mount
+            // Only within one filesystem; a move to another one is a copy (mv does it).
             let rel_to = match resolve(to) {
-                Some((_, rel)) => rel,
-                None => return false,
+                Some((fs_to, rel)) if core::ptr::addr_eq(fs as *const _, fs_to as *const _) => rel,
+                _ => return false,
             };
             fs.rename(&rel_from, &rel_to)
         }

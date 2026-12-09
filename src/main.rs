@@ -330,18 +330,17 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
 
     boot_step("NVMe");
     if ospab_os::drivers::nvme::is_initialized() {
-        let mut nvme_disk = ospab_os::drivers::block::NvmeDisk::new();
-        let gpt_parts = ospab_os::drivers::gpt::parse(&mut nvme_disk).unwrap_or(0);
-        ospab_os::drivers::block::register_devices();
-
-        if gpt_parts > 0 {
-            boot_log!(Status::Ok, "NVMe", "{} GPT partitions", gpt_parts);
+        let parts = ospab_os::drivers::parttab::find("nvme0n1")
+            .map_or(0, |(disk, _)| ospab_os::drivers::parttab::table(disk).parts.len());
+        if parts > 0 {
+            boot_log!(Status::Ok, "NVMe", "{} partitions", parts);
         } else {
-            boot_log!(Status::Ok, "NVMe", "no partition table (use `fdisk`, then `mkfs`)");
+            boot_log!(Status::Ok, "NVMe", "no partitions (see `parted`)");
         }
     } else {
         boot_log!(Status::Absent, "NVMe", "no controller");
     }
+    ospab_os::drivers::block::register_devices();
 
     // /sys/status: boot-time task snapshot (`ps` refreshes it); /dev/audio: writes go to the sound card
     ospab_os::fs::mkdir("/sys");
@@ -431,7 +430,7 @@ const COREUTILS_NAMES: &[&str] = &[
     "false", "env", "pwd", "basename", "dirname", "rev", "nl",
     // Commands that run in the kernel and are reached through the bridge.
     "du", "df", "tree", "find", "xxd", "diff", "awk", "ps", "kill", "netstat", "clip", "display", "ping",
-    "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "mkfs", "fsck", "snap", "mount",
+    "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "parted", "mkfs", "fsck", "snap", "mount", "umount", "unmount",
     "help", "version", "uname", "whoami", "hostname", "date", "free", "lsmem", "uptime", "dmesg", "ntpdate", "netconsole",
     "soundtest", "vol", "mute", "sync", "dump_disk", "changelog", "reboot", "shutdown", "poweroff", "halt",
     "tomato", "seed", "rights", "trace", "grape", "doom", "top", "install", "tutor",

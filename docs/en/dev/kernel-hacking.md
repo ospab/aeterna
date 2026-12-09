@@ -24,7 +24,7 @@ binary with the boot sequence. There is no `[[bin]]` or `[lib]` section in `Carg
 | `arch/x86_64/` | GDT/TSS, IDT and interrupt dispatch, PIC/APIC, TSC, keyboard, mouse, serial, framebuffer and console, panic screen. `boot/` holds the `BootInfo` contract with the loader |
 | `core/` | `scheduler/`, `syscall/` (`mod.rs` table, `objects.rs`, `screen.rs`, `audio.rs`, `net.rs`, `process.rs`, `drv.rs`, `http.rs`, `libc.rs`), `object.rs` (handles and objects), `pcidev.rs`, `proc.rs`, `pipe.rs`, `elf.rs`, `fd.rs`, `stdin.rs`, `sync.rs`, `selftest.rs`. `capability/` and `ipc/` are older code |
 | `mm/` | `physical/` (frames), `virtual/` (page tables), `heap.rs`, `numa/`, `usercopy.rs` |
-| `vfs/` | `mod.rs` (mounts, descriptor calls), `ramfs.rs`, `cow.rs`, `procfs.rs`, `aeternafs.rs`, `disk_sync.rs`, `persist.rs` |
+| `vfs/` | `mod.rs` (mounts, descriptor calls), `ramfs.rs`, `cow.rs`, `procfs.rs`, `aeternafs.rs`, `disk_sync.rs`, `persist.rs`, `volumes.rs` (disks mounted by the user, FAT) |
 | `drivers/` | storage (`ata`, `ahci`, `nvme`, `virtio_blk`, `gpt`, `block`), `audio/`, `gpu/` (VMware SVGA, VMMouse, host clipboard), `registry.rs` |
 | `net/` | NIC drivers, Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS, SNTP, `tls/` |
 | `userland/` | `grape` (editor), `tomato` (packages), `seed` (the `seed status` command); compiled into the kernel |

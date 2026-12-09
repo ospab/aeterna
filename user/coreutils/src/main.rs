@@ -190,8 +190,8 @@ pub fn find_in_path(name: &str) -> Option<String> {
 /// Commands that run in the kernel (docs/en/shell.md, "Native and bridged commands").
 const BRIDGED: &[&str] = &[
     "du", "df", "tree", "find", "xxd", "diff", "awk", "ps", "kill", "netstat", "clip", "display", "ping",
-    "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "mkfs", "fsck", "snap",
-    "mount", "help", "version", "uname", "whoami", "hostname", "date", "free", "lsmem", "uptime", "dmesg",
+    "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "parted", "mkfs", "fsck", "snap",
+    "mount", "umount", "unmount", "help", "version", "uname", "whoami", "hostname", "date", "free", "lsmem", "uptime", "dmesg",
     "ntpdate", "soundtest", "vol", "mute", "sync", "dump_disk", "changelog", "reboot", "shutdown", "poweroff",
     "halt", "tomato", "seed", "rights", "trace",
 ];

@@ -1030,6 +1030,11 @@ pub fn with_current_fds<R>(f: impl FnOnce(&mut crate::core::fd::FdTable) -> R) -
     f(&mut t.fds)
 }
 
+/// A task that holds a file open whose path `f` accepts. SCHED is held: `f` only compares.
+pub fn who_has_open(f: &dyn Fn(&str) -> bool) -> Option<TaskId> {
+    SCHED.lock().tasks.iter().flatten().find(|t| t.fds.any_path(f)).map(|t| t.pid)
+}
+
 /// Rights of the running task (core/rights.rs). Before the scheduler starts: everything.
 pub fn current_rights() -> alloc::sync::Arc<crate::core::rights::Rights> {
     let found = SCHED.lock().cur().map(|t| t.rights.clone());

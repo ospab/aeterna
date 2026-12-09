@@ -8,6 +8,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Entries after March 2026 are grouped by commit date. Since build 193 the version is 1.1.N, where
 N is the build number minus 192 ([Building](docs/en/building.md)).
 
+## 2026-12-10
+
+### Added
+
+- Disks: `parted` (GPT: new table, add, rename and remove partitions) and `umount`. `mount` and `mkfs`
+  work with FAT32, FAT16 and (mount only) FAT12 next to AeternaFS, `mount -r` mounts for reading.
+  See [Disks](docs/en/disks.md).
+- [Porting a program](docs/en/dev/porting.md): what can be ported and how.
+
+### Fixed
+
+- `mkfs` formatted a partition with data (also of another system) without asking. Now it names what is
+  there and needs `--yes`.
+- A partition could be mounted twice or formatted while mounted.
+- `mv` between two filesystems renamed the file on the wrong one; now it copies and removes.
+- A second disk without a system could hide the installed system at boot.
+
 ## 2026-12-09
 
 ### Added

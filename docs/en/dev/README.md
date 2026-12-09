@@ -9,6 +9,7 @@ shell command, or a change in the kernel. It is written for someone who has used
 | [Your first program](first-program.md) | Create a crate, build it, pack it, install it in a VM, debug it. |
 | [liboos reference](liboos.md) | Every public function of the ring 3 runtime, with examples. |
 | [C programs](c-programs.md) | Build C programs with `oos-cc` and the musl-based C library; what it supports and lacks. |
+| [Porting a program](porting.md) | What can be ported, the steps for C, Rust and window programs, what Python needs. |
 | [Writing a game](games.md) | Screen, raw keyboard, sound, frame pacing, heap size. |
 | [Kernel hacking](kernel-hacking.md) | Code map; adding a shell command, a system call or a driver. |
 | [Drivers in ring 3](drivers.md) | Driver packages, `devmgr`, `libdriver`, writing a driver (e1000 example). |

@@ -21,6 +21,8 @@ ed25519-dalek = { version = "2", default-features = false }
 
 # AeternaFS v2: copy-on-write filesystem (no_std + alloc, no host devices)
 aeternafs = { path = "fs/aeternafs", default-features = false }
+# FAT12/16/32 (no_std + alloc)
+oos-fat = { path = "fs/fat" }
 
 # oos-ui: software UI toolkit (gui/), used by the guidemo command
 oos-ui = { path = "gui" }

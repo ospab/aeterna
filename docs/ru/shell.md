@@ -50,7 +50,7 @@
 |---|---|
 | файлы | `du df tree find xxd diff awk` |
 | система | `ps kill help version uname whoami hostname date free lsmem uptime dmesg sync changelog reboot shutdown` |
-| диски, сеть | `lsblk fdisk mkfs mount fsck snap ip ping nslookup curl traceroute netstat ntpdate netconsole lspci irqstat` |
+| диски, сеть | `lsblk fdisk parted mkfs mount umount fsck snap ip ping nslookup curl traceroute netstat ntpdate netconsole lspci irqstat` |
 | приложения | `tomato seed clip display soundtest vol mute dump_disk` |
 
 `grape`, `doom`, `top`, `install` и `tutor` рисуют на всём экране или сами читают клавиатуру; под
@@ -103,7 +103,8 @@
 - Система: `version [-a]`, `uname`, `date`, `uptime`, `hostname`, `free`, `lsmem`, `ps [aux]`,
   `top`, `kill`, `dmesg` (весь журнал ядра; см. [Сеть](networking.md#журнал-ядра-dmesg-и-netconsole)),
   `lspci`, `irqstat`, `shutdown`, `reboot`.
-- Диски: `lsblk`, `fdisk -l`, `mkfs`, `mount`, `fsck`, `snap`, `install`.
+- Диски: `lsblk`, `fdisk -l`, `parted`, `mkfs`, `mount`, `umount`, `fsck`, `snap`, `install`. См.
+  [Диски](disks.md).
 - Сеть: `ip` (`ip a`, `ip link`, `ip r`), `ping`, `nslookup`, `curl`, `traceroute`, `netstat`,
   `ntpdate`. См. [Сеть](networking.md).
 - Приложения: `grape` (текстовый редактор), `tomato` (пакеты), `doom`, `soundtest`, `vol`, `clip`.

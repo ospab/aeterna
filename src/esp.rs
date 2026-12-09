@@ -842,6 +842,10 @@ pub fn prepare<'a>(img: SystemImage<'a>) -> Res<Plan<'a>> {
         f.disk, f.part_no, if f.layout == Layout::Erase { "whole-disk install" } else { "alongside install" }, f.layout.dir_text()
     ));
 
+    if let Some(d) = crate::fs::volumes::in_use(f.disk, f.fat.dev.base, f.fat.dev.sectors).filter(|d| d != "/") {
+        return Err(format!("the EFI System Partition is mounted on {}; umount it first", d));
+    }
+
     // Previous kernel: rotate only when the current one is confirmed good.
     let st = read_state_from(&f);
     let rotate = !matches!(&st, Some(s) if s.pending || s.failed);

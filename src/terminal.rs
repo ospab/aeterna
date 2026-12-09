@@ -864,7 +864,11 @@ fn dispatch_console(command: &str, args: &str) -> bool {
         "changelog" => cmd_changelog(),
         "reboot"  => cmd_reboot(),
         "shutdown" | "poweroff" | "halt" => cmd_shutdown(),
-        "install" => crate::installer::run(),
+        "install" => match fs::volumes::mounted().first() {
+            // The installer writes to the disks behind the back of a mounted volume.
+            Some(m) => ospab_os::userspace::plum::io::err(&alloc::format!("install: {} is mounted on {}; umount it first\n", m.device, m.dir)),
+            None => crate::installer::run(),
+        },
         "history" => cmd_history(),
         "tutor"   => cmd_tutor(args),
         "grape"   => cmd_grape(args),
@@ -946,9 +950,11 @@ const HELP: &[HelpSection] = &[
         ("lock / logout",    "ask for the password / for the next user"),
     ]},
     HelpSection { title: "Storage", cmds: &[
-        ("lsblk",            "disks"),
-        ("fdisk -l",         "partition tables"),
-        ("mkfs / mount",     "AeternaFS format / mount"),
+        ("lsblk",            "disks, partitions and what they hold"),
+        ("parted <disk>",    "partitions: show, make, remove"),
+        ("mkfs <part>",      "new volume: AeternaFS or FAT (-t fat32)"),
+        ("mount <part>",     "open a disk in /mnt; alone: what is mounted"),
+        ("umount <dir>",     "save everything and let the disk go"),
         ("dump_disk",        "hex dump of the persistence sector"),
         ("install",          "install to disk (GPT + FAT32)"),
     ]},
@@ -1136,9 +1142,21 @@ fn help_detail(topic: &str) {
             "Screen mode and console font size. 'display set fullhd' and 'display auto'",
             "need the VMware SVGA adapter; on other machines only the boot mode exists.",
         ]),
-        "mount" => help_line("mount [device dir]", &[
-            "Without arguments: mounted volumes. Example: mount /dev/nvme0n1p3 /mnt",
-            "Device names: /dev/nvme0n1pN /dev/sdaN /dev/vdaN /dev/hdaN (see fdisk -l).",
+        "mount" => help_line("mount [-r] [partition [directory]]", &[
+            "Open a partition with AeternaFS or FAT, by default in /mnt/<its name>.",
+            "Alone: what is mounted. -r: read only. Example: mount /dev/sda1 /mnt/photos",
+        ]),
+        "umount" | "unmount" => help_line("umount <directory or partition>", &[
+            "Write everything and let the disk go. Refused while a file on it is open.",
+        ]),
+        "mkfs" => help_line("mkfs [-t aeternafs|fat32|fat16] <partition> [label]", &[
+            "Make an empty volume. FAT32 is for disks that Windows reads too.",
+            "A partition with something on it needs --yes.",
+        ]),
+        "parted" => help_line("parted <disk> [mklabel gpt | mkpart name [size] | rm n | name n new]", &[
+            "Show and change the partitions of a disk (GPT).",
+            "A new disk: parted /dev/sdb mklabel gpt, then parted /dev/sdb mkpart data,",
+            "mkfs /dev/sdb1, mount /dev/sdb1. What destroys data needs --yes.",
         ]),
         "fdisk" => help_line("fdisk -l", &[
             "Partition tables of all disks (GPT and MBR). Read-only.",
@@ -2077,12 +2095,14 @@ fn tutor_fs() {
 
 fn tutor_disk() {
     tutor_title("Disks");
-    puts("Storage drivers: ATA PIO (IDE), AHCI (SATA) and NVMe. GPT partition\n");
-    puts("tables can be read and written by the installer.\n");
+    puts("Storage drivers: ATA PIO (IDE), AHCI (SATA), NVMe and virtio. Volumes:\n");
+    puts("AeternaFS and FAT12/16/32. USB disks are not supported yet.\n");
 
     tutor_head("Try");
-    tutor_try("lsblk", "list disks");
-    tutor_try("fdisk -l", "partition tables");
+    tutor_try("lsblk", "disks, partitions and what they hold");
+    tutor_try("parted /dev/sda", "the partitions of one disk");
+    tutor_try("mount /dev/sda1", "open a partition in /mnt/sda1");
+    tutor_try("umount /mnt/sda1", "let it go");
     tutor_try("dump_disk", "raw view of the persistence sector");
     tutor_try("install", "install to a disk (GPT + FAT32)");
 
