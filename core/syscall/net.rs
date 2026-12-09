@@ -34,6 +34,7 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use crate::core::rights;
 use crate::core::scheduler::{self, Capability};
 use crate::core::sync::{rank, IrqSpinLock};
 use crate::mm::usercopy;
@@ -239,7 +240,7 @@ fn wait_for(timeout_ms: u64, mut ready: impl FnMut() -> bool) -> bool {
 
 /// 340
 pub fn sock_open(kind: u64) -> i64 {
-    if !can_net() {
+    if !can_net() || !rights::net() {
         return E::PermissionDenied as i64;
     }
     reap_orphans();
@@ -322,6 +323,9 @@ pub fn sock_connect(id: u64, ip: u64, port: u64) -> i64 {
     }
     reap_orphans();
     let addr = ip_of(ip);
+    if !rights::connect(addr) {
+        return E::PermissionDenied as i64;
+    }
     let me = scheduler::current_pid();
     {
         let mut t = SOCKS.lock();
@@ -379,7 +383,7 @@ pub fn sock_connect(id: u64, ip: u64, port: u64) -> i64 {
 
 /// 343. TCP socket bound to a port starts accepting connections.
 pub fn sock_listen(id: u64) -> i64 {
-    if !can_net() {
+    if !can_net() || !rights::serve() {
         return E::PermissionDenied as i64;
     }
     let port = match with_sock(id, |s| {
@@ -566,7 +570,7 @@ pub fn sock_send(id: u64, buf: u64, len: u64, flags: u64) -> i64 {
 
 /// 346. UDP only: one datagram to `ip:port`.
 pub fn sock_sendto(id: u64, buf: u64, len: u64, ip: u64, port: u64) -> i64 {
-    if !can_net() {
+    if !can_net() || !rights::send_to(ip_of(ip)) {
         return E::PermissionDenied as i64;
     }
     if port == 0 || port > u16::MAX as u64 {
@@ -847,14 +851,20 @@ pub fn net_resolve(name: u64, len: u64, out: u64) -> i64 {
     if name.is_empty() {
         return E::InvalidArgument as i64;
     }
+    if !rights::host(name) {
+        return E::PermissionDenied as i64;
+    }
     if crate::net::resolver::parse_ipv4(name).is_none() && !crate::net::is_up() {
         return E::IoError as i64;
     }
     match crate::net::resolver::resolve_host(name) {
-        Ok(ip) => match usercopy::copy_to_user(out, &ip) {
-            Ok(()) => 0,
-            Err(e) => uerr(e),
-        },
+        Ok(ip) => {
+            rights::resolved(ip);
+            match usercopy::copy_to_user(out, &ip) {
+                Ok(()) => 0,
+                Err(e) => uerr(e),
+            }
+        }
         Err(_) => E::NotFound as i64,
     }
 }

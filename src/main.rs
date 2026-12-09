@@ -434,7 +434,7 @@ const COREUTILS_NAMES: &[&str] = &[
     "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "mkfs", "fsck", "snap", "mount",
     "help", "version", "uname", "whoami", "hostname", "date", "free", "lsmem", "uptime", "dmesg", "ntpdate", "netconsole",
     "soundtest", "vol", "mute", "sync", "dump_disk", "changelog", "reboot", "shutdown", "poweroff", "halt",
-    "tomato", "seed", "grape", "doom", "top", "install", "tutor",
+    "tomato", "seed", "rights", "trace", "grape", "doom", "top", "install", "tutor",
 ];
 
 /// Rewrite the `consoled` line of /etc/seed.conf: `Some(line)` sets it, `None` removes it.
@@ -665,7 +665,11 @@ fn proc_self_test() -> bool {
         ospab_os::fs::mkdir("/tmp");
     }
     ospab_os::fs::write_file("/tmp/proctest", PROCTEST);
-    ospab_os::fs::write_file("/tmp/seed", SEED);
+    // In a system directory: there a program has the rights of the one that starts it.
+    for d in ["/usr", "/usr/sbin"] {
+        if !ospab_os::fs::exists(d) { ospab_os::fs::mkdir(d); }
+    }
+    ospab_os::fs::write_file("/usr/sbin/seed-test", SEED);
     let settle = || {
         for _ in 0..20 {
             scheduler::sys_yield();
@@ -693,7 +697,7 @@ fn proc_self_test() -> bool {
     ospab_os::arch::x86_64::panic::set_quiet_process_faults(false);
     settle();
     ospab_os::fs::remove("/tmp/proctest");
-    ospab_os::fs::remove("/tmp/seed");
+    ospab_os::fs::remove("/usr/sbin/seed-test");
     let frames_lost = frames0 as i64 - ospab_os::mm::physical::frames_free() as i64;
     let objs = ospab_os::core::object::live_objects() as i64 - objs0 as i64;
     let pipes = ospab_os::core::pipe::live_pipes() as i64 - pipes0 as i64;

@@ -523,7 +523,8 @@ pub fn wait_fg(pids: &[u32]) -> i32 {
     }
     let mut st = 0;
     for &p in pids {
-        st = match process::wait_pid(p) {
+        let done = if tty_fd.is_some() && sh().interactive { wait_and_ask(p, pids) } else { process::wait_pid(p) };
+        st = match done {
             Ok(s) => match (s.code(), s.signal()) {
                 (Some(c), _) => c,
                 (_, Some(9)) => 130,
@@ -540,6 +541,44 @@ pub fn wait_fg(pids: &[u32]) -> i32 {
         }
     }
     st
+}
+
+/// Wait for `pid`. Meanwhile programs may want something their command did not give them: ask.
+fn wait_and_ask(pid: u32, fg: &[u32]) -> process::Result<process::Status> {
+    let start = liboos::uptime_ticks();
+    loop {
+        if let Some((_, s)) = process::wait(Some(pid), true)? { return Ok(s); }
+        if let Some(q) = liboos::rights::take(true) {
+            ask(&q);
+            tty::set_foreground(0, fg);
+        }
+        // Short commands are not slowed down by a whole tick.
+        if liboos::uptime_ticks() < start + 2 { liboos::yield_now() } else { liboos::screen::sleep_ms(10) }
+    }
+}
+
+fn ask(q: &liboos::rights::Question) {
+    use liboos::rights::Answer;
+    let mode = tty::mode(0).max(0) as u32;
+    tty::set_mode(0, tty::MODE_RAW | tty::MODE_NOECHO);
+    tty::set_foreground(0, &[]); // Ctrl+C arrives as a byte and means no
+    wr(1, &format!("\n{} wants to {}.  [o] this time  [a] always  [n] no: ", q.program, q.what));
+    let shown = liboos::uptime_ticks();
+    let a = loop {
+        let mut b = [0u8; 1];
+        if liboos::read(0, &mut b) <= 0 { break Answer::No; }
+        // What was typed for the program before the question appeared is not an answer.
+        if liboos::uptime_ticks() < shown + 40 { continue; }
+        match b[0] {
+            b'o' | b'O' => break Answer::Once,
+            b'a' | b'A' => break Answer::Always,
+            b'n' | b'N' | b'\n' | b'\r' | 0x1b | 3 => break Answer::No,
+            _ => {}
+        }
+    };
+    wr(1, match a { Answer::Once => "this time\n", Answer::Always => "always\n", Answer::No => "no\n" });
+    tty::set_mode(0, mode);
+    liboos::rights::answer(q.id, a);
 }
 
 // ─── Pipelines ──────────────────────────────────────────────────────────────

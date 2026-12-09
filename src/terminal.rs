@@ -921,6 +921,8 @@ const HELP: &[HelpSection] = &[
     HelpSection { title: "Apps", cmds: &[
         ("grape [file]",     "text editor"),
         ("tomato",           "package manager"),
+        ("rights [prog]",    "what programs may do; allow, deny, log"),
+        ("trace [prog]",     "what programs used, what was refused"),
         ("seed",             "service list"),
         ("doom",             "DOOM (if the WAD was bundled)"),
     ]},

@@ -599,7 +599,7 @@ impl T {
         if !liboos::fs::write_file(conf, text.as_bytes()) {
             return Err(String::from("cannot write the conf"));
         }
-        let seed = "/tmp/seed";
+        let seed = "/usr/sbin/seed-test";
         let c = process::Command::new(seed)
             .arg("--conf")
             .arg(conf)

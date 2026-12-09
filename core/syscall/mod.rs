@@ -16,6 +16,8 @@ instruction to jump to our handler entry point.
 
 extern crate alloc;
 
+use crate::core::rights;
+
 pub mod audio;
 pub mod kcmd;
 pub mod drv;
@@ -289,6 +291,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (407, |a| crate::core::tty::tty_create(a.arg1)),
     (408, |a| crate::core::tty::tty_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
     (409, |a| kcmd::kcmd(a.arg1, a.arg2)),
+    (410, |a| rights_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
     // C library support (docs/en/dev/c-programs.md)
     (380, |a| libc::set_fs_base(a.arg1)),
     (381, |_| libc::clock_real_ns()),
@@ -304,7 +307,44 @@ fn proc_signal(pid: u64, signal: u64) -> i64 {
     if pid > u32::MAX as u64 || signal > 64 {
         return -1;
     }
+    if !rights::processes(pid as u32) {
+        return -2;
+    }
     scheduler::signal_user_pid(pid as u32, signal as u32)
+}
+
+/// 410: rights(op, a, b, c). Questions of programs to the user (core/rights.rs). Only for a
+/// program with the rights of the session: a shell, the desktop.
+/// op 0: take a question; `a` is a buffer of `b` bytes for "program\nwhat it wants to do".
+///       `c` 1: only of programs the caller started (a shell), 0: what no shell has taken.
+///       Returns the number of the question, 0 if there is none.
+/// op 1: answer question `a`: `b` 0 = no, 1 = this time, 2 = always.
+/// op 2: 1 if question `a` still waits, else 0.
+fn rights_ctl(op: u64, a: u64, b: u64, c: u64) -> i64 {
+    if !rights::full() {
+        return SyscallError::PermissionDenied as i64;
+    }
+    match op {
+        0 => {
+            if !crate::mm::usercopy::range_ok(a, b as usize) { return SyscallError::BadAddress as i64; }
+            let Some((id, prog, sentence)) = rights::take_question(c == 1) else { return 0 };
+            let text = alloc::format!("{}\n{}\0", prog, sentence);
+            let n = text.len().min(b as usize);
+            match crate::mm::usercopy::copy_to_user(a, &text.as_bytes()[..n]) {
+                Ok(()) => id as i64,
+                Err(e) => {
+                    rights::answer(id, rights::Answer::No);
+                    SyscallError::from(e) as i64
+                }
+            }
+        }
+        1 => {
+            let answer = match b { 2 => rights::Answer::Always, 1 => rights::Answer::Once, _ => rights::Answer::No };
+            if rights::answer(a as u32, answer) { 0 } else { SyscallError::NotFound as i64 }
+        }
+        2 => rights::question_open(a as u32) as i64,
+        _ => SyscallError::InvalidArgument as i64,
+    }
 }
 
 /// Dispatch a syscall by looking up the number in the dispatch table
@@ -798,12 +838,31 @@ fn syscall_open(path_ptr: u64, path_len: u64, flags: u64) -> i64 {
     }
 
     match crate::mm::usercopy::read_user_str(path_ptr, path_len as usize, MAX_PATH) {
-        Ok(path) => match crate::fs::open_into_table(&path, flags, 0, cloexec) {
-            Some(fd) => fd as i64,
-            None => -1,
-        },
+        Ok(path) => {
+            let path = rights::clean(&path);
+            let allowed = match flags & 3 {
+                0 => rights::read(&path),
+                1 => rights::write(&path),
+                _ => rights::write(&path) && rights::read(&path),
+            };
+            if !allowed {
+                return SyscallError::PermissionDenied as i64;
+            }
+            match crate::fs::open_into_table(&path, flags, 0, cloexec) {
+                Some(fd) => fd as i64,
+                None => -1,
+            }
+        }
         Err(e) => SyscallError::from(e) as i64,
     }
+}
+
+/// A path argument of a system call, in the one form that the rights check and the file system
+/// both get (`rights::clean`).
+fn user_path(ptr: u64, len: u64) -> Result<alloc::string::String, i64> {
+    crate::mm::usercopy::read_user_str(ptr, len as usize, 256)
+        .map(|p| rights::clean(&p))
+        .map_err(|e| SyscallError::from(e) as i64)
 }
 
 /// Added to the `open` flags: set close-on-exec on the new descriptor.
@@ -846,47 +905,54 @@ fn syscall_close(fd: u64) -> i64 {
 
 fn syscall_mkdir(path_ptr: u64, path_len: u64) -> i64 {
     if !can_fs_write() { return SyscallError::PermissionDenied as i64; }
-    let path = match crate::mm::usercopy::read_user_str(path_ptr, path_len as usize, 256) {
+    let path = match user_path(path_ptr, path_len) {
         Ok(p) => p,
-        Err(e) => return SyscallError::from(e) as i64,
+        Err(e) => return e,
     };
+    // A directory that is there already: programs make sure of theirs this way. Nothing to allow.
+    if crate::fs::exists(&path) { return SyscallError::InvalidArgument as i64; }
+    if !rights::write(&path) { return SyscallError::PermissionDenied as i64; }
     if crate::fs::mkdir(&path) { 0 } else { SyscallError::InvalidArgument as i64 }
 }
 
 fn syscall_remove(path_ptr: u64, path_len: u64) -> i64 {
     if !can_fs_write() { return SyscallError::PermissionDenied as i64; }
-    let path = match crate::mm::usercopy::read_user_str(path_ptr, path_len as usize, 256) {
+    let path = match user_path(path_ptr, path_len) {
         Ok(p) => p,
-        Err(e) => return SyscallError::from(e) as i64,
+        Err(e) => return e,
     };
+    if !crate::fs::exists(&path) { return SyscallError::NotFound as i64; }
+    if !rights::write(&path) { return SyscallError::PermissionDenied as i64; }
     if crate::fs::remove(&path) { 0 } else { SyscallError::NotFound as i64 }
 }
 
 fn syscall_rename(from_ptr: u64, from_len: u64, to_ptr: u64, to_len: u64) -> i64 {
     if !can_fs_write() { return SyscallError::PermissionDenied as i64; }
-    let from = match crate::mm::usercopy::read_user_str(from_ptr, from_len as usize, 256) {
+    let from = match user_path(from_ptr, from_len) {
         Ok(p) => p,
-        Err(e) => return SyscallError::from(e) as i64,
+        Err(e) => return e,
     };
-    let to = match crate::mm::usercopy::read_user_str(to_ptr, to_len as usize, 256) {
+    let to = match user_path(to_ptr, to_len) {
         Ok(p) => p,
-        Err(e) => return SyscallError::from(e) as i64,
+        Err(e) => return e,
     };
+    if !rights::write(&from) || !rights::write(&to) { return SyscallError::PermissionDenied as i64; }
     if crate::fs::rename(&from, &to) { 0 } else { SyscallError::InvalidArgument as i64 }
 }
 
 fn syscall_stat(path_ptr: u64, path_len: u64, buf_ptr: u64) -> i64 {
     if !can_fs_read() { return SyscallError::PermissionDenied as i64; }
-    let path = match crate::mm::usercopy::read_user_str(path_ptr, path_len as usize, 256) {
+    let path = match user_path(path_ptr, path_len) {
         Ok(p) => p,
-        Err(e) => return SyscallError::from(e) as i64,
+        Err(e) => return e,
     };
     let st = match crate::fs::stat(&path) {
         Some(s) => s,
         None => return SyscallError::NotFound as i64,
     };
     let mut out = [0u8; 16];
-    out[0..8].copy_from_slice(&(st.size as u64).to_le_bytes());
+    let size = if rights::details(&path) { st.size as u64 } else { 0 };
+    out[0..8].copy_from_slice(&size.to_le_bytes());
     out[8] = if st.node_type == crate::fs::NodeType::Directory { 1 } else { 0 };
     if let Err(e) = crate::mm::usercopy::copy_to_user(buf_ptr, &out) {
         return SyscallError::from(e) as i64;

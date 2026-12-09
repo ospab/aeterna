@@ -1196,6 +1196,8 @@ pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, alloc::strin
     let mut cur = String::from(url);
     for _hop in 0..=5usize {
         let (use_tls, host, port, path) = parse_url(&cur)?;
+        // On behalf of a program (system call 280): every hop of a redirect is checked.
+        if !crate::core::rights::host(&host) { return Err(String::from("not allowed")); }
         let conn = open_tcp(&host, port)?;
         let req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tomato/1.0 (æterna)\r\nAccept: */*\r\nConnection: close\r\n\r\n",

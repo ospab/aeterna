@@ -279,12 +279,14 @@ pub fn spawn(spec: SpawnSpec) -> Result<u32, i64> {
     let argv: Vec<&str> = spec.argv.iter().map(|s| s.as_str()).collect();
     let envp: Vec<&str> = spec.envp.iter().map(|s| s.as_str()).collect();
     let me = scheduler::current_pid();
+    let rights = crate::core::rights::for_program(&spec.path, &argv, &envp);
     elf::spawn_ex(SpawnOpts {
         name,
         image: &image,
         args: &argv,
         envp: &envp,
         caps: spec.caps,
+        rights,
         handles: &[],
         fds: Some(fds),
         ppid: Some(me),

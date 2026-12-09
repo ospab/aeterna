@@ -113,6 +113,8 @@ pub struct TaskControlBlock {
     pub name: [u8; 24],
     pub name_len: u8,
     pub capabilities: alloc::vec::Vec<Capability>,
+    /// Which files, hosts and programs the capabilities may be used on (core/rights.rs).
+    pub rights: alloc::sync::Arc<crate::core::rights::Rights>,
     pub preemption_disabled: bool,
     pub med_id: Option<u64>,
     /// Saved x87/SSE state.
@@ -264,6 +266,7 @@ fn new_tcb(name: &str, priority: Priority) -> TaskControlBlock {
         name: task_name,
         name_len,
         capabilities: alloc::vec::Vec::new(),
+        rights: alloc::sync::Arc::new(crate::core::rights::Rights::full()),
         preemption_disabled: false,
         med_id: None,
         fx: FxArea::initial(),
@@ -461,6 +464,7 @@ pub fn spawn_user_task(
     capabilities: alloc::vec::Vec<Capability>,
 ) -> Option<TaskId> {
     spawn_user_task_fds(name, priority, cr3, entry, user_stack, capabilities,
+        alloc::sync::Arc::new(crate::core::rights::Rights::full()),
         crate::core::fd::FdTable::with_console())
 }
 
@@ -474,6 +478,7 @@ pub fn spawn_user_task_fds(
     entry: u64,
     user_stack: u64,
     capabilities: alloc::vec::Vec<Capability>,
+    rights: alloc::sync::Arc<crate::core::rights::Rights>,
     fds: crate::core::fd::FdTable,
 ) -> Option<TaskId> {
     use crate::arch::x86_64::gdt_simple;
@@ -498,6 +503,7 @@ pub fn spawn_user_task_fds(
     tcb.instruction_pointer = entry;
     tcb.has_frame = true;
     tcb.capabilities = capabilities;
+    tcb.rights = rights;
     tcb.kstack_phys = kstack_phys;
     tcb.kstack_top = kstack_top;
     tcb.fds = fds;
@@ -1022,6 +1028,18 @@ pub fn with_current_fds<R>(f: impl FnOnce(&mut crate::core::fd::FdTable) -> R) -
     let mut s = SCHED.lock();
     let t = s.cur().expect("current task");
     f(&mut t.fds)
+}
+
+/// Rights of the running task (core/rights.rs). Before the scheduler starts: everything.
+pub fn current_rights() -> alloc::sync::Arc<crate::core::rights::Rights> {
+    let found = SCHED.lock().cur().map(|t| t.rights.clone());
+    found.unwrap_or_else(|| alloc::sync::Arc::new(crate::core::rights::Rights::full()))
+}
+
+/// Replace the rights of the running task (an answer of the user).
+pub fn set_current_rights(r: alloc::sync::Arc<crate::core::rights::Rights>) {
+    let old = SCHED.lock().cur().map(|t| core::mem::replace(&mut t.rights, r));
+    drop(old); // outside the lock
 }
 
 /// Record the Reply object (+1) the running task is blocked on (0 = none), so the reaper

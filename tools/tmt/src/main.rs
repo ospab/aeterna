@@ -158,6 +158,8 @@ struct Manifest {
     /// loaders), dest is one of esp:kernel, esp:loader, esp:bios.
     kind: String,
     files: Vec<(String, String)>, // (src, dest)
+    /// What the programs of the package may do without asking (docs/en/rights.md).
+    rights: Vec<String>,
     /// `[driver]` table: match rules (`pci:VVVV:DDDD`, `pci-class:CC:SS`, hex) and the
     /// executable (default: the first file). A package with rules is a driver package.
     driver_match: Vec<String>,
@@ -279,6 +281,7 @@ fn parse_manifest(text: &str) -> Res<Manifest> {
                 "description" => m.description = unquote(v).map_err(ctx)?,
                 "arch" => m.arch = unquote(v).map_err(ctx)?,
                 "depends" => m.depends = parse_str_array(v).map_err(ctx)?,
+                "rights" => m.rights = parse_str_array(v).map_err(ctx)?,
                 "kind" => {
                     m.kind = unquote(v).map_err(ctx)?;
                     if m.kind != "system" && m.kind != "normal" {
@@ -317,6 +320,17 @@ fn valid_driver_match(r: &str) -> bool {
     match p.as_slice() {
         ["pci", v, d] => hex(v, 4) && hex(d, 4),
         ["pci-class", c, s] => hex(c, 2) && hex(s, 2),
+        _ => false,
+    }
+}
+
+/// The same lines as `valid_line` in core/rights.rs.
+fn valid_right(r: &str) -> bool {
+    let (word, rest) = r.split_once(' ').unwrap_or((r, ""));
+    match word {
+        "net" => !rest.contains(' '),
+        "processes" | "files" | "session" => rest.is_empty(),
+        "read" | "write" => rest.starts_with('/') || rest.starts_with("~/"),
         _ => false,
     }
 }
@@ -493,6 +507,21 @@ fn cmd_pack(args: &[String]) -> Res<()> {
     }
     if files.is_empty() {
         return Err("manifest lists no files".into());
+    }
+    if let Some((d, _)) = files.iter().find(|(d, _)| d.starts_with("/usr/lib/rights/")) {
+        return Err(format!("dest `{}`: use the key `rights`", d));
+    }
+    if !m.rights.is_empty() {
+        if let Some(r) = m.rights.iter().find(|r| !valid_right(r)) {
+            return Err(format!("rights `{}`: use net, net HOST, read PATH, write PATH, files, processes or session", r));
+        }
+        let programs: Vec<String> = files.iter().filter_map(|(d, _)| d.strip_prefix("/usr/bin/")).map(String::from).collect();
+        if programs.is_empty() {
+            return Err("`rights` needs a program in /usr/bin".into());
+        }
+        for p in programs {
+            files.push((format!("/usr/lib/rights/{}", p), format!("{}\n", m.rights.join("\n")).into_bytes()));
+        }
     }
     if !m.driver_match.is_empty() {
         if m.kind == "system" {

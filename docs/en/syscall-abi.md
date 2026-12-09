@@ -220,7 +220,8 @@ Implementation: `core/tty.rs`, `core/syscall/kcmd.rs`; wrappers in `user/liboos/
 |---|---|---|
 | 407 | tty_create | fds_out* (three u32) → 0. Needs Framebuf or System. Writes: the slave descriptor (kind Tty), the master read end (what clients wrote), the master write end (what clients read). The caller becomes the console server, unless there is one or the caller is a superprogram |
 | 408 | tty_ctl | fd (a Tty descriptor), op, a, b → value |
-| 409 | kcmd | req*, req_len → exit status of the command. Needs Spawn or System |
+| 409 | kcmd | req*, req_len → exit status of the command. Needs Spawn or System, and the rights of the session |
+| 410 | rights | op, a, b, c → value. Needs the rights of the session ([Rights](rights.md)) |
 
 The slave works with `read`, `write`, `dup`, `spawn` (fd maps) like any descriptor. `read` sleeps
 until the console server has written input; it returns 0 at end of input (a flag set by op 5, or
@@ -234,6 +235,13 @@ kill the foreground set, returns how many (server only); 5 end of input for the 
 (server); 6 get size (columns << 16 | rows); 7 set size (server); 8 ready: the first client
 runs (server; the kernel keeps its console off); 9 number of pids in the foreground set. "Server"
 means the Framebuf or System capability.
+
+`rights` operations: 0 take a question (a, b = buffer for "program\nwhat it wants to do"; c = 1 for
+a shell: only programs the caller started; c = 0: what no shell has taken) → number of the
+question, 0 if there is none; 1 answer (a = number, b = 0 no, 1 this time, 2 always); 2 is the
+question with number a still open. Opening, changing and listing files, starting programs,
+signals, `connect`, `listen`, `sendto` and `resolve` check the rights of the program. They can wait
+for the answer of the user. A refusal is PermissionDenied (-2).
 
 `kcmd` request: `u64 out_ptr, u64 out_cap, u64 out_len` (filled in: bytes written), then
 NUL-terminated strings: the working directory, argv[0], argv[1]... The output (stdout and stderr

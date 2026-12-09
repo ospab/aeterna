@@ -4,6 +4,7 @@ description = "System monitor for ospab.os: full-screen text version (sysmon) an
 arch = "x86_64"
 gui = "both"
 depends = []
+rights = ["processes"]
 
 [[files]]
 src = "../target/x86_64-unknown-oos/release/sysmon"

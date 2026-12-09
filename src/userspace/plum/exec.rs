@@ -598,7 +598,7 @@ fn find_in_path(name: &str) -> Option<String> {
 fn exec_file(name: &str, path: &str, args: &[String]) -> i32 {
     let data = crate::fs::read_file(path).unwrap_or_default();
     if data.starts_with(b"\x7FELF") {
-        run_elf(name, &data, args)
+        run_elf(name, path, &data, args)
     } else {
         super::builtins::run_script(path, args)
     }
@@ -607,7 +607,7 @@ fn exec_file(name: &str, path: &str, args: &[String]) -> i32 {
 /// Spawn an ELF program, wait for it and return its exit code. Ctrl+C kills it.
 /// The program's stdout and stderr go to the console (and the serial port); its stdin is the
 /// console line discipline (core/stdin.rs). Output is not yet capturable by pipes.
-fn run_elf(name: &str, image: &[u8], args: &[String]) -> i32 {
+fn run_elf(name: &str, path: &str, image: &[u8], args: &[String]) -> i32 {
     use crate::core::scheduler::{self, Capability};
     let mut argv: Vec<&str> = Vec::with_capacity(args.len() + 1);
     argv.push(name);
@@ -631,6 +631,7 @@ fn run_elf(name: &str, image: &[u8], args: &[String]) -> i32 {
         args: &argv,
         envp: &envp,
         caps,
+        rights: crate::core::rights::for_program(path, &argv, &envp),
         handles: &[],
         fds: None,
         ppid: None,
@@ -660,6 +661,7 @@ fn run_elf(name: &str, image: &[u8], args: &[String]) -> i32 {
             killed = true;
             break;
         }
+        rights_question();
         scheduler::sys_yield();
     }
     let code = scheduler::wait_pid(pid);
@@ -674,6 +676,32 @@ fn run_elf(name: &str, image: &[u8], args: &[String]) -> i32 {
         Some(c) => (c & 0xFF) as i32,
         None => 0,
     }
+}
+
+/// A program wants something its command did not give it (core/rights.rs): ask the user.
+/// Not while a program has the screen or the keyboard: the desktop asks then.
+fn rights_question() {
+    use crate::arch::x86_64::{framebuffer, idt, keyboard};
+    use crate::core::rights::{self, Answer};
+    if framebuffer::screen_owner() != 0 || keyboard::raw_owner() != 0 { return; }
+    let Some((id, prog, what)) = rights::take_question(true) else { return };
+    io::echo(&alloc::format!("\n{} wants to {}.  [o] this time  [a] always  [n] no: ", prog, what));
+    // What was typed for the program before the question appeared is not an answer.
+    let shown = idt::timer_ticks();
+    let answer = loop {
+        if !rights::question_open(id) { break Answer::No; }
+        match keyboard::try_read_key() {
+            Some(_) if idt::timer_ticks() < shown + 40 => {}
+            Some('o' | 'O') => break Answer::Once,
+            Some('a' | 'A') => break Answer::Always,
+            Some('n' | 'N' | '\n' | '\x1b' | '\x03') => break Answer::No,
+            _ if io::poll_interrupt() => break Answer::No,
+            Some(_) => {}
+            None => unsafe { core::arch::asm!("hlt"); },
+        }
+    };
+    io::echo(match answer { Answer::Once => "this time\n", Answer::Always => "always\n", Answer::No => "no\n" });
+    rights::answer(id, answer);
 }
 
 fn call_function(name: &str, body: &Rc<Node>, args: &[String]) -> i32 {

@@ -1014,10 +1014,48 @@ fn sha256_zeroed(data: &[u8], zero_from: usize, zero_to: usize) -> [u8; 32] {
 
 fn safe_path(p: &str) -> Option<String> {
     let p = if p.starts_with('/') { String::from(p) } else { alloc::format!("/{}", p) };
-    if p.split('/').any(|c| c == "..") || p == "/" || p.starts_with("/proc") {
+    // One spelling per path: the checks below and the file system must mean the same file.
+    if p.split('/').skip(1).any(|c| c.is_empty() || c == "." || c == "..") || p.starts_with("/proc") {
+        return None;
+    }
+    // Programs here act with the rights of whoever starts them, and /etc/rights holds what the
+    // user decided (core/rights.rs): neither comes from a package.
+    const RESERVED: [&str; 5] = ["/bin", "/sbin", "/usr/sbin", "/usr/lib/sh", "/etc/rights"];
+    if RESERVED.iter().any(|d| p.strip_prefix(d).map_or(false, |r| r.is_empty() || r.starts_with('/'))) {
         return None;
     }
     Some(p)
+}
+
+/// Where a package declares what its programs may do: one file per program of /usr/bin.
+const RIGHTS_DIR: &str = "/usr/lib/rights/";
+
+/// Show the rights that the programs of the package get. False: the package declares rights for
+/// a program that is not in it, or an update wants more than before and the user refuses.
+fn rights_accepted(hdr: &TmtHeader, entries: &[(String, &[u8])], update: bool) -> bool {
+    let mut more = false;
+    for (p, d) in entries {
+        let Some(prog) = p.strip_prefix(RIGHTS_DIR) else { continue };
+        let exe = alloc::format!("/usr/bin/{}", prog);
+        if !entries.iter().any(|(e, _)| *e == exe) {
+            io::err(&alloc::format!("tomato: the package declares rights for {}, which is not in it; nothing installed\n", exe));
+            return false;
+        }
+        let old = crate::fs::read_file(p).unwrap_or_default();
+        let old = String::from_utf8_lossy(&old).into_owned();
+        io::out(&alloc::format!(":: {} may, without asking:\n", prog));
+        for line in String::from_utf8_lossy(d).lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let new = update && !old.lines().any(|o| o.trim() == line);
+            more |= new;
+            io::out_c(&alloc::format!("     {}{}\n", crate::userspace::axon::rights::explain(line), if new { "   (new)" } else { "" }),
+                if new { io::FG_WARN } else { io::FG });
+        }
+    }
+    if more && !confirm(&alloc::format!("{} asks for more rights than before. Allow?", hdr.name)) {
+        io::err("tomato: not allowed (-y allows it); nothing installed\n");
+        return false;
+    }
+    true
 }
 
 fn le_u32(b: &[u8], at: usize) -> usize {
@@ -1155,6 +1193,8 @@ fn install_blob(data: &[u8], source: &str, trusted: bool) -> bool {
             return false;
         }
     }
+
+    if !rights_accepted(&hdr, &entries, old.is_some()) { return false; }
 
     let mut rec = alloc::format!("name={}\nversion={}\ninstalled_from={}\n", hdr.name, hdr.pkg_version, vfs_path);
     if let Some(d) = record_field(&meta, "description") {

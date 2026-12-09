@@ -39,6 +39,7 @@ pub mod ping;
 pub mod proc_tools;
 pub mod ps;
 pub mod regex;
+pub mod rights;
 
 // ─── Output helpers ─────────────────────────────────────────────────────────
 
@@ -115,6 +116,12 @@ pub fn run(name: &str, args: &[String]) -> bool {
         "curl" => net_tools::cmd_curl(&joined()),
         "nslookup" => net_tools::cmd_nslookup(&joined()),
         "lspci" => lspci::run(&joined()),
+        "rights" => rights::run(args),
+        "trace" => {
+            let mut a = alloc::vec![String::from("log")];
+            a.extend(args.iter().cloned());
+            rights::run(&a);
+        }
         "irqstat" => out(&crate::arch::x86_64::irq::stat_text()),
         "fdisk" => disk_tools::run_fdisk(&joined()),
         "lsblk" => disk_tools::run_lsblk(&joined()),
@@ -137,7 +144,7 @@ pub fn command_list() -> &'static [&'static str] {
         "nl", "xxd", "diff", "awk", "basename", "dirname", "seq", "yes", "printf", "xargs",
         "sleep", "ps", "top", "kill", "netstat", "ping", "traceroute", "ip", "curl", "nslookup",
         "lspci", "irqstat", "fdisk", "lsblk", "mkfs", "mount", "fsck", "snap", "clip", "display",
-        "dmesg", "netconsole",
+        "dmesg", "netconsole", "rights", "trace",
     ]
 }
 

@@ -10,6 +10,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use liboos::rights::Answer;
 use oos_ui::app::Platform;
 use oos_ui::desktop::Entry;
 use oos_ui::icons::Icon;
@@ -71,6 +72,8 @@ pub enum Act {
     Cancel,
     /// The question was answered with yes.
     Sure(&'static str),
+    /// The answer to the program that asks for a right.
+    Right(Answer),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +117,16 @@ impl Shell {
         self.show(alloc::vec![
             ("Go back".into(), String::new(), Icon::Close, Target::Do(Act::Cancel)),
             (label.into(), String::new(), Icon::Power, Target::Do(Act::Sure(cmd))),
+        ])
+    }
+
+    /// The answers to a program that asks for a right. The first one is what Enter chooses.
+    pub fn rights(&mut self) -> Vec<Entry> {
+        let a = |label: &str, hint: &str, icon, answer| (label.into(), hint.into(), icon, Target::Do(Act::Right(answer)));
+        self.show(alloc::vec![
+            a("No", "", Icon::Close, Answer::No),
+            a("This time", "Until the program ends", Icon::ChevronRight, Answer::Once),
+            a("Always", "Remembered for this program", Icon::Check, Answer::Always),
         ])
     }
 

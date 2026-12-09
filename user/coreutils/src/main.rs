@@ -193,7 +193,7 @@ const BRIDGED: &[&str] = &[
     "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "mkfs", "fsck", "snap",
     "mount", "help", "version", "uname", "whoami", "hostname", "date", "free", "lsmem", "uptime", "dmesg",
     "ntpdate", "soundtest", "vol", "mute", "sync", "dump_disk", "changelog", "reboot", "shutdown", "poweroff",
-    "halt", "tomato", "seed",
+    "halt", "tomato", "seed", "rights", "trace",
 ];
 /// Kernel commands that need the whole screen or the keyboard: not available here.
 const SCREEN_ONLY: &[&str] = &["grape", "doom", "top", "install", "tutor"];

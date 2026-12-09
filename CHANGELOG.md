@@ -16,6 +16,10 @@ N is the build number minus 192 ([Building](docs/en/building.md)).
   out of view, an overview of the whole desk, a terminal window that runs `/bin/sh`, settings and
   packages that run the real commands. Changeable style: day or night, accent colour, background.
 - Superprograms (system call 301): Ctrl+C does not end the desktop. Ctrl+Alt+Backspace does.
+- Rights of programs: a program may use its own files, the files named on its command line, and what
+  its package declares. For the rest it asks: this time, always, no. Commands `rights` and `trace`,
+  manifest key `rights`, system call 410. Programs of packages without this key ask for the network
+  and for files. The desktop needs the package built with this kernel or a later one.
 
 ### Changed
 

@@ -4,6 +4,7 @@ description = "Surf: web browser for ospab.os with tabs, bookmarks, history, tra
 arch = "x86_64"
 gui = "both"
 depends = []
+rights = ["net", "write /home/surf"]
 
 [[files]]
 src = "../target/x86_64-unknown-oos/release/surf"

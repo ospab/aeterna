@@ -299,6 +299,7 @@ pub fn sleep_ms(ms: u64) -> i64 {
 pub fn process_gone(pid: u32) {
     super::audio::process_gone(pid);
     super::net::process_gone(pid);
+    crate::core::rights::process_gone(pid);
     crate::core::superprogram::leave(pid);
     crate::arch::x86_64::keyboard::raw_release(pid);
     crate::arch::x86_64::framebuffer::release_screen(pid);

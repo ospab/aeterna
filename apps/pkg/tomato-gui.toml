@@ -4,6 +4,7 @@ description = "Self-test of the Packages window of the desktop"
 arch = "x86_64"
 gui = true
 depends = []
+rights = ["session"]
 
 [[files]]
 src = "../target/x86_64-unknown-oos/release/tomato-gui"

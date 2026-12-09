@@ -26,6 +26,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use liboos::process::{self, SpawnOptions};
+use liboos::rights;
 use liboos::screen::{self, Framebuffer};
 use oos_ui::app::{AppHost, Application, DirItem, Platform};
 use oos_ui::desktop::{ShellAction, ShellStatus};
@@ -150,6 +151,9 @@ struct Desk {
     clock: Option<(u64, u64)>,
     date_job: Option<u32>,
     next_date: u64,
+    /// A program waits for this answer.
+    question: Option<rights::Question>,
+    question_shown: bool,
 }
 
 fn now_s() -> u64 { screen::clock_ns() / 1_000_000_000 }
@@ -216,6 +220,7 @@ impl Desk {
                         self.session.desktop.ask(&question, answers);
                     }
                     Act::Cancel => {}
+                    Act::Right(a) => if let Some(q) = self.question.take() { rights::answer(q.id, a) },
                     Act::Sure("") => self.logout = true,
                     Act::Sure(cmd) => if jobs().run(&[cmd]).is_none() {
                         self.session.desktop.say(&format!("The command {} could not be started", cmd));
@@ -255,6 +260,27 @@ impl Desk {
         if save && !liboos::fs::write_file(CONF, s.to_text().as_bytes()) {
             self.session.desktop.say("The style could not be saved to /etc/desktop.conf");
         }
+    }
+
+    /// Programs that want something their start did not give them (docs/en/rights.md). One
+    /// question at a time, and not over a prompt the user is typing in.
+    fn rights(&mut self) {
+        let desk = &mut self.session.desktop;
+        if let Some(q) = &self.question {
+            if !rights::is_open(q.id) {
+                if self.question_shown { desk.close_prompt(); }
+                self.question = None;
+            } else if !self.question_shown && !desk.prompt_open() {
+                desk.ask(&format!("{} wants to {}", q.program, q.what), self.shell.rights());
+                self.question_shown = true;
+            } else if self.question_shown && !desk.prompt_open() {
+                rights::answer(q.id, rights::Answer::No); // closed without a choice
+                self.question = None;
+            }
+            return;
+        }
+        self.question = rights::take(false);
+        self.question_shown = false;
     }
 
     /// The clock of the corner block, read with a background command.
@@ -355,6 +381,8 @@ fn main(_args: liboos::Args) -> i32 {
         clock: None,
         date_job: None,
         next_date: 0,
+        question: None,
+        question_shown: false,
     });
     d.set_style(Style::parse(&String::from_utf8_lossy(&liboos::fs::read_file(CONF).unwrap_or_default())), false);
 
@@ -388,6 +416,7 @@ fn main(_args: liboos::Args) -> i32 {
         let now = screen::clock_ns();
         if now >= next_frame {
             jobs().pump();
+            d.rights();
             d.status();
             animating = d.frame();
             next_frame = if animating && d.vsync {

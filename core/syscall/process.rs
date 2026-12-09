@@ -237,9 +237,12 @@ pub fn spawn(req_ptr: u64) -> i64 {
         return E::InvalidArgument as i64;
     }
     let path = match usercopy::read_user_str(req.path_ptr, req.path_len as usize, 256) {
-        Ok(p) => p,
+        Ok(p) => crate::core::rights::clean(&p),
         Err(e) => return uerr(e),
     };
+    if !crate::core::rights::run(&path) {
+        return E::PermissionDenied as i64;
+    }
     let argv = match read_strings(req.argv_ptr, req.argv_len, req.argc, MAX_ARGV_BYTES) {
         Ok(v) => v,
         Err(e) => return e,

@@ -150,6 +150,10 @@ src = "../target/x86_64-unknown-oos/release/calc"
 dest = "/usr/bin/calc"
 ```
 
+`rights` lists what the program may do without a question, for example
+`rights = ["net", "write /home/surf"]`. `tomato install` shows the list. An update that asks for
+more needs a yes. A program without this key may use its own files only. See [Rights](rights.md).
+
 Raise `version` for every change: published packages are cached as immutable.
 
 ## Building and publishing the repository

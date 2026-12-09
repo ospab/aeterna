@@ -303,7 +303,8 @@ pub fn spawn_with_handles(
     capabilities: Vec<crate::core::scheduler::Capability>,
     handles: &[(crate::core::object::ObjId, u32)],
 ) -> Result<u32, ElfError> {
-    spawn_ex(SpawnOpts { name, image, args, envp: &[], caps: capabilities, handles, fds: None, ppid: None })
+    let rights = alloc::sync::Arc::new(crate::core::rights::Rights::full());
+    spawn_ex(SpawnOpts { name, image, args, envp: &[], caps: capabilities, rights, handles, fds: None, ppid: None })
 }
 
 /// Everything `spawn_ex` can be told about the new process.
@@ -314,6 +315,9 @@ pub struct SpawnOpts<'a> {
     /// Environment strings ("NAME=value").
     pub envp: &'a [&'a str],
     pub caps: Vec<crate::core::scheduler::Capability>,
+    /// What the capabilities may be used on: `rights::for_program`, or `Rights::full` for the
+    /// services the kernel itself starts.
+    pub rights: alloc::sync::Arc<crate::core::rights::Rights>,
     /// Bootstrap handles, as in [`spawn_with_handles`].
     pub handles: &'a [(crate::core::object::ObjId, u32)],
     /// The descriptor table of the new process. None: the console on 0, 1 and 2.
@@ -324,7 +328,7 @@ pub struct SpawnOpts<'a> {
 
 /// Load `opts.image` into a new address space and spawn it as a ring-3 task.
 pub fn spawn_ex(opts: SpawnOpts) -> Result<u32, ElfError> {
-    let SpawnOpts { name, image, args, envp, caps: capabilities, handles, fds, ppid } = opts;
+    let SpawnOpts { name, image, args, envp, caps: capabilities, rights, handles, fds, ppid } = opts;
     let (entry, segs) = parse(image)?;
     let cr3 = vmm::create_address_space().ok_or(ElfError::OutOfMemory)?;
     // Once the task exists the scheduler owns the address space (it frees it on reaping).
@@ -347,6 +351,7 @@ pub fn spawn_ex(opts: SpawnOpts) -> Result<u32, ElfError> {
                 entry,
                 rsp,
                 capabilities,
+                rights,
                 fds,
             )
             .ok_or(ElfError::SpawnFailed)?;

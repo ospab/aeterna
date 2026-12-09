@@ -44,6 +44,10 @@ pub fn kcmd(req_ptr: u64, req_len: u64) -> i64 {
     if !scheduler::has_capability(Capability::Spawn) && !scheduler::has_capability(Capability::System) {
         return E::PermissionDenied as i64;
     }
+    // The commands run with the rights of the kernel: only for the shell and the desktop.
+    if !crate::core::rights::full() {
+        return E::PermissionDenied as i64;
+    }
     let req_len = req_len as usize;
     if req_len < HEADER {
         return E::InvalidArgument as i64;
