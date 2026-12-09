@@ -9,7 +9,7 @@ pub enum Lang {
 
 impl Lang {
     pub fn code(self) -> &'static str { match self { Lang::Ru => "ru", Lang::En => "en" } }
-    pub fn from_code(s: &str) -> Lang { if s == "en" { Lang::En } else { Lang::Ru } }
+    pub fn from_code(s: &str) -> Lang { if s == "ru" { Lang::Ru } else { Lang::En } }
 }
 
 /// (key, ru, en)

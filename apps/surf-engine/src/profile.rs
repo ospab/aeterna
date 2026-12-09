@@ -56,7 +56,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            lang: Lang::Ru, dark: true, accent: String::from("#0060df"), engine: String::from("google"),
+            lang: Lang::En, dark: true, accent: String::from("#0060df"), engine: String::from("google"),
             homepage: String::from("surf://welcome"), block_trackers: true, save_history: true, restore_session: true,
             load_images: true, zoom: Vec::new(),
         }

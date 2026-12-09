@@ -878,7 +878,7 @@ impl Ui {
     // ── Hit testing ──────────────────────────────────────────────────────
 
     fn interactive(w: &Widget) -> bool {
-        matches!(w, Widget::Button { .. } | Widget::IconButton { .. } | Widget::TextField { .. } | Widget::Checkbox { .. } | Widget::Toggle { .. } | Widget::List { .. } | Widget::Editor { .. } | Widget::Slider { .. } | Widget::Tabs { .. })
+        matches!(w, Widget::Button { .. } | Widget::IconButton { .. } | Widget::TextField { .. } | Widget::Checkbox { .. } | Widget::Toggle { .. } | Widget::List { .. } | Widget::Editor { .. } | Widget::Slider { .. } | Widget::Tabs { .. } | Widget::Page { .. })
     }
 
     fn hit(&self, id: NodeId, x: i32, y: i32) -> Option<NodeId> {
@@ -1953,4 +1953,39 @@ fn split_lines(text: &str) -> Vec<String> {
     let mut v: Vec<String> = text.split('\n').map(|l| l.trim_end_matches('\r').replace('\t', "    ")).collect();
     if v.is_empty() { v.push(String::new()); }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::PageHit;
+    use crate::theme::DAY;
+
+    #[test]
+    fn page_links_get_clicks_and_focus() {
+        let mut text = TextEngine::new();
+        let mut ui = Ui::new(Axis::Column, Color::BLACK);
+        let root = ui.root;
+        let field = ui.text_field(root, "", "");
+        let page = ui.page(root);
+        let mut content = PageContent::new();
+        content.height = 2000;
+        content.hits.push(PageHit { rect: Rect::new(10, 510, 80, 20), id: 7, cursor: CursorShape::Hand });
+        ui.layout(&mut text, &DAY, Rect::new(0, 0, 400, 300));
+        ui.set_page(page, content);
+        ui.set_page_scroll(page, 500);
+        ui.set_focus(Some(field));
+
+        let y = ui.nodes[page].bounds.y;
+        let (on, off) = ((20, y + 15), (200, y + 100));
+        assert_eq!(ui.cursor_at(on.0, on.1), CursorShape::Hand);
+        assert_eq!(ui.cursor_at(off.0, off.1), CursorShape::Arrow);
+        for ((x, y), want) in [(on, vec![Action::Activated(page, 7)]), (off, vec![])] {
+            ui.handle(&Event::PointerDown { x, y, button: MouseButton::Left }, &mut text, &DAY);
+            ui.handle(&Event::PointerUp { x, y, button: MouseButton::Left }, &mut text, &DAY);
+            assert_eq!(ui.drain_actions(), want);
+        }
+        // The address field no longer takes the keys.
+        assert_eq!(ui.focus, Some(page));
+    }
 }
