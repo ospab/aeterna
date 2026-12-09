@@ -94,7 +94,7 @@ Environment overrides:
 | Packaged programs and repository | `bash apps/build.sh [repo DIR]` or `.\apps\build.ps1 [-Repo DIR]` |
 | tmt host tool | `bash tools/tmt/build.sh` |
 | C library | `scripts/build-libc.sh`, check with `scripts/check-libc.sh` (WSL/Linux) |
-| Lua package | `scripts/build-lua.sh` |
+| Programs of others (Lua) | `ports/port.sh build all` (WSL/Linux), see [Port recipes](dev/ports.md) |
 | GUI mockups (host) | see `gui/` |
 
 ## Smoke test

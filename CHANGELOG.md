@@ -16,6 +16,10 @@ N is the build number minus 192 ([Building](docs/en/building.md)).
   work with FAT32, FAT16 and (mount only) FAT12 next to AeternaFS, `mount -r` mounts for reading.
   See [Disks](docs/en/disks.md).
 - [Porting a program](docs/en/dev/porting.md): what can be ported and how.
+- Recipes for programs of others: `ports/port.sh build lua` downloads, checks, builds and packs.
+  `scan` lists the functions a program calls that the C library does not have yet. Replaces
+  `scripts/build-lua.sh`. See [Port recipes](docs/en/dev/ports.md).
+- `lua` 5.4.7-1: `io.popen` works.
 
 ### Fixed
 

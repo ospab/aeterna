@@ -115,6 +115,13 @@ if [ "$BUILD_ISO" = true ] && [ -n "$ISO_PACKAGES" ]; then
             "$TMT" pack "$pkg_toml" -o "$PROJECT_ROOT/apps/dist" >/dev/null 2>&1 \
                 || echo "WARN: $(basename "$pkg_toml" .toml) could not be packed (tools/tmt/bin/$EXE pack $pkg_toml says why)"
         done
+        # Programs of others, built earlier by ports/port.sh: in place of an older version.
+        for pkg_tmt in "$PROJECT_ROOT"/ports/out/*.tmt; do
+            [ -f "$pkg_tmt" ] || continue
+            pkg_name="$(basename "$pkg_tmt")"
+            rm -f "$PROJECT_ROOT/apps/dist/${pkg_name%%-[0-9]*}"-[0-9]*.tmt
+            cp "$pkg_tmt" "$PROJECT_ROOT/apps/dist/"
+        done
     fi
 fi
 

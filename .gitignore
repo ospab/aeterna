@@ -62,4 +62,4 @@ tools/oosfs/target/
 /third_party/
 /sysroot/
 /apps/c-examples/out/
-/apps/lua/out/
+/ports/out/

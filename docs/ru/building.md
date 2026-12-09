@@ -95,7 +95,7 @@ ISO грузится на машинах с BIOS и с UEFI, с CD и с USB-ф�
 | Программы для пакетов и репозиторий | `bash apps/build.sh [repo DIR]` или `.\apps\build.ps1 [-Repo DIR]` |
 | Хост-утилита tmt | `bash tools/tmt/build.sh` |
 | Библиотека C | `scripts/build-libc.sh`, проверка `scripts/check-libc.sh` (WSL/Linux) |
-| Пакет Lua | `scripts/build-lua.sh` |
+| Чужие программы (Lua) | `ports/port.sh build all` (WSL/Linux), см. [Рецепты портов](dev/ports.md) |
 | Макеты графики (на хосте) | см. `gui/` |
 
 ## Автотест

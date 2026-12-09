@@ -145,7 +145,7 @@ dest = "/usr/bin/c-hello"
   может заменить собственный образ. Запускайте программу через `posix_spawn` (ниже).
 - `system` и `popen` вызывают `posix_spawn("/bin/sh", "-c", ...)`. В образе всегда есть
   `/bin/sh` (оболочка ring 3, см. [Оболочка](../shell.md)), какая бы консоль ни работала. `os.execute`
-  и `io.popen` в Lua используют те же вызовы. Сквозной проверки пока не было.
+  и `io.popen` в Lua используют те же вызовы.
 - Потоки: `pthread_create` возвращает `EAGAIN`. Блокировки работают в одном потоке. `futex` —
   заглушка.
 - Сигналы не доставляются. `sigprocmask`, `sigaltstack` и таймеры вроде `alarm` ничего не делают.
@@ -225,7 +225,8 @@ int status; waitpid(pid, &status, 0);     /* WEXITSTATUS(status) */
 
 ## Пример: Lua
 
-`scripts/build-lua.sh` собирает Lua 5.4.7 (MIT) без патчей в пакет `lua`:
+`ports/port.sh build lua` собирает Lua 5.4.7 (MIT) без патчей в пакет `lua`
+([Рецепты портов](ports.md)):
 
 ```
 # lua -e "print(1+1)"
@@ -235,7 +236,7 @@ int status; waitpid(pid, &status, 0);     /* WEXITSTATUS(status) */
 
 Запускайте в WSL после `scripts/build-libc.sh`. Стандартная библиотека работает, кроме
 `require` для C-модулей (нет `dlopen`). `os.execute` и `io.popen` запускают `/bin/sh`; он есть
-в обычном образе, но сквозной проверки пока не было.
+в обычном образе.
 
 ## Файлы
 
@@ -244,6 +245,7 @@ int status; waitpid(pid, &status, 0);     /* WEXITSTATUS(status) */
 | `libc/overlay/` | Файлы, накладываемые на дерево musl (см. «Как собирается библиотека») |
 | `libc/removed.txt` | Файлы musl, удаляемые перед сборкой |
 | `libc/oos.ld` | Скрипт компоновщика |
-| `scripts/build-libc.sh`, `scripts/check-libc.sh`, `scripts/oos-cc`, `scripts/build-lua.sh` | Сборка библиотеки, её проверка, компиляция, сборка Lua |
+| `scripts/build-libc.sh`, `scripts/check-libc.sh`, `scripts/oos-cc` | Сборка библиотеки, её проверка, компиляция |
+| `ports/` | Рецепты для чужих программ |
 | `apps/c-examples/` | Примеры программ и `build.sh` |
 | `third_party/`, `sysroot/` | Скачанные исходники и результат сборки, не в git |

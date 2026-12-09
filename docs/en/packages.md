@@ -28,7 +28,7 @@ Versions are the ones in `apps/pkg/`. This list does not say what is uploaded to
 | `ostp` | 0.2.0 | OSTP client and proxy ([Networking](networking.md)) |
 | `testbox` | 0.2.0 | tests and benchmark ([Testing](dev/testing.md)) |
 | `drv-e1000`, `drv-rtl8139` | 0.1.0 | ring-3 network drivers ([Drivers](dev/drivers.md)) |
-| `lua` | 5.4.7 | Lua interpreter, built with the C library |
+| `lua` | 5.4.7-1 | Lua interpreter, built from a recipe ([Port recipes](dev/ports.md)) |
 | `c-examples` | 0.1.0 | C example programs ([C programs](dev/c-programs.md)) |
 | `olang` | 0.1.0 | the `ol` interpreter ([olang](olang.md)) |
 | `drift` | 0.2.0 | game ([drift](drift.md)) |

@@ -93,6 +93,10 @@ try {
         foreach ($m in $manifests) {
             Run "Packing $($m.Name)" { & $Tmt pack $m.FullName -o $dist }
         }
+        # Programs of others, built by ports/port.sh in WSL.
+        if (-not $Only -and -not $baseOnly) {
+            Get-ChildItem (Join-Path $Root 'ports\out\*.tmt') -ErrorAction SilentlyContinue | Copy-Item -Destination $dist
+        }
         if ($Base) {
             $ver = ((Select-String -Path (Join-Path $Root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value)
             if (-not $Build) {

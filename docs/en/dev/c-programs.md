@@ -143,7 +143,7 @@ These return -1 with `errno` = `ENOSYS` (or do nothing, where noted):
   a process cannot replace its own image. Start a program with `posix_spawn` instead (below).
 - `system` and `popen` call `posix_spawn("/bin/sh", "-c", ...)`. The image always has
   `/bin/sh` (the ring-3 shell, see [Shell](../shell.md)), whichever console runs.
-  Lua's `os.execute` and `io.popen` use the same calls. Not yet checked end to end.
+  Lua's `os.execute` and `io.popen` use the same calls.
 - Threads: `pthread_create` fails with `EAGAIN`. Locks work in one thread. `futex` is a stub.
 - Signals are not delivered. `sigprocmask`, `sigaltstack` and `alarm`-style timers do nothing.
 - Sockets: not mapped yet. The kernel has them ([System call ABI](../syscall-abi.md), "Sockets");
@@ -221,7 +221,8 @@ that the library finds the TLS segment. Details: [System call ABI](../syscall-ab
 
 ## Example: Lua
 
-`scripts/build-lua.sh` builds Lua 5.4.7 (MIT) without patches into the package `lua`:
+`ports/port.sh build lua` builds Lua 5.4.7 (MIT) without patches into the package `lua`
+([Port recipes](ports.md)):
 
 ```
 # lua -e "print(1+1)"
@@ -230,8 +231,7 @@ that the library finds the TLS segment. Details: [System call ABI](../syscall-ab
 ```
 
 Run it in WSL after `scripts/build-libc.sh`. The standard library works except `require` of C
-modules (no `dlopen`). `os.execute` and `io.popen` start `/bin/sh`, which the default image has;
-they have not been checked end to end.
+modules (no `dlopen`). `os.execute` and `io.popen` start `/bin/sh`, which the default image has.
 
 ## Files
 
@@ -240,6 +240,7 @@ they have not been checked end to end.
 | `libc/overlay/` | Files copied over the musl tree (see "How the library is built") |
 | `libc/removed.txt` | musl files that are deleted before the build |
 | `libc/oos.ld` | Linker script |
-| `scripts/build-libc.sh`, `scripts/check-libc.sh`, `scripts/oos-cc`, `scripts/build-lua.sh` | Build the library, check it, compile, build Lua |
+| `scripts/build-libc.sh`, `scripts/check-libc.sh`, `scripts/oos-cc` | Build the library, check it, compile |
+| `ports/` | Recipes for programs of others |
 | `apps/c-examples/` | Example programs and `build.sh` |
 | `third_party/`, `sysroot/` | Downloaded sources and build output, not in git |

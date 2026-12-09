@@ -25,8 +25,9 @@ bash apps/build.sh repo DIR        # also builds a signed repo in DIR (needs ~/.
 ```
 Package manifest (`apps/pkg/<name>.toml`): name, version, description, arch, depends, and `[[files]]` with `src` (relative to the manifest) and `dest` (absolute path in the OS, e.g. `/usr/bin/<name>`).
 
-Packages in `dist/` are named `<name>-<version>.tmt`. `c-examples` and `lua` are packed only
-after `apps/c-examples/build.sh` or `scripts/build-lua.sh` has built them. `./build.sh` puts the
+Packages in `dist/` are named `<name>-<version>.tmt`. `c-examples` is packed only
+after `apps/c-examples/build.sh` has built it. Programs of others (`lua`) come from `ports/`
+(docs/en/dev/ports.md). `./build.sh` puts the
 files named in `ISO_PACKAGES` on the ISO, at most 13 (docs/en/building.md).
 
 ## Run

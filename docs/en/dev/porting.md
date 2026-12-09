@@ -55,13 +55,13 @@ In WSL or Linux:
 
    `configure` cannot run programs built for ospab.os. If it asks for a result, give it on the
    command line (`ac_cv_...=yes`). For small programs skip `configure` and compile the files directly, as
-   `scripts/build-lua.sh` does.
+   `ports/lua/recipe.sh` does.
 4. Fix what does not compile. Put changes behind `#ifdef __ospab__` and pass `-D__ospab__`.
 5. Look for functions that compile and then fail. `pthread_create`, `socket`, `select`, `poll` and
-   `fork` exist in the library, but return an error. Search for them.
+   `fork` exist in the library, but return an error. `ports/port.sh scan <name>` lists them.
 6. Check the stack. It is 64 KiB. Move large local arrays to `malloc`.
-7. Write `scripts/build-<name>.sh`: download with a pinned sha256, build, pack. Sources of others go
-   to `third_party/`, which git ignores. Keep patches small and in the repository.
+7. Write it down as a recipe, `ports/<name>/recipe.sh`: source with its SHA-256, build, files of the
+   package. Then anyone can repeat the port with one command. See [Port recipes](ports.md).
 
 ## 4. A Rust program, step by step
 

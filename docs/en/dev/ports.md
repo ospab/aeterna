@@ -1,0 +1,106 @@
+# Port recipes
+
+A recipe describes how to build a program written by others for ospab.os: where its source is, how
+to compile it, which files go into the package. The recipes are in `ports/`. The script
+`ports/port.sh` does the rest. Read [Porting a program](porting.md) first: it tells whether the
+program can be ported at all.
+
+Recipes are for C programs. Programs in Rust are crates in `apps/`.
+
+## Use a recipe
+
+In WSL or Linux, with `clang`, `lld`, `make`, `patch` and `curl`:
+
+```
+scripts/build-libc.sh              # once: the C library
+ports/port.sh list                 # what there is
+ports/port.sh build lua            # -> ports/out/lua-5.4.7-1.tmt
+ports/port.sh build all
+```
+
+The source is downloaded into `third_party/` and its SHA-256 is checked. A source that is already
+there is not downloaded again. The program is compiled in `/tmp/oos-ports`.
+
+`apps/build.sh`, `apps/build.ps1` and `./build.sh` copy the packages from `ports/out/` to
+`apps/dist/`. From there they go to the repository and, if `ISO_PACKAGES` names them, to the ISO.
+
+| Port | Version | License |
+|---|---|---|
+| `lua` | 5.4.7 | MIT |
+
+## Write a recipe
+
+```
+ports/port.sh new hello            # makes ports/hello/recipe.sh
+ports/port.sh scan hello           # builds and looks for missing functions
+ports/port.sh build hello
+```
+
+A recipe is a shell file:
+
+```bash
+VERSION=1.0
+REV=0
+DESCRIPTION="One line for the package list"
+LICENSE=MIT
+HOMEPAGE=https://example.org/
+URL=https://example.org/hello-1.0.tar.gz
+SHA256=...
+TRY='hello --version'
+DEPENDS=()
+RIGHTS=()
+
+build() {
+    oos_configure --disable-threads
+    oos_make
+    put -x hello /usr/bin/hello
+    put LICENSE /usr/share/licenses/hello
+}
+```
+
+| Setting | Meaning |
+|---|---|
+| `VERSION` | Version of the program |
+| `REV` | Raise it when only the recipe changes. The package is then `VERSION-REV` |
+| `URL`, `SHA256` | The official release archive (HTTPS) and its checksum |
+| `TRY` | A command that shows in ospab.os that the port works |
+| `DEPENDS` | Packages it needs |
+| `RIGHTS` | What it may do without a question ([Rights](../rights.md)) |
+| `GUI` | `tui` (default), `gui` or `both` |
+
+`build()` runs in the unpacked source. The first command that fails stops it. It has:
+
+| Name | What |
+|---|---|
+| `$CC`, `$AR`, `$RANLIB`, `$CFLAGS` | The compiler for ospab.os (`scripts/oos-cc`) and its options |
+| `$HOST`, `$JOBS` | Target name for `configure`, number of parallel jobs |
+| `$PORT` | The folder of the recipe, for files you add |
+| `oos_configure ARGS` | `./configure` with the settings for ospab.os |
+| `oos_make ARGS` | `make` with the compiler for ospab.os |
+| `put [-x] FILE /path` | Put a file into the package. `-x` is for programs |
+
+Small programs need no `configure`: compile the files directly, as `ports/lua/recipe.sh` does.
+
+Patches are `ports/<name>/patches/*.patch`. They are applied in the order of their names with
+`patch -p1`. Keep them small and put changes behind `#ifdef __ospab__`.
+
+## Missing functions
+
+Some functions exist in the C library but always return an error, for example `poll` and `socket`.
+A program that calls them compiles and then does not work. `scan` lists them:
+
+```
+[hello] scan: these functions exist but always return an error:
+    poll
+```
+
+Look at each one in the source. Often it belongs to a part that can be switched off. `scan` reads the
+`.o` files, so compile and link in two steps.
+
+## Before you commit a recipe
+
+- Compare the checksum with the one that the project publishes.
+- Install the package and run the `TRY` command in ospab.os. A recipe that only compiles is not done.
+- Put the text of the license into the package, in `/usr/share/licenses/<name>`.
+- Add the program to the table above and to [Packages](../packages.md).
+- Commit the recipe and the patches. Sources and packages stay out of git.
