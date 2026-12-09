@@ -49,23 +49,28 @@ else
 fi
 
 if [ -n "$PKG_LIST" ]; then
-    mkdir -p "$STAGE/root/packages"
     # The BIOS loader reads ISO9660 primary names (8.3), so the files are stored as p1.tmt, p2.tmt, ...;
     # the installer takes name and version from the package header.
     N=0
     for pkg in $PKG_LIST; do
         p="$PKG_DIR/$pkg"
+        # A name without a version: the newest file of that package.
+        case "$pkg" in
+            *.tmt) ;;
+            *) p="$(ls "$PKG_DIR/$pkg"-[0-9]*.tmt 2>/dev/null | sort -V | tail -n 1)" ;;
+        esac
         if [ ! -f "$p" ]; then
             echo "WARN: package $pkg not found in $PKG_DIR (skipping)"
             continue
         fi
-        N=$((N + 1))
-        cp "$p" "$STAGE/root/packages/p$N.tmt"
-        PKGS="$PKGS $(basename "$p")"
         if [ "$N" -ge 13 ]; then
-            echo "WARN: maximum of 13 boot modules reached; skipping remaining packages"
+            echo "WARN: an ISO holds 13 packages; $pkg and the rest are left out"
             break
         fi
+        N=$((N + 1))
+        mkdir -p "$STAGE/root/packages"
+        cp "$p" "$STAGE/root/packages/p$N.tmt"
+        PKGS="$PKGS $(basename "$p")"
     done
     if [ "$N" -gt 0 ]; then
         awk -v n="$N" '

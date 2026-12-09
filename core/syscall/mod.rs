@@ -18,6 +18,7 @@ extern crate alloc;
 
 use crate::core::rights;
 
+pub mod account;
 pub mod audio;
 pub mod kcmd;
 pub mod drv;
@@ -292,6 +293,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (408, |a| crate::core::tty::tty_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
     (409, |a| kcmd::kcmd(a.arg1, a.arg2)),
     (410, |a| rights_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
+    (411, |a| account::account(a.arg1, a.arg2, a.arg3, a.arg4, a.arg5)),
     // C library support (docs/en/dev/c-programs.md)
     (380, |a| libc::set_fs_base(a.arg1)),
     (381, |_| libc::clock_real_ns()),

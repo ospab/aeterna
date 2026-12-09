@@ -328,7 +328,11 @@ pub struct SpawnOpts<'a> {
 
 /// Load `opts.image` into a new address space and spawn it as a ring-3 task.
 pub fn spawn_ex(opts: SpawnOpts) -> Result<u32, ElfError> {
-    let SpawnOpts { name, image, args, envp, caps: capabilities, rights, handles, fds, ppid } = opts;
+    let SpawnOpts { name, image, args, envp, caps: mut capabilities, rights, handles, fds, ppid } = opts;
+    if !rights.admin() {
+        use crate::core::scheduler::Capability;
+        capabilities.retain(|c| !matches!(c, Capability::System | Capability::Device));
+    }
     let (entry, segs) = parse(image)?;
     let cr3 = vmm::create_address_space().ok_or(ElfError::OutOfMemory)?;
     // Once the task exists the scheduler owns the address space (it frees it on reaping).

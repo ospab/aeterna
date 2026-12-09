@@ -13,7 +13,7 @@ The interface follows the owner's PyQt browser (`osas/surf`).
 | QtWebEngine (Chromium) | `surf-engine`: `url`, `html`, `css`, `layout`, `charset`, `inflate`, `png`. Cannot be ported: JavaScript, WebGL, video, plugins, PDF viewer, camera/microphone/geolocation permission prompts, certificate dialog |
 | `main.py` window, toolbar, menus, shortcuts | `apps/surf/src/gui.rs`: tab strip, toolbar (back, forward, reload, home, address, bookmark, menu), find bar, status line, popup menu |
 | `widgets/tab_bar.py`, tabs, private window | Tabs and private tabs in `gui.rs`. Tab sleep and tear-off are not ported |
-| `database.py` (SQLite) | `engine/profile.rs` data model, text files in `/home/surf/`: `settings.conf`, `history.tsv`, `bookmarks.tsv`, `session.tsv` |
+| `database.py` (SQLite) | `engine/profile.rs` data model, text files in `~/.config/surf/`: `settings.conf`, `history.tsv`, `bookmarks.tsv`, `session.tsv` |
 | `i18n.py` (ru, en) | `engine/i18n.rs`, same key names where they apply |
 | `utils/adblock.py` | `profile::BLOCKED_DOMAINS`, `find_blocked_domain` (same list, subdomains included) |
 | `utils/internal_pages.py` (`surf://...`) | `Profile::page`: HTML built by the engine, shown by the normal layout |

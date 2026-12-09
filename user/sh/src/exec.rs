@@ -23,7 +23,7 @@ const MAX_FUNC_DEPTH: usize = 100;
 const INPROC: &[&str] = &[
     "cd", "export", "unset", "set", "read", "exit", "return", "shift", "source", ".", "eval", "alias",
     "unalias", "break", "continue", "local", "let", "history", "jobs", "wait", "kill", "type", "which",
-    "command", "exec", ":", "help", "clear", "fg", "bg",
+    "command", "exec", ":", "help", "clear", "fg", "bg", "passwd", "useradd", "userdel", "su", "lock", "logout",
 ];
 /// Builtins that only print: a pipeline stage prefers the program of the same name.
 const PURE: &[&str] = &["echo", "pwd", "true", "false", "test", "["];
@@ -926,7 +926,13 @@ fn run_builtin(name: &str, args: &[String]) -> Option<i32> {
                 0
             }
         }
-        "exit" => {
+        "passwd" | "useradd" | "userdel" => crate::account::command(name, args),
+        "su" => match args {
+            [user] if !user.starts_with('-') => run_text(&alloc::format!("/bin/sh --login '{}'", user.replace('\'', ""))),
+            _ => { err("usage: su <user>"); 2 }
+        },
+        "lock" => { liboos::account::lock(); 0 }
+        "exit" | "logout" => {
             let c = args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(sh().last_exit);
             sh().control = Control::Exit(c);
             c

@@ -217,6 +217,7 @@ pub const CONSOLE_COMMANDS: &[&str] = &[
     "free", "uptime", "lsmem", "soundtest",
     "vol", "mute", "ntpdate", "sync", "dump_disk", "changelog", "reboot", "shutdown",
     "poweroff", "halt", "install", "history", "tutor", "doom",
+    "passwd", "su", "useradd", "userdel", "lock",
 ];
 
 /// Get the value of an environment variable

@@ -93,7 +93,9 @@ fn run_locked(cwd: &str, argv: &[String]) -> (i32, String) {
     let name = argv[0].as_str();
     let args = &argv[1..];
     let old_pwd = plum::getenv("PWD").map(String::from);
+    let old_home = plum::getenv("HOME").map(String::from);
     plum::setenv("PWD", cwd);
+    plum::setenv("HOME", &alloc::format!("/home/{}", plum::account::current_user()));
     crate::arch::x86_64::keyboard::clear_interrupt();
 
     let depth = io::depth();
@@ -135,9 +137,11 @@ fn run_locked(cwd: &str, argv: &[String]) -> (i32, String) {
     let hooked = unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(CAPTURE)) };
     let mut text = hooked;
     text.push_str(&out);
-    match old_pwd {
-        Some(p) => plum::setenv("PWD", &p),
-        None => plum::unsetenv("PWD"),
+    for (name, old) in [("PWD", old_pwd), ("HOME", old_home)] {
+        match old {
+            Some(v) => plum::setenv(name, &v),
+            None => plum::unsetenv(name),
+        }
     }
     (status, text)
 }

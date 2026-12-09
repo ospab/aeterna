@@ -15,6 +15,7 @@ as console commands; a plain line like `free` is run directly.
 use core::arch::asm;
 use alloc::string::String;
 use alloc::vec::Vec;
+use ospab_os::plum::account;
 use ospab_os::plum::io::console as framebuffer;
 use ospab_os::arch::x86_64::keyboard;
 use ospab_os::klog;
@@ -29,6 +30,7 @@ const TERMINAL_COMMANDS: &[&str] = &[
     "soundtest", "vol", "mute", "sync", "dump_disk", "changelog",
     "reboot", "shutdown", "install", "history", "tutor",
     "grape", "tomato", "seed", "doom",
+    "passwd", "su", "useradd", "userdel", "lock",
 ];
 
 /// Accepted but not listed in help or Tab completion: POSIX spellings.
@@ -38,7 +40,7 @@ const HIDDEN_ALIASES: &[&str] = &["poweroff", "halt"];
 const SHELL_COMMANDS: &[&str] = &[
     "ls", "cd", "pwd", "cat", "mkdir", "touch", "rm", "echo", "write", "save",
     "export", "set", "unset", "env", "alias", "unalias", "source", "bash", "sh",
-    "type", "which", "test", "read", "exit", "plum", "ip", "drift",
+    "type", "which", "test", "read", "exit", "logout", "plum", "ip", "drift",
 ];
 
 /// Commands that draw full-screen UIs, wait for keys or run until stopped:
@@ -47,6 +49,7 @@ const NO_PAGER: &[&str] = &[
     "grape", "doom", "drift", "top", "ping", "install", "tomato", "yes", "clear",
     "reboot", "shutdown", "poweroff", "halt", "traceroute", "seed",
     "curl", "soundtest", "ntpdate", "testbox", "read",
+    "passwd", "su", "useradd", "userdel", "lock",
 ];
 
 /// PIT rate behind `idt::timer_ticks()`.
@@ -120,9 +123,7 @@ pub fn run() -> ! {
     framebuffer::set_cursor_pos(0, 0);
     framebuffer::shadow_enable();
     print_banner();
-    // Who uses the console: `live` on the live system, else autologin or a login prompt.
     keyboard::load_layout();
-    ospab_os::plum::account::login_console();
 
     klog::record(klog::EventSource::Terminal, "Terminal started");
     ospab_os::core::syscall::set_console_stdout(true);
@@ -132,15 +133,18 @@ pub fn run() -> ! {
     ospab_os::drivers::gpu::display::apply_saved();
     ospab_os::arch::x86_64::serial::write_str("[TERM] display settings applied\r\n");
 
-    // Kernel parameter session=desktop: start the graphical session; logging out returns to the console.
-    if ospab_os::arch::x86_64::boot::cmdline_get("session") == "desktop" {
-        if ospab_os::fs::exists("/usr/bin/desktop") {
-            let _ = ospab_os::plum::exec::run_argv(&[alloc::string::String::from("/usr/bin/desktop")]);
-        }
+    // Kernel parameter session=desktop or the same line in /etc/login.conf: the graphical session.
+    let desktop = ospab_os::arch::x86_64::boot::cmdline_get("session") == "desktop" || account::session_is_desktop();
+    let mut ask = false;
+    if desktop && ospab_os::fs::exists("/usr/bin/desktop") {
+        ask = desktop_sessions();
         framebuffer::clear(BG);
         framebuffer::set_cursor_pos(0, 0);
         print_banner();
     }
+    // Who uses the console: `live` on the live system, else autologin or a login prompt.
+    if ask { account::log_out() } else { account::login_console() }
+    account::unlock_console();
 
     ospab_os::arch::x86_64::serial::write_str("[TERM] entering main loop\r\n");
     loop {
@@ -153,30 +157,52 @@ pub fn run() -> ! {
             history_push(cmd);
             // Copy out of the static input buffer: commands may re-enter the line editor.
             let owned = String::from(cmd);
+            if matches!(owned.trim(), "logout" | "exit") {
+                if account::users().is_empty() {
+                    puts("There are no accounts here. useradd adds one.\n");
+                } else {
+                    account::log_out();
+                }
+                continue;
+            }
             execute_command(&owned);
+            // The desktop was ended by force while its screen was locked.
+            account::unlock_console();
         }
+    }
+}
+
+/// Run the desktop for one user after the other. Nobody is logged in to this process meanwhile:
+/// the desktop asks for the name and the password itself. Returns true if the console must ask
+/// who is there, false if the settings may decide (docs/en/accounts.md).
+fn desktop_sessions() -> bool {
+    use ospab_os::arch::x86_64::idt::timer_ticks;
+    /// Exit status of the desktop: "Console" was chosen on the login screen.
+    const TO_CONSOLE: i32 = 3;
+    let mut first = account::login_automatic();
+    loop {
+        if first { account::user_environment(); }
+        let started = timer_ticks();
+        let status = ospab_os::plum::exec::run_argv(&[String::from("/usr/bin/desktop")]);
+        ospab_os::core::rights::set_system();
+        if account::users().is_empty() { return false; }
+        if status == TO_CONSOLE { return true; }
+        // Ended by force or does not start: the console is the way out.
+        if status != 0 || timer_ticks() < started + 200 { return !first; }
+        first = false;
     }
 }
 
 /// Set up what the kernel commands need when the console runs in ring 3 (consoled): the
 /// command handler for the bridge (syscall 409), the keyboard layout name, the clock, the
-/// saved display settings. Returns false when a login prompt would be needed: the ring-3
-/// console has no login yet, so the kernel console must take over.
-pub fn prepare_ring3_console() -> bool {
-    use ospab_os::plum::account;
-    let mode = ospab_os::arch::x86_64::boot::cmdline_get("mode");
-    let open = mode == "live" || mode == "installer" || account::users().is_empty() || account::login_conf().0;
-    if !open {
-        return false;
-    }
+/// saved display settings. The shell asks for the login (`sh --login`).
+pub fn prepare_ring3_console() {
     keyboard::init();
     ospab_os::plum::set_external_handler(console_handler);
     keyboard::load_layout();
-    account::login_console();
     init_clock();
     ospab_os::drivers::gpu::display::apply_saved();
     ospab_os::core::syscall::set_console_stdout(false);
-    true
 }
 
 /// Wall clock at console start: apply the saved CMOS offset (RTC kept in local time,
@@ -227,7 +253,7 @@ fn draw_prompt() {
     let (_, top) = framebuffer::cursor_pos();
     let scrolled = framebuffer::scroll_count();
     let host = hostname();
-    framebuffer::draw_string(ospab_os::plum::account::current_user(), FG_PROMPT, BG);
+    framebuffer::draw_string(&account::current_user(), FG_PROMPT, BG);
     framebuffer::draw_string("@", FG_PROMPT, BG);
     framebuffer::draw_string(&host, FG_PROMPT, BG);
     framebuffer::draw_string(":", FG, BG);
@@ -807,12 +833,23 @@ fn is_console_command(command: &str) -> bool {
 
 /// Run a command implemented in this file. Returns false if `command` is not one.
 fn dispatch_console(command: &str, args: &str) -> bool {
+    use ospab_os::core::rights;
+    let words: Vec<&str> = args.split_whitespace().collect();
+    if !rights::command_allowed(command, &words) {
+        ospab_os::plum::io::err(&alloc::format!("{}: only an administrator may do this\n", command));
+        return true;
+    }
     match command {
+        // They read the keyboard of this console; the ring-3 shell has its own.
+        "passwd" | "useradd" | "userdel" | "su" | "lock" if ospab_os::core::scheduler::current_pid() != 0 => return false,
+        "passwd" | "useradd" | "userdel" => account::console_command(command, args),
+        "su"      => { ospab_os::plum::run_line(&alloc::format!("/bin/sh --login {}", args)); }
+        "lock"    => account::set_locked(true),
         "help"    => cmd_help(args),
         "clear"   => cmd_clear(),
         "version" => { if args.trim() == "-a" { cmd_about() } else { cmd_version() } }
         "uname"   => cmd_uname(args),
-        "whoami"  => { puts(ospab_os::plum::account::current_user()); puts("\n"); }
+        "whoami"  => { puts(&account::current_user()); puts("\n"); }
         "hostname"=> cmd_hostname(args),
         "date"    => cmd_date(args),
         "free"    => cmd_free(),
@@ -899,6 +936,14 @@ const HELP: &[HelpSection] = &[
         ("lspci",            "PCI devices"),
         ("irqstat",          "interrupt vectors, sources and counts"),
         ("changelog",        "release notes"),
+    ]},
+    HelpSection { title: "Users", cmds: &[
+        ("whoami",           "who is logged in here"),
+        ("passwd [user]",    "change a password"),
+        ("su <user>",        "a shell as another user; exit returns"),
+        ("useradd [-a] <u>", "add a user (-a: an administrator)"),
+        ("userdel <user>",   "remove a user; the files stay"),
+        ("lock / logout",    "ask for the password / for the next user"),
     ]},
     HelpSection { title: "Storage", cmds: &[
         ("lsblk",            "disks"),
@@ -2016,7 +2061,8 @@ fn tutor_fs() {
     puts("RamFS with the default files, plus a writable RamFS for your changes.\n");
     puts("Only the writable layer is saved to disk (see 'tutor persistence').\n");
     puts("/proc is generated by the kernel on every read.\n");
-    puts("There is no permission model yet: accounts only name the user and gate the login; everything runs with full rights.\n");
+    puts("An administrator may change everything. Another user writes in the own home\n");
+    puts("directory and /tmp, and does not see the homes of others.\n");
 
     tutor_head("Try");
     tutor_try("ls /", "top-level directories");

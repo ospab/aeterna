@@ -83,17 +83,17 @@ pub fn base_tree(cfg: &Config) -> BTreeMap<String, RamNode> {
 
     file(&mut t, "/etc/hostname", &format!("{}\n", cfg.hostname()));
 
-    let mut salt = [0u8; 16];
-    ospab_os::plum::account::random_bytes(&mut salt);
-    let hash = ospab_os::plum::account::make_hash_field(cfg.pass.text(), &salt);
+    let hash = ospab_os::plum::account::make_hash_field(cfg.pass.text());
     let acct = ospab_os::plum::account::Account {
         name: String::from(user),
         hash,
         uid: ospab_os::plum::account::FIRST_UID,
         home: format!("/home/{}", user),
         shell: String::from(ospab_os::plum::account::SHELL_PATH),
+        admin: true,
     };
     file(&mut t, "/etc/passwd", &ospab_os::plum::account::passwd_line(&acct));
+    file(&mut t, "/etc/shadow", &ospab_os::plum::account::shadow_line(&acct));
     file(&mut t, "/etc/login.conf", &format!("# console login\nautologin = {}\nuser = {}\n",
         if cfg.autologin { "yes" } else { "no" }, user));
     file(&mut t, "/etc/locale", &format!("LANG={}\n", LOCALES[cfg.locale]));

@@ -297,9 +297,16 @@ fn resolve(path: &str) -> Option<(&'static dyn FileSystem, String)> {
 }
 
 // ─── Public VFS operations ──────────────────────────────────────────────────
+//
+// They obey the user whose session the current task belongs to (core/rights.rs, `allowed`). A
+// path that is closed to this user behaves like one that cannot be read or written; `exists` and
+// `stat` still see it.
+
+use crate::core::rights::allowed;
 
 /// Read the entire contents of a file. Returns None if not found.
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
+    if !allowed(path, false) { return None; }
     let (fs, rel) = resolve(path)?;
     fs.read_file(&rel)
 }
@@ -307,6 +314,7 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
 /// Write data to a file (overwrite). Returns true on success.
 /// Special path: /dev/audio → routed directly to HDA DMA ring buffer.
 pub fn write_file(path: &str, data: &[u8]) -> bool {
+    if !allowed(path, true) { return false; }
     // /dev/audio: bypass RamFS, stream directly to audio driver
     if path == "/dev/audio" {
         crate::drivers::audio::write_pcm(data);
@@ -320,6 +328,7 @@ pub fn write_file(path: &str, data: &[u8]) -> bool {
 
 /// Append data to a file. Returns true on success.
 pub fn append_file(path: &str, data: &[u8]) -> bool {
+    if !allowed(path, true) { return false; }
     match resolve(path) {
         Some((fs, rel)) => fs.append_file(&rel, data),
         None => false,
@@ -328,12 +337,14 @@ pub fn append_file(path: &str, data: &[u8]) -> bool {
 
 /// List directory entries. Returns None if directory not found.
 pub fn readdir(path: &str) -> Option<Vec<DirEntry>> {
+    if !allowed(path, false) { return None; }
     let (fs, rel) = resolve(path)?;
     fs.readdir(&rel)
 }
 
 /// Create a directory. Returns true on success.
 pub fn mkdir(path: &str) -> bool {
+    if !allowed(path, true) { return false; }
     match resolve(path) {
         Some((fs, rel)) => fs.mkdir(&rel),
         None => false,
@@ -342,6 +353,7 @@ pub fn mkdir(path: &str) -> bool {
 
 /// Create an empty file (touch). Returns true on success.
 pub fn touch(path: &str) -> bool {
+    if !allowed(path, true) { return false; }
     match resolve(path) {
         Some((fs, rel)) => fs.touch(&rel),
         None => false,
@@ -364,6 +376,7 @@ pub fn stat(path: &str) -> Option<DirEntry> {
 
 /// Remove a file
 pub fn remove(path: &str) -> bool {
+    if !allowed(path, true) { return false; }
     match resolve(path) {
         Some((fs, rel)) => fs.remove(&rel),
         None => false,
@@ -372,6 +385,7 @@ pub fn remove(path: &str) -> bool {
 
 /// Rename/move a file or directory
 pub fn rename(from: &str, to: &str) -> bool {
+    if !allowed(from, true) || !allowed(to, true) { return false; }
     match resolve(from) {
         Some((fs, rel_from)) => {
             // Compute relative 'to' path within the same mount
@@ -419,6 +433,9 @@ pub fn open_file(path: &str, flags: u64) -> Option<Arc<Ofd>> {
     }
     let readable = mode == OPEN_READ || mode == OPEN_READ_WRITE;
     let writable = mode != OPEN_READ;
+    if readable && !allowed(path, false) || writable && !allowed(path, true) {
+        return None;
+    }
 
     if !exists(path) {
         if !writable || !touch(path) {

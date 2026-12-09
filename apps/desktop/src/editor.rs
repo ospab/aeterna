@@ -52,7 +52,7 @@ impl Editor {
     }
 
     fn save_as(&mut self, cx: &mut Ctx) {
-        let p = self.path.clone().unwrap_or_else(|| "/home/untitled.txt".into());
+        let p = self.path.clone().unwrap_or_else(|| alloc::format!("{}/untitled.txt", cx.platform().home()));
         self.save_dialog = Some(cx.ask(self.win, "Save as", "File name with the full path:", &p, "Save"));
     }
 
@@ -146,7 +146,7 @@ impl Application for Editor {
             AppEvent::Dialog(id, res) if Some(*id) == self.save_dialog => {
                 self.save_dialog = None;
                 let DialogResult::Text(p) = res else { return };
-                let p = if p.starts_with('/') { p.clone() } else { alloc::format!("/home/{}", p) };
+                let p = if p.starts_with('/') { p.clone() } else { alloc::format!("{}/{}", cx.platform().home(), p) };
                 if self.path.as_deref() != Some(&p) && cx.platform().read_file(&p).is_some() {
                     let msg = alloc::format!("{} already exists. Its contents will be replaced.", p);
                     self.replace = Some((cx.confirm(self.win, "Replace", &msg, "Replace", true), p));
@@ -169,7 +169,7 @@ impl Application for Editor {
             AppEvent::Action(Action::Clicked(n)) if *n == self.save_btn => self.save(cx),
             AppEvent::Action(Action::Clicked(n)) if *n == self.save_as_btn => self.save_as(cx),
             AppEvent::Action(Action::Clicked(n)) if *n == self.open_btn => {
-                let dir = match self.path.as_deref().and_then(|p| p.rfind('/').map(|i| String::from(&p[..i.max(1)]))) { Some(d) => d, None => "/home".into() };
+                let dir = match self.path.as_deref().and_then(|p| p.rfind('/').map(|i| String::from(&p[..i.max(1)]))) { Some(d) => d, None => cx.platform().home() };
                 self.open_dialog = Some(cx.open_file(self.win, &dir));
             }
             AppEvent::Timer(_) => self.sync(cx),

@@ -129,8 +129,7 @@ ROADMAP item 15, first part. By default the keyboard, the screen and the shell r
 - Selection: the in-kernel console and plum are the default; `shell=ring3` starts `consoled`.
   If `consoled` or `sh` does not start (10 s), or `consoled` is gone for 15 s, PID 0 warns and
   runs the kernel console. With `shell=ring3` PID 0 does not run a shell.
-- Gaps: US keyboard layout only (the kernel layout tables are not used), no login prompt
-  (the kernel console is used when accounts need one), a program that wants the whole screen
+- Gaps: US keyboard layout only (the kernel layout tables are not used), a program that wants the whole screen
   (DOOM, games, `grape`) cannot take it from `consoled` yet.
 
 ## What still runs in ring 0

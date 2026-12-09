@@ -1036,7 +1036,12 @@ pub fn current_rights() -> alloc::sync::Arc<crate::core::rights::Rights> {
     found.unwrap_or_else(|| alloc::sync::Arc::new(crate::core::rights::Rights::full()))
 }
 
-/// Replace the rights of the running task (an answer of the user).
+/// Rights of another task. None: there is no such task.
+pub fn rights_of(pid: u32) -> Option<alloc::sync::Arc<crate::core::rights::Rights>> {
+    SCHED.lock().tasks.iter().flatten().find(|t| t.pid == pid).map(|t| t.rights.clone())
+}
+
+/// Replace the rights of the running task (an answer of the user, a login).
 pub fn set_current_rights(r: alloc::sync::Arc<crate::core::rights::Rights>) {
     let old = SCHED.lock().cur().map(|t| core::mem::replace(&mut t.rights, r));
     drop(old); // outside the lock

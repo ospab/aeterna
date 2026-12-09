@@ -2,29 +2,35 @@
 SPDX-License-Identifier: AGPL-3.0-only
 Copyright (c) 2026 ospab
 
-plum/account — user names, /etc/passwd, the login prompt.
+plum/account — users, passwords, the console login (docs/en/accounts.md).
 
-There is no root and no permission model yet: an account is a name, a home directory and an
-optional password that gates the console login. Every in-kernel command still runs with full
-rights. Real separation comes with the capability system of stage 3 (seed, powerbox).
+There is no root. An administrator may change the system, another user only their own files
+(core/rights.rs, `User`). A login makes the calling process the session of the user; what it
+starts inherits that.
 
-/etc/passwd, one account per line, written by the installer:
+/etc/passwd, one account per line, readable by everybody:
 
-    name:hash:uid:home:shell
-    anna:sha256$<16-byte salt, hex>$<32-byte hash, hex>:1000:/home/anna:/bin/plum
-    bob::1001:/home/bob:/bin/plum            (empty hash = no password)
+    name:x:uid:home:shell:admin|user
+    anna:x:1000:/home/anna:/bin/plum:admin
 
-The hash is SHA-256 over `salt || password`, then ROUNDS more rounds of
-`SHA-256(previous hash || salt || password)`. The salt comes from RDRAND, or from TSC jitter
-where the CPU has no RDRAND (`random_bytes`).
+/etc/shadow, closed to everybody but administrators:
+
+    name:pbkdf2-sha256$<iterations>$<salt, hex>$<hash, hex>
+    bob:                                     (empty = no password)
+
+Systems installed before accounts had classes keep the hash in /etc/passwd and have no sixth
+field: those accounts are administrators, and the next change moves the hashes. Their scheme
+`sha256$salt$hash` is still accepted: SHA-256 over `salt || password`, then OLD_ROUNDS rounds of
+`SHA-256(previous hash || salt || password)`.
 
 /etc/login.conf:
 
     autologin = yes|no       # yes: log in `user` without asking
     user = anna              # account used by autologin (default: the first one)
+    session = desktop        # start the desktop instead of the console
 
-The live system (cmdline `mode=live` / `mode=installer`) always runs as `live`, with no prompt.
-A disk without /etc/passwd also runs as `live`.
+The live system (cmdline `mode=live` / `mode=installer`) starts as `live`, an administrator
+without a password. A disk without /etc/passwd also runs as `live`.
 */
 
 extern crate alloc;
@@ -33,36 +39,35 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
 use crate::arch::x86_64::{framebuffer, keyboard};
+use crate::core::{rights, scheduler};
 use super::io;
 
 pub const PASSWD_FILE: &str = "/etc/passwd";
 pub const LOGIN_CONF: &str = "/etc/login.conf";
 pub const LIVE_USER: &str = "live";
-pub const SCHEME: &str = "sha256";
-pub const ROUNDS: u32 = 4096;
+const SCHEME: &str = "pbkdf2-sha256";
+const ITERATIONS: u32 = 100_000;
+const OLD_SCHEME: &str = "sha256";
+const OLD_ROUNDS: u32 = 4096;
 pub const FIRST_UID: u32 = 1000;
 pub const SHELL_PATH: &str = "/bin/plum";
 
 #[derive(Clone)]
 pub struct Account {
     pub name: String,
-    /// `sha256$salt$hash`, or empty for "no password".
+    /// `scheme$...`, or empty for "no password".
     pub hash: String,
     pub uid: u32,
     pub home: String,
     pub shell: String,
+    pub admin: bool,
 }
 
-static mut CURRENT: Option<String> = None;
-
-/// The user the shell runs as.
-pub fn current_user() -> &'static str {
-    unsafe {
-        let cur = &*core::ptr::addr_of!(CURRENT);
-        match cur { Some(s) => s.as_str(), None => LIVE_USER }
-    }
-}
+/// The user of the current process.
+pub fn current_user() -> String { rights::user().map_or(LIVE_USER.into(), |u| u.name.clone()) }
 
 /// 1..=32 characters: a lowercase letter first, then lowercase letters, digits, `_` and `-`.
 /// `root` is refused: there is no all-powerful user in ospab.os.
@@ -157,13 +162,27 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn hash_password(salt: &[u8], password: &[u8]) -> [u8; 32] {
+/// PBKDF2 with HMAC-SHA-256 (RFC 8018), one block of output.
+fn pbkdf2(salt: &[u8], password: &[u8], iterations: u32) -> [u8; 32] {
+    use crate::net::tls::hmac::hmac_sha256;
+    let mut first = salt.to_vec();
+    first.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &first);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u);
+        for i in 0..32 { out[i] ^= u[i]; }
+    }
+    out
+}
+
+fn old_hash(salt: &[u8], password: &[u8]) -> [u8; 32] {
     let sha = crate::userspace::tomato::sha256_hash;
     let mut buf: Vec<u8> = Vec::with_capacity(salt.len() + password.len());
     buf.extend_from_slice(salt);
     buf.extend_from_slice(password);
     let mut h = sha(&buf);
-    for _ in 0..ROUNDS {
+    for _ in 0..OLD_ROUNDS {
         let mut b: Vec<u8> = Vec::with_capacity(32 + buf.len());
         b.extend_from_slice(&h);
         b.extend_from_slice(&buf);
@@ -172,23 +191,26 @@ pub fn hash_password(salt: &[u8], password: &[u8]) -> [u8; 32] {
     h
 }
 
-/// The `hash` field for a new password: `sha256$<salt>$<hash>`. An empty password gives an
-/// empty field ("no password").
-pub fn make_hash_field(password: &str, salt: &[u8; 16]) -> String {
+/// The hash field for a new password. An empty password gives an empty field ("no password").
+pub fn make_hash_field(password: &str) -> String {
     if password.is_empty() { return String::new(); }
-    format!("{}${}${}", SCHEME, hex(salt), hex(&hash_password(salt, password.as_bytes())))
+    let mut salt = [0u8; 16];
+    random_bytes(&mut salt);
+    format!("{}${}${}${}", SCHEME, ITERATIONS, hex(&salt), hex(&pbkdf2(&salt, password.as_bytes(), ITERATIONS)))
 }
 
-/// Check a password against a `hash` field. An empty field accepts only the empty password.
+/// Check a password against a hash field. An empty field accepts only the empty password.
 pub fn verify(field: &str, password: &str) -> bool {
     if field.is_empty() { return password.is_empty(); }
-    let mut it = field.split('$');
-    if it.next() != Some(SCHEME) { return false; }
-    let (salt, want) = match (it.next().and_then(unhex), it.next().and_then(unhex), it.next()) {
-        (Some(s), Some(h), None) if h.len() == 32 && !s.is_empty() => (s, h),
+    let f: Vec<&str> = field.split('$').collect();
+    let (iterations, salt, want) = match f.as_slice() {
+        [SCHEME, n, s, h] => (n.parse().unwrap_or(0), unhex(s), unhex(h)),
+        [OLD_SCHEME, s, h] => (0, unhex(s), unhex(h)),
         _ => return false,
     };
-    let got = hash_password(&salt, password.as_bytes());
+    let (Some(salt), Some(want)) = (salt, want) else { return false };
+    if want.len() != 32 || salt.is_empty() || f[0] == SCHEME && !(1..=10_000_000).contains(&iterations) { return false; }
+    let got = if f[0] == SCHEME { pbkdf2(&salt, password.as_bytes(), iterations) } else { old_hash(&salt, password.as_bytes()) };
     let mut diff = 0u8;
     for i in 0..32 { diff |= got[i] ^ want[i]; }
     diff == 0
@@ -197,8 +219,10 @@ pub fn verify(field: &str, password: &str) -> bool {
 // ─── /etc/passwd and /etc/login.conf ─────────────────────────────────────────
 
 pub fn passwd_line(a: &Account) -> String {
-    format!("{}:{}:{}:{}:{}\n", a.name, a.hash, a.uid, a.home, a.shell)
+    format!("{}:x:{}:{}:{}:{}\n", a.name, a.uid, a.home, a.shell, if a.admin { "admin" } else { "user" })
 }
+
+pub fn shadow_line(a: &Account) -> String { format!("{}:{}\n", a.name, a.hash) }
 
 pub fn parse_passwd(text: &str) -> Vec<Account> {
     let mut v = Vec::new();
@@ -213,16 +237,164 @@ pub fn parse_passwd(text: &str) -> Vec<Account> {
             uid: f[2].parse().unwrap_or(FIRST_UID),
             home: String::from(f[3]),
             shell: String::from(f[4]),
+            admin: f.get(5).map_or(true, |c| *c == "admin"),
         });
     }
     v
 }
 
+fn text_of(path: &str) -> String {
+    rights::as_system(|| crate::fs::read_file(path)).map_or(String::new(), |d| String::from_utf8_lossy(&d).into_owned())
+}
+
+/// The accounts with their hashes.
 pub fn users() -> Vec<Account> {
-    match crate::fs::read_file(PASSWD_FILE) {
-        Some(d) => parse_passwd(core::str::from_utf8(&d).unwrap_or("")),
-        None => Vec::new(),
+    let mut v = parse_passwd(&text_of(PASSWD_FILE));
+    let shadow = text_of(rights::SHADOW);
+    for a in v.iter_mut().filter(|a| a.hash == "x") {
+        // Without an entry the account is closed: `!` is no scheme, nothing matches it.
+        a.hash = shadow.lines().find_map(|l| l.strip_prefix(a.name.as_str())?.strip_prefix(':')).unwrap_or("!").trim().into();
     }
+    v
+}
+
+/// Write both files. The hashes go first: a stop in between leaves everybody able to log in.
+fn save(list: &[Account]) -> Result<(), &'static str> {
+    let shadow: String = list.iter().map(shadow_line).collect();
+    let passwd: String = list.iter().map(passwd_line).collect();
+    let ok = rights::as_system(|| crate::fs::write_file(rights::SHADOW, shadow.as_bytes()) && crate::fs::write_file(PASSWD_FILE, passwd.as_bytes()));
+    if ok { Ok(()) } else { Err("the accounts could not be written to /etc") }
+}
+
+fn live() -> bool {
+    matches!(crate::arch::x86_64::boot::cmdline_get("mode"), "live" | "installer")
+}
+
+/// The account called `name`. `live` exists without an entry on the live system and on a disk
+/// without accounts.
+fn find(name: &str) -> Option<Account> {
+    let list = users();
+    if let Some(a) = list.iter().find(|a| a.name == name) { return Some(a.clone()); }
+    (name == LIVE_USER && (live() || list.is_empty())).then(|| Account {
+        name: LIVE_USER.into(), hash: String::new(), uid: FIRST_UID - 1, home: format!("/home/{}", LIVE_USER),
+        shell: SHELL_PATH.into(), admin: true,
+    })
+}
+
+// ─── What the login programs can do (syscall 411, the console) ───────────────
+
+/// The screen is locked: the next one at a console has to give the password.
+static LOCKED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_locked(on: bool) { LOCKED.store(on, Ordering::Relaxed); }
+pub fn locked() -> bool { LOCKED.load(Ordering::Relaxed) }
+
+/// One process at a time checks a password, and a wrong one costs a second: no guessing in
+/// parallel. The pid of that process + 1, 0 = nobody.
+static CHECKING: AtomicU32 = AtomicU32::new(0);
+
+/// Is this the password of `name`? An unknown name takes as long as a wrong password.
+pub fn check(name: &str, password: &str) -> bool {
+    let me = scheduler::current_pid() + 1;
+    while let Err(other) = CHECKING.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
+        // It may have been ended in the middle.
+        if other != 0 && !scheduler::task_alive(other - 1) {
+            let _ = CHECKING.compare_exchange(other, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        scheduler::sys_yield();
+    }
+    let ok = match find(name) {
+        Some(a) => verify(&a.hash, password),
+        None => { let _ = pbkdf2(b"unknown-user", password.as_bytes(), ITERATIONS); false }
+    };
+    if !ok { pause(100); }
+    CHECKING.store(0, Ordering::Release);
+    ok
+}
+
+pub fn has_no_password(name: &str) -> bool { find(name).is_some_and(|a| a.hash.is_empty()) }
+
+fn pause(ticks: u64) {
+    let end = crate::arch::x86_64::idt::timer_ticks() + ticks;
+    while crate::arch::x86_64::idt::timer_ticks() < end { scheduler::sys_yield(); }
+}
+
+/// The current process becomes the session of `name` if the password is right.
+pub fn login(name: &str, password: &str) -> bool {
+    if !check(name, password) { return false; }
+    let Some(a) = find(name) else { return false };
+    open_session(&a);
+    set_locked(false);
+    true
+}
+
+fn open_session(a: &Account) {
+    rights::as_system(|| for d in [a.home.clone(), format!("{}/.config", a.home)] {
+        if !crate::fs::exists(&d) { crate::fs::mkdir(&d); }
+    });
+    rights::become_user(&a.name, a.admin);
+}
+
+/// The account a start without questions uses: `live`, or the one of `autologin`.
+fn automatic() -> Option<Account> {
+    let list = users();
+    if live() || list.is_empty() { return find(LIVE_USER); }
+    let (auto, name) = login_conf();
+    if !auto { return None; }
+    list.iter().find(|a| Some(&a.name) == name.as_ref()).or(list.first()).cloned()
+}
+
+/// First start of a session: log in without a question where the settings say so. Only for a
+/// process of the system, which nobody has logged in to yet.
+pub fn login_automatic() -> bool {
+    if rights::user().is_some() { return true; }
+    let Some(a) = automatic() else { return false };
+    open_session(&a);
+    true
+}
+
+/// Does the caller know the password of the user of this session?
+fn confirmed(password: &str) -> Result<(), &'static str> {
+    if check(&current_user(), password) { Ok(()) } else { Err("wrong password") }
+}
+
+/// Set a password. One's own needs the old one, that of somebody else the administrator's.
+pub fn set_password(name: &str, confirm: &str, new: &str) -> Result<(), &'static str> {
+    if name != current_user() && !rights::admin() { return Err("only an administrator may do this"); }
+    let mut list = users();
+    if !list.iter().any(|a| a.name == name) { list.push(find(name).ok_or("no such user")?); }
+    confirmed(confirm)?;
+    for a in list.iter_mut().filter(|a| a.name == name) { a.hash = make_hash_field(new); }
+    save(&list)
+}
+
+pub fn add(name: &str, admin: bool, confirm: &str, password: &str) -> Result<(), &'static str> {
+    if !rights::admin() { return Err("only an administrator may do this"); }
+    if !valid_name(name) { return Err("a name has up to 32 characters a-z 0-9 _ - and begins with a letter; root does not exist here"); }
+    if find(name).is_some() { return Err("the user exists already"); }
+    confirmed(confirm)?;
+    let mut list = users();
+    // On a disk that ran without accounts the first one must be able to manage it.
+    if list.is_empty() && !live() && !admin { return Err("the first user has to be an administrator (useradd -a)"); }
+    let uid = list.iter().map(|a| a.uid + 1).max().unwrap_or(0).max(FIRST_UID);
+    let a = Account { name: name.into(), hash: make_hash_field(password), uid, home: format!("/home/{}", name), shell: SHELL_PATH.into(), admin };
+    let home = a.home.clone();
+    list.push(a);
+    save(&list)?;
+    rights::as_system(|| crate::fs::exists(&home) || crate::fs::mkdir(&home));
+    Ok(())
+}
+
+/// Remove the account. The home directory stays.
+pub fn delete(name: &str, confirm: &str) -> Result<(), &'static str> {
+    if !rights::admin() { return Err("only an administrator may do this"); }
+    let mut list = users();
+    if !list.iter().any(|a| a.name == name) { return Err("no such user"); }
+    if name == current_user() { return Err("this is the user of this session"); }
+    list.retain(|a| a.name != name);
+    if !list.is_empty() && !live() && !list.iter().any(|a| a.admin) { return Err("this is the last administrator"); }
+    confirmed(confirm)?;
+    save(&list)
 }
 
 /// (autologin on, account name for it)
@@ -245,23 +417,20 @@ pub fn login_conf() -> (bool, Option<String>) {
     (auto, user)
 }
 
-// ─── Becoming a user ─────────────────────────────────────────────────────────
+/// `session = desktop` in /etc/login.conf.
+pub fn session_is_desktop() -> bool {
+    text_of(LOGIN_CONF).lines().any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "session" && v.trim() == "desktop"))
+}
 
-/// Make `name` the current user: USER, LOGNAME and HOME in the shell environment, and the home
-/// directory if it is missing.
-pub fn set_user(name: &str) {
+/// The shell environment of the user of this session.
+pub fn user_environment() {
+    let name = current_user();
     let home = format!("/home/{}", name);
-    unsafe { *core::ptr::addr_of_mut!(CURRENT) = Some(String::from(name)); }
-    super::setenv("USER", name);
-    super::setenv("LOGNAME", name);
+    super::setenv("USER", &name);
+    super::setenv("LOGNAME", &name);
     super::setenv("HOME", &home);
     super::setenv("PS1", "\\u@\\h:\\w$ ");
-    if !crate::fs::exists(&home) {
-        crate::fs::mkdir(&home);
-    }
-    if crate::fs::exists(&home) {
-        super::setenv("PWD", &home);
-    }
+    super::setenv("PWD", if crate::fs::exists(&home) { &home } else { "/" });
 }
 
 // ─── Console login ───────────────────────────────────────────────────────────
@@ -300,32 +469,17 @@ fn read_line(mask: bool) -> String {
     }
 }
 
-fn pause_secs(secs: u64) {
-    let t0 = crate::arch::x86_64::idt::timer_ticks();
-    while crate::arch::x86_64::idt::timer_ticks().wrapping_sub(t0) < secs * 100 {
-        unsafe { core::arch::asm!("hlt"); }
-    }
+fn wrong(msg: &str) { framebuffer::draw_string(&format!("{}\n", msg), io::FG_ERR, io::BG); }
+
+/// Decide who uses the kernel console: log in without a question where that is set up (the live
+/// system, autologin), or ask for a name and a password until they match.
+pub fn login_console() {
+    if login_automatic() { user_environment() } else { log_out() }
 }
 
-/// Decide who uses the console. Live system or no accounts: `live`. Otherwise autologin, or ask
-/// for a name and password until they match.
-pub fn login_console() {
-    let mode = crate::arch::x86_64::boot::cmdline_get("mode");
-    let list = users();
-    if mode == "live" || mode == "installer" || list.is_empty() {
-        set_user(LIVE_USER);
-        return;
-    }
-    let (auto, auto_user) = login_conf();
-    if auto {
-        let pick = auto_user.as_deref()
-            .and_then(|n| list.iter().find(|a| a.name == n))
-            .or_else(|| list.first());
-        if let Some(a) = pick {
-            set_user(&a.name);
-            return;
-        }
-    }
+/// End the session of the console and ask who is next, also where the first login was automatic.
+pub fn log_out() {
+    rights::set_system();
     out("\n");
     loop {
         out("login: ");
@@ -333,20 +487,57 @@ pub fn login_console() {
         let name = name.trim();
         if name.is_empty() { continue; }
         out("password: ");
-        let pw = read_line(true);
-        // The same work for an unknown name, so that a wrong name takes as long as a wrong password.
-        let acct = list.iter().find(|a| a.name == name);
-        let ok = match acct {
-            Some(a) => verify(&a.hash, &pw),
-            None => { let _ = hash_password(b"unknown-user", pw.as_bytes()); false }
-        };
-        if ok {
-            set_user(name);
-            out("\n");
-            return;
-        }
-        framebuffer::draw_string("Login incorrect\n\n", io::FG_ERR, io::BG);
-        pause_secs(1);
+        if login(name, &read_line(true)) { break; }
+        wrong("Login incorrect\n");
+    }
+    out("\n");
+    user_environment();
+}
+
+/// The desktop was ended while its screen was locked: whoever sits here has to give the password.
+pub fn unlock_console() {
+    while locked() {
+        out(&format!("\nThis session is locked. Password of {}: ", current_user()));
+        if check(&current_user(), &read_line(true)) { set_locked(false); } else { wrong("Wrong password"); }
+    }
+}
+
+/// `passwd`, `useradd` and `userdel` at the kernel console. The ring-3 shell has its own
+/// (user/sh/src/account.rs).
+pub fn console_command(name: &str, args: &str) {
+    let mut words: Vec<&str> = args.split_whitespace().collect();
+    let admin = words.contains(&"-a");
+    words.retain(|w| *w != "-a");
+    let me = current_user();
+    let target = match (name, words.as_slice()) {
+        ("passwd", []) => me.as_str(),
+        (_, [n]) if !n.starts_with('-') => n,
+        _ => return wrong("usage: passwd [user]  |  useradd [-a] <user>   (-a: an administrator)  |  userdel <user>"),
+    };
+    let mut confirm = String::new();
+    if !has_no_password(&me) {
+        out(&format!("Your password ({}): ", me));
+        confirm = read_line(true);
+    }
+    let mut new = String::new();
+    if name != "userdel" {
+        out(&format!("New password for {} (empty: none): ", target));
+        new = read_line(true);
+        out("Again: ");
+        if read_line(true) != new { return wrong("The passwords differ. Nothing was changed."); }
+    }
+    let r = match name {
+        "passwd" => set_password(target, &confirm, &new),
+        "useradd" => add(target, admin, &confirm, &new),
+        _ => delete(target, &confirm),
+    };
+    match r {
+        Ok(()) => out(match name {
+            "passwd" => "The password was changed.\n",
+            "useradd" => "The user was added.\n",
+            _ => "The user was removed. The home directory stays.\n",
+        }),
+        Err(e) => wrong(&format!("{}: {}", name, e)),
     }
 }
 
@@ -365,11 +556,18 @@ mod tests {
         assert!(!valid_name("abcdefghijklmnopqrstuvwxyzabcdefg"));
     }
     #[test] fn passwd_parse() {
-        let v = parse_passwd("# c\nanna:sha256$00$11:1000:/home/anna:/bin/plum\nbob::1001:/home/bob:/bin/plum\nbad line\n");
+        let v = parse_passwd("# c\nanna:sha256$00$11:1000:/home/anna:/bin/plum\nbob::1001:/home/bob:/bin/plum:user\nbad line\n");
         assert_eq!(v.len(), 2);
+        assert!(v[0].admin && !v[1].admin);
         assert_eq!(v[1].name, "bob");
         assert_eq!(v[1].hash, "");
         assert_eq!(v[0].uid, 1000);
+    }
+    #[test] fn pbkdf2_vector() {
+        // RFC 7914, section 11: first 32 of 64 bytes.
+        assert_eq!(hex(&pbkdf2(b"salt", b"passwd", 1)), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc");
+        let f = make_hash_field("secret");
+        assert!(verify(&f, "secret") && !verify(&f, "Secret") && !verify(&f, ""));
     }
     #[test] fn empty_password() {
         assert!(verify("", ""));

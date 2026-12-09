@@ -60,6 +60,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Æ + Tab", "Go to the window used before"),
     ("Æ + Home", "Go to the middle of the desk"),
     ("Æ + Q, Alt + F4", "Close the window"),
+    ("Æ + L", "Lock the screen"),
     ("Wheel on the desk", "Zoom (with Æ: anywhere)"),
     ("Drag the desk", "Look around (middle button: anywhere)"),
     ("Double click on the desk", "Open something at that place"),
@@ -91,6 +92,10 @@ pub enum ShellAction {
     Clock,
     /// `Æ` + a key the desk does not use (lower case).
     Key(char),
+    /// A password was entered at the gate: [`Desktop::gate_answer`] has it.
+    Login,
+    /// The button with this number was chosen at the gate.
+    Button(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +179,26 @@ struct Prompt {
     side: Direction,
 }
 
+/// The form that stands before the desk: login and lock. While it is open nothing else is drawn
+/// and no window gets input.
+struct Gate {
+    title: String,
+    users: Vec<String>,
+    user: usize,
+    secret: String,
+    note: String,
+    buttons: Vec<String>,
+    /// 0 = the password, n = button n - 1.
+    focus: usize,
+}
+
+impl Gate {
+    /// First user on the screen.
+    fn top(&self) -> usize { self.user.saturating_sub(PROMPT_ROWS - 1) }
+}
+
+const GATE_W: i32 = 420;
+
 #[derive(Clone, Debug, PartialEq)]
 struct Marker {
     id: WinId,
@@ -221,6 +246,7 @@ pub struct Desktop {
     last_tick: u64,
 
     prompt: Option<Prompt>,
+    gate: Option<Gate>,
     next_place: Option<Place>,
     held_dir: Option<Direction>,
     aet_down: bool,
@@ -249,7 +275,7 @@ impl Desktop {
             mods: Modifiers::NONE, status: ShellStatus::default(), actions: Vec::new(),
             grab: None, capture: None, hover_win: None, left_down: false, damage: Damage::new(),
             cx: 0.0, cy: 0.0, inv: 1.0, to_cx: 0.0, to_cy: 0.0, to_inv: 1.0, last_tick: 0,
-            prompt: None, next_place: None, held_dir: None, aet_down: false, aet_combo: false, cycle: None, last_click: None,
+            prompt: None, gate: None, next_place: None, held_dir: None, aet_down: false, aet_combo: false, cycle: None, last_click: None,
             markers: Vec::new(), cells: Vec::new(), hover_marker: None, hover_cell: None, notice: None,
             style: style::DEFAULT, backdrop: None, backdrop_old: true,
         };
@@ -619,6 +645,160 @@ impl Desktop {
         if self.prompt.take().is_some() { self.invalidate_all(); }
     }
 
+    // ─── Gate ──────────────────────────────────────────────────────────────────────────────
+
+    /// Close the desk behind a form that asks for the password of one of `users`.
+    pub fn open_gate(&mut self, title: &str, users: Vec<String>, buttons: &[&str], bus: &mut Bus) {
+        self.close_prompt();
+        if let Some(id) = self.hover_win.take() { bus.to_client.push_back(ToClient::Input { id, ev: Event::PointerLeave }); }
+        (self.grab, self.capture, self.cycle, self.hover_marker, self.hover_cell) = (None, None, None, None, None);
+        (self.held_dir, self.aet_down, self.left_down) = (None, false, false);
+        self.gate = Some(Gate {
+            title: title.into(), users, user: 0, secret: String::new(), note: String::new(),
+            buttons: buttons.iter().map(|b| String::from(*b)).collect(), focus: 0,
+        });
+        self.set_cursor_shape(CursorShape::Arrow);
+        self.invalidate_all();
+    }
+
+    pub fn close_gate(&mut self) {
+        if self.gate.take().is_some() { self.invalidate_all(); }
+    }
+
+    pub fn gate_open(&self) -> bool { self.gate.is_some() }
+
+    /// User and password; the password is forgotten here.
+    pub fn gate_answer(&mut self) -> (String, String) {
+        let r = self.gate_rect();
+        self.damage.add(r);
+        self.gate.as_mut().map_or((String::new(), String::new()), |g| {
+            (g.users.get(g.user).cloned().unwrap_or_default(), core::mem::take(&mut g.secret))
+        })
+    }
+
+    /// A line below the password, e.g. why it was refused.
+    pub fn gate_note(&mut self, note: &str) {
+        let r = self.gate_rect();
+        if let Some(g) = &mut self.gate { g.note = note.into(); }
+        self.damage.add(r);
+    }
+
+    fn gate_rect(&self) -> Rect {
+        let n = self.gate.as_ref().map_or(0, |g| g.users.len().min(PROMPT_ROWS)) as i32;
+        let (w, h) = (GATE_W.min(self.width - 40), 2 * INPUT_H + (n + 2) * ROW_H + 14);
+        Rect::new((self.width - w) / 2, ((self.height - h) / 2).max(8), w, h)
+    }
+
+    /// Rows of the users, the password line, and the buttons.
+    fn gate_parts(&self) -> (Rect, Rect, Vec<Rect>) {
+        let r = self.gate_rect();
+        let n = self.gate.as_ref().map_or(0, |g| g.users.len().min(PROMPT_ROWS)) as i32;
+        let users = Rect::new(r.x, r.y + INPUT_H + 4, r.w, n * ROW_H);
+        let line = Rect::new(r.x, users.bottom(), r.w, INPUT_H);
+        let count = self.gate.as_ref().map_or(0, |g| g.buttons.len()) as i32;
+        let w = r.w / count.max(1);
+        let y = r.bottom() - ROW_H - 4;
+        (users, line, (0..count).map(|i| Rect::new(r.x + i * w, y, w, ROW_H + 4)).collect())
+    }
+
+    fn gate_event(&mut self, ev: &Event) {
+        let r = self.gate_rect();
+        let (users, line, buttons) = self.gate_parts();
+        let at = self.cursor;
+        let over = buttons.iter().position(|b| b.contains(at.x, at.y));
+        let Some(g) = &mut self.gate else { return };
+        let n = g.users.len();
+        match *ev {
+            Event::KeyDown { key, mods, text } if !mods.meta => match key {
+                Key::Enter if g.focus > 0 => self.actions.push(ShellAction::Button(g.focus - 1)),
+                Key::Enter => self.actions.push(ShellAction::Login),
+                Key::Escape => { g.secret.clear(); g.note.clear(); g.focus = 0; }
+                Key::Tab => {
+                    let all = g.buttons.len() + 1;
+                    g.focus = (g.focus + if mods.shift { all - 1 } else { 1 }) % all;
+                }
+                Key::Up | Key::Down if n > 1 => {
+                    g.user = (g.user + if key == Key::Up { n - 1 } else { 1 }) % n;
+                    g.secret.clear();
+                    g.note.clear();
+                }
+                Key::Backspace => { g.secret.pop(); }
+                Key::Char('u') if mods.ctrl => g.secret.clear(),
+                _ => if let Some(c) = text.filter(|c| !c.is_control() && g.secret.len() < 128) {
+                    g.secret.push(c);
+                    g.note.clear();
+                    g.focus = 0;
+                },
+            },
+            Event::PointerDown { button: MouseButton::Left, .. } => {
+                if users.contains(at.x, at.y) {
+                    g.user = (g.top() + ((at.y - users.y) / ROW_H) as usize).min(n.saturating_sub(1));
+                    g.secret.clear();
+                    g.note.clear();
+                    g.focus = 0;
+                } else if line.contains(at.x, at.y) {
+                    g.focus = 0;
+                } else if let Some(i) = over {
+                    g.focus = i + 1;
+                    self.actions.push(ShellAction::Button(i));
+                }
+            }
+            Event::PointerMove { .. } => {
+                let hand = over.is_some() || users.contains(at.x, at.y);
+                return self.set_cursor_shape(if hand { CursorShape::Hand } else { CursorShape::Arrow });
+            }
+            _ => return,
+        }
+        self.damage.add(r);
+    }
+
+    fn paint_gate(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme, g: &Gate) {
+        let col = &theme.color;
+        let r = self.gate_rect();
+        let (users, line, buttons) = self.gate_parts();
+        c.fill_rect(r, col.bg1);
+        c.stroke_rect(r, 1, col.text);
+        let x = r.x + 16;
+
+        let st = theme.text.title;
+        let lh = text.metrics(st.font, st.size).height;
+        text.draw(c, x, r.y + (INPUT_H - lh) / 2, st.font, st.size, col.text, &g.title);
+        c.hline(r.x + 1, r.right() - 1, r.y + INPUT_H - 1, col.hairline_strong);
+
+        let st = theme.text.body;
+        let lh = text.metrics(st.font, st.size).height;
+        for (n, u) in g.users.iter().enumerate().skip(g.top()).take(PROMPT_ROWS) {
+            let row = Rect::new(r.x + 1, users.y + (n - g.top()) as i32 * ROW_H, r.w - 2, ROW_H);
+            let sel = n == g.user;
+            if sel { c.fill_rect(row, col.mark); }
+            text.draw_ellipsis(c, x, row.y + (ROW_H - lh) / 2, r.w - 32, st.font, st.size, if sel { col.mark_ink } else { col.text }, u);
+        }
+
+        let y = line.y + (INPUT_H - lh) / 2;
+        let end = if g.secret.is_empty() {
+            text.draw(c, x + 6, y, st.font, st.size, col.text_disabled, "Password");
+            x
+        } else {
+            // Not how long it is once the line is full.
+            let dots: String = g.secret.chars().take(40).map(|_| '•').collect();
+            text.draw(c, x, y, st.font, st.size, col.text, &dots);
+            x + text.measure(st.font, st.size, &dots)
+        };
+        if g.focus == 0 { c.fill_rect(Rect::new(end + 1, y, 2, lh), col.text); }
+        c.hline(x, r.right() - 16, line.bottom() - 8, col.hairline_strong);
+
+        let sm = theme.text.small;
+        text.draw_ellipsis(c, x, line.bottom(), r.w - 32, sm.font, sm.size, col.text_secondary, &g.note);
+
+        if let Some(b) = buttons.first() { c.hline(r.x + 1, r.right() - 1, b.y - 1, col.hairline); }
+        for (i, b) in buttons.iter().enumerate() {
+            let sel = g.focus == i + 1;
+            if sel { c.fill_rect(b.inset(2), col.mark); }
+            let w = text.measure(st.font, st.size, &g.buttons[i]);
+            text.draw(c, b.x + (b.w - w) / 2, b.y + (b.h - lh) / 2, st.font, st.size, if sel { col.mark_ink } else { col.text }, &g.buttons[i]);
+        }
+    }
+
     /// The entries for the current text, best first.
     pub fn set_entries(&mut self, entries: Vec<Entry>) {
         let r = self.prompt_rect();
@@ -763,6 +943,10 @@ impl Desktop {
                 self.cursor = p;
                 self.damage.add(cursor::bounds(self.cursor_shape, p.x, p.y));
             }
+        }
+        if self.gate.is_some() {
+            if let Event::KeyDown { mods, .. } | Event::KeyUp { mods, .. } = *ev { self.mods = mods; }
+            return self.gate_event(ev);
         }
         match *ev {
             Event::KeyDown { key, mods, text } => { self.mods = mods; self.key_down(key, mods, text, bus); }
@@ -1203,12 +1387,13 @@ impl Desktop {
             self.backdrop_old = false;
             self.backdrop = Backdrop::new(self.style.background, self.width, self.height, &ACCENTS[self.style.accent].colors(self.style.night));
         }
-        let cells = self.layout_cells(text);
+        let mut cells = self.layout_cells(text);
+        if self.gate.is_some() { cells.retain(|c| c.0 == Cell::Clock); }
         if cells != self.cells {
             for c in self.cells.iter().chain(cells.iter()) { self.damage.add(c.1); }
             self.cells = cells;
         }
-        let markers = self.layout_markers(text, theme);
+        let markers = if self.gate.is_some() { Vec::new() } else { self.layout_markers(text, theme) };
         if markers != self.markers {
             for m in self.markers.iter().chain(markers.iter()) { self.damage.add(m.rect); }
             self.markers = markers;
@@ -1227,8 +1412,9 @@ impl Desktop {
             c.set_clip(r);
             if self.backdrop.is_none() { c.clear_rect(r, theme.color.mat.premul()); }
             if self.style.background == Background::Grid { self.paint_grid(&mut c, r, text, theme); }
-            if self.windows.is_empty() && self.prompt.is_none() { self.paint_empty(&mut c, text, theme); }
-            for &id in &self.order {
+            let open = self.gate.is_none();
+            if open && self.windows.is_empty() && self.prompt.is_none() { self.paint_empty(&mut c, text, theme); }
+            for &id in self.order.iter().filter(|_| open) {
                 let Some(w) = self.window(id) else { continue };
                 let sr = self.to_screen(w.rect);
                 if Self::extent(sr).intersects(&r) { self.paint_window(&mut c, text, theme, w, sr); }
@@ -1237,7 +1423,7 @@ impl Desktop {
                 if m.rect.intersects(&r) { self.paint_marker(&mut c, text, theme, m); }
             }
             self.paint_cells(&mut c, text, theme);
-            if let Some((msg, _)) = &self.notice {
+            if let Some((msg, _)) = self.notice.as_ref().filter(|_| open) {
                 let st = theme.text.body;
                 let w = text.measure(st.font, st.size, msg) + 28;
                 let b = Rect::new((self.width - w) / 2, MARGIN_Y + 4, w, 30);
@@ -1247,6 +1433,9 @@ impl Desktop {
             }
             if let Some(p) = &self.prompt {
                 if self.prompt_rect().intersects(&r) { self.paint_prompt(&mut c, text, theme, p); }
+            }
+            if let Some(g) = &self.gate {
+                if self.gate_rect().intersects(&r) { self.paint_gate(&mut c, text, theme, g); }
             }
             if self.show_cursor { cursor::draw(&mut c, self.cursor_shape, self.cursor.x, self.cursor.y); }
         }
@@ -1578,6 +1767,42 @@ mod tests {
         assert_eq!(t.d.focused(), Some(dlg));
         t.d.destroy(dlg, &mut t.bus);
         assert_eq!(t.d.focused(), Some(a));
+    }
+
+    #[test]
+    fn nothing_passes_the_gate() {
+        let mut t = Rig::new();
+        let w = t.open(700, 500, None);
+        t.d.activate(w, &mut t.bus);
+        t.bus.to_client.clear();
+        t.d.open_gate("Log in", ["anna", "boris"].map(String::from).into(), &["Console", "Power off"], &mut t.bus);
+        t.bus.to_client.clear();
+        t.settle();
+
+        // Keys of the desk and clicks on the window do nothing behind it.
+        for k in [Key::Char('q'), Key::Char(' '), Key::Char('t'), Key::Tab, Key::Meta] { t.key(k, Modifiers::AET); }
+        t.key(Key::F(4), Modifiers { alt: true, ..Modifiers::NONE });
+        t.click(Point::new(300, 200));
+        assert!(t.bus.to_client.is_empty() && t.d.actions.is_empty() && t.d.prompt.is_none() && t.d.gate_open());
+
+        t.key(Key::Down, Modifiers::NONE);
+        for c in "pw x".chars() { t.key(Key::Char(c), Modifiers::NONE); }
+        t.key(Key::Backspace, Modifiers::NONE);
+        t.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(core::mem::take(&mut t.d.actions), [ShellAction::Login]);
+        assert_eq!(t.d.gate_answer(), ("boris".into(), "pw ".into()));
+        assert_eq!(t.d.gate_answer().1, "");
+
+        let (users, _, buttons) = t.d.gate_parts();
+        t.click(Point::new(users.x + 30, users.y + 5));
+        assert_eq!(t.d.gate_answer().0, "anna");
+        t.click(buttons[1].center());
+        t.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(core::mem::take(&mut t.d.actions), [ShellAction::Button(1), ShellAction::Button(1)]);
+
+        t.d.close_gate();
+        t.key(Key::Char('a'), Modifiers::NONE);
+        assert!(!t.bus.to_client.is_empty());
     }
 
     #[test]

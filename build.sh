@@ -14,7 +14,8 @@
 #   ISO_PATH             - output ISO path (default: isos/ospab-os-v2-N.iso)
 #   SKIP_USER_BUILD      - 1: do not rebuild user/ (use the binaries already in user/target)
 #   ISO_PACKAGES         - space-separated list of packages from apps/dist/ to bundle on the ISO.
-#                          Example: ISO_PACKAGES="desktop-0.1.0.tmt testbox-0.1.0.tmt ostp-0.1.0.tmt"
+#                          Example: ISO_PACKAGES="desktop testbox ostp"
+#                          A name without a version means the newest one in apps/dist/.
 #                          Leave empty ("") to build an ISO without bundled packages.
 #
 # Requires: cargo (nightly, rust-src), dd; for the ISO also xorriso, mtools (mcopy, mmd), mkfs.vfat
@@ -32,9 +33,9 @@ BUILD_IMAGE=false
 
 # --- Packages to include on the ISO (apps/dist/*.tmt) ---
 # User-configurable: specify which packages from apps/dist/ to bundle into the ISO.
-# Example: ISO_PACKAGES="desktop-0.1.0.tmt testbox-0.1.0.tmt ostp-0.1.0.tmt"
+# Example: ISO_PACKAGES="desktop testbox ostp" (or a file name: desktop-0.2.0.tmt). At most 13.
 # Leave empty ("") to build an ISO without bundled packages.
-ISO_PACKAGES="${ISO_PACKAGES:-desktop-0.1.0.tmt testbox-0.1.0.tmt}"
+ISO_PACKAGES="${ISO_PACKAGES-desktop ostp surf sysmon testbox tomato-gui c-examples lua drv-e1000 drv-rtl8139 hello-gui calc drift}"
 export ISO_PACKAGES
 
 # --- Auto-increment ISO number ---
@@ -104,13 +105,15 @@ if [ "$BUILD_ISO" = true ] && [ -n "$ISO_PACKAGES" ]; then
         echo "WARN: some apps failed to build; proceeding with existing packages in apps/dist"
     }
     EXE=tmt; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=tmt.exe;; esac
-    [ -x "$PROJECT_ROOT/tools/tmt/bin/$EXE" ] || bash "$PROJECT_ROOT/tools/tmt/build.sh"
+    # Always: an old tmt does not know newer manifest keys and leaves them out.
+    bash "$PROJECT_ROOT/tools/tmt/build.sh" || { echo "ERROR: tools/tmt failed to build" >&2; exit 1; }
     TMT="$PROJECT_ROOT/tools/tmt/bin/$EXE"
     if [ -x "$TMT" ]; then
         mkdir -p "$PROJECT_ROOT/apps/dist"
         for pkg_toml in "$PROJECT_ROOT"/apps/pkg/*.toml; do
             [ "$(basename "$pkg_toml")" = "ospab-base.toml" ] && continue
-            "$TMT" pack "$pkg_toml" -o "$PROJECT_ROOT/apps/dist" >/dev/null 2>&1 || true
+            "$TMT" pack "$pkg_toml" -o "$PROJECT_ROOT/apps/dist" >/dev/null 2>&1 \
+                || echo "WARN: $(basename "$pkg_toml" .toml) could not be packed (tools/tmt/bin/$EXE pack $pkg_toml says why)"
         done
     fi
 fi

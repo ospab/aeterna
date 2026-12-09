@@ -71,8 +71,8 @@ prints a warning and runs its own console (plum). Kernel command line:
 | `shell=ring3` | `consoled` and `/bin/sh` |
 | `seed=off` | the kernel console even with `shell=ring3` |
 
-The kernel console is also used when accounts exist with a login prompt (no autologin): the
-ring-3 console has no login yet.
+Both consoles ask for the login, and both have `passwd`, `useradd`, `userdel`, `su`, `lock` and
+`logout`: see [Users and login](accounts.md).
 
 ## Syntax
 

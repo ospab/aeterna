@@ -13,7 +13,7 @@ JavaScript нет.
 | QtWebEngine (Chromium) | `surf-engine`: `url`, `html`, `css`, `layout`, `charset`, `inflate`, `png`. Перенести нельзя: JavaScript, WebGL, видео, плагины, просмотр PDF, запросы камеры, микрофона и геолокации, окно сертификата |
 | `main.py`: окно, панель, меню, горячие клавиши | `apps/surf/src/gui.rs`: полоса вкладок, панель (назад, вперёд, обновить, домой, адрес, закладка, меню), поиск по странице, строка состояния, всплывающее меню |
 | `widgets/tab_bar.py`, вкладки, приватное окно | Вкладки и приватные вкладки в `gui.rs`. Усыпление и вынос вкладки в окно не перенесены |
-| `database.py` (SQLite) | Модель данных `engine/profile.rs`, текстовые файлы в `/home/surf/`: `settings.conf`, `history.tsv`, `bookmarks.tsv`, `session.tsv` |
+| `database.py` (SQLite) | Модель данных `engine/profile.rs`, текстовые файлы в `~/.config/surf/`: `settings.conf`, `history.tsv`, `bookmarks.tsv`, `session.tsv` |
 | `i18n.py` (ru, en) | `engine/i18n.rs`, ключи те же, где применимо |
 | `utils/adblock.py` | `profile::BLOCKED_DOMAINS`, `find_blocked_domain` (тот же список, поддомены тоже) |
 | `utils/internal_pages.py` (`surf://...`) | `Profile::page`: HTML строит движок, показывает обычная вёрстка |

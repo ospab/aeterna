@@ -41,10 +41,11 @@ impl Jobs {
         drop(no_input); // reading gives an end of input: a question is never waited for
         let (out, w) = process::pipe().ok()?;
         let _ = out.set_nonblocking(true);
+        let env = crate::user::env();
         let pid = process::spawn_with(&SpawnOptions {
             path: &path,
             args: argv,
-            env: &["PATH=/bin:/usr/bin:/usr/lib/sh/bin", "PWD=/"],
+            env: &env.iter().map(String::as_str).collect::<Vec<_>>(),
             fd_map: &[(0, input.as_raw()), (1, w.as_raw()), (2, w.as_raw())],
             inherit: false,
             caps: 0,

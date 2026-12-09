@@ -68,7 +68,7 @@ pub fn run(args: &[String]) {
             }
             let k = key(p);
             let ok = if a[0] == "allow" { rights::allow(&k, &line) } else { rights::deny(&k, &line) };
-            if !ok { return fail(&format!("cannot write {}/{}", rights::USER_DIR, k)); }
+            if !ok { return fail(&format!("cannot write {}/{}", rights::user_dir(), k)); }
             io::out(&format!("{}: {}{}\n", k, if a[0] == "deny" { "never " } else { "may " }, explain(&line)));
         }
         ["forget", p, words @ ..] => {
@@ -77,7 +77,7 @@ pub fn run(args: &[String]) {
             let before = lines.len();
             lines.retain(|l| !line.is_empty() && *l != line && l.strip_prefix("deny ") != Some(line.as_str()));
             if lines.len() == before { return fail(&format!("no such decision for {}", k)); }
-            if !rights::set_user_lines(&k, &lines) { return fail(&format!("cannot write {}/{}", rights::USER_DIR, k)); }
+            if !rights::set_user_lines(&k, &lines) { return fail(&format!("cannot write {}/{}", rights::user_dir(), k)); }
         }
         [p] if !p.starts_with('-') => show(&key(p)),
         _ => {
@@ -89,7 +89,7 @@ pub fn run(args: &[String]) {
 
 fn list() {
     let mut names: Vec<String> = Vec::new();
-    for dir in [rights::DECLARED_DIR, rights::USER_DIR] {
+    for dir in [rights::DECLARED_DIR, &rights::user_dir()] {
         for e in crate::fs::readdir(dir).unwrap_or_default() {
             if !names.contains(&e.name) { names.push(e.name); }
         }

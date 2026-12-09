@@ -222,6 +222,22 @@ Implementation: `core/tty.rs`, `core/syscall/kcmd.rs`; wrappers in `user/liboos/
 | 408 | tty_ctl | fd (a Tty descriptor), op, a, b → value |
 | 409 | kcmd | req*, req_len → exit status of the command. Needs Spawn or System, and the rights of the session |
 | 410 | rights | op, a, b, c → value. Needs the rights of the session ([Rights](rights.md)) |
+| 411 | account | op, req*, req_len, out*, out_cap → length of the answer. Needs the rights of the session ([Users and login](accounts.md)) |
+
+`account`: `req` holds the fields, separated by NUL bytes. If the answer is no, the result is -2 and
+`out` holds the reason, ended by a NUL byte.
+
+| op | Request | Does |
+|---|---|---|
+| 0 | | who is logged in: name, `admin` or `user`, `password` or `open`, `locked` or `free`, one per line. Empty: nobody |
+| 1 | | all users, one per line: name, `admin` or `user` |
+| 2 | name, password | the calling process becomes the session of this user |
+| 3 | password | check the password of this session and end the lock |
+| 4 | name, own password, new password | set a password |
+| 5 | name, `admin` or `user`, own password, password | add a user |
+| 6 | name, own password | remove a user |
+| 7 | | lock: a shell that gets the console asks for the password |
+| 8 | | log in without a password where the settings allow it |
 
 The slave works with `read`, `write`, `dup`, `spawn` (fd maps) like any descriptor. `read` sleeps
 until the console server has written input; it returns 0 at end of input (a flag set by op 5, or

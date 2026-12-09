@@ -28,6 +28,7 @@ pub mod http;
 pub mod net;
 pub mod fs;
 pub mod process;
+pub mod account;
 pub mod rights;
 pub mod tty;
 mod heap;

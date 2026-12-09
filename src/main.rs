@@ -461,8 +461,7 @@ fn set_console_service(line: Option<&str>) {
 
 /// Put the ring-3 console in place: install consoled, /bin/sh and the commands, and list
 /// consoled in /etc/seed.conf so seed starts and restarts it. Returns false (the kernel
-/// console runs, as before) with `shell=kernel`, without these programs or seed in the image,
-/// or when the console needs a login prompt.
+/// console runs, as before) with `shell=kernel` and without these programs or seed in the image.
 fn install_console_stack() -> bool {
     #[cfg(all(user_console, user_seed))]
     {
@@ -498,11 +497,7 @@ fn install_console_stack() -> bool {
             set_console_service(None);
             return false;
         }
-        if !terminal::prepare_ring3_console() {
-            serial_line!("[CONSOLE] the console needs a login: using the kernel console");
-            set_console_service(None);
-            return false;
-        }
+        terminal::prepare_ring3_console();
         put("/usr/sbin/consoled", CONSOLED);
         for n in COREUTILS_NAMES {
             put(&alloc::format!("/bin/{}", n), COREUTILS);

@@ -3,7 +3,7 @@
 //!
 //! The layout follows the Python Surf: tab strip with "new tab" and "close tab", a toolbar (back,
 //! forward, reload, home, address, bookmark, menu), find bar, the page and a status line. Data
-//! (settings, history, bookmarks, session) lives in `/home/surf/`. Internal pages (`surf://...`)
+//! (settings, history, bookmarks, session) lives in `~/.config/surf/`. Internal pages (`surf://...`)
 //! are HTML built by the engine's profile. Loading blocks the desktop for the length of the
 //! request; the status line shows "Loading" for one frame before it starts. Images load one per
 //! tick after the page is shown.
@@ -29,7 +29,8 @@ use surf_engine::{Doc, Nav};
 use crate::net::KernelFetcher;
 
 const FIELD_HIT: u32 = 0x1000_0000;
-const DIR: &str = "/home/surf";
+/// Where the profile was before users had their own: read, not written.
+const OLD_DIR: &str = "/home/surf";
 const MAX_IMAGES: usize = 12;
 
 fn col(c: Rgb) -> Color { Color::rgb(c.0, c.1, c.2) }
@@ -184,7 +185,9 @@ impl Surf {
     // --- storage ---------------------------------------------------------------------------
 
     fn read(cx: &mut Ctx, name: &str) -> Option<String> {
-        cx.platform().read_file(&format!("{}/{}", DIR, name)).map(|b| String::from_utf8_lossy(&b).into_owned())
+        let p = cx.platform();
+        let own = format!("{}/.config/surf/{}", p.home(), name);
+        p.read_file(&own).or_else(|| p.read_file(&format!("{}/{}", OLD_DIR, name))).map(|b| String::from_utf8_lossy(&b).into_owned())
     }
 
     fn load_profile(&mut self, cx: &mut Ctx) {
@@ -196,12 +199,12 @@ impl Surf {
     fn save_profile(&mut self, cx: &mut Ctx) {
         if !self.profile.dirty && !self.session_dirty { return; }
         let p = cx.platform();
-        p.mkdir("/home");
-        p.mkdir(DIR);
+        let dir = format!("{}/.config/surf", p.home());
+        p.mkdir(&dir);
         if self.profile.dirty {
-            p.write_file(&format!("{}/settings.conf", DIR), self.profile.settings.to_text().as_bytes());
-            p.write_file(&format!("{}/history.tsv", DIR), self.profile.history_text().as_bytes());
-            p.write_file(&format!("{}/bookmarks.tsv", DIR), self.profile.bookmarks_text().as_bytes());
+            p.write_file(&format!("{}/settings.conf", dir), self.profile.settings.to_text().as_bytes());
+            p.write_file(&format!("{}/history.tsv", dir), self.profile.history_text().as_bytes());
+            p.write_file(&format!("{}/bookmarks.tsv", dir), self.profile.bookmarks_text().as_bytes());
             self.profile.dirty = false;
         }
         if self.session_dirty {
@@ -209,7 +212,7 @@ impl Surf {
             for t in self.tabs.iter().filter(|t| !t.private) {
                 if let Some(e) = t.nav.current() { s.push_str(&e.url); s.push('\n'); }
             }
-            cx.platform().write_file(&format!("{}/session.tsv", DIR), s.as_bytes());
+            cx.platform().write_file(&format!("{}/session.tsv", dir), s.as_bytes());
             self.session_dirty = false;
         }
     }

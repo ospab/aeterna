@@ -20,9 +20,16 @@ N is the build number minus 192 ([Building](docs/en/building.md)).
   its package declares. For the rest it asks: this time, always, no. Commands `rights` and `trace`,
   manifest key `rights`, system call 410. Programs of packages without this key ask for the network
   and for files. The desktop needs the package built with this kernel or a later one.
+- Users and login: administrators and users, no root. A user changes only their own files and does
+  not see those of others. Login in both consoles and a login form on the desktop (`desktop` 0.3.0),
+  lock with `Æ + L`. Commands `useradd`, `userdel`, `passwd`, `su`, `lock`, `logout`, system call
+  411. Password hashes are in `/etc/shadow` (PBKDF2); old passwords stay valid.
+- `build.sh` takes package names without a version and packs the usual set by default.
 
 ### Changed
 
+- The style of the desktop, the profile of Surf and the saves of drift are in `~/.config` of each
+  user. The old places are still read.
 - The framebuffer is mapped write-combining for ring-3 programs.
 - System messages (USB network, background programs) appear above the shell prompt. The typed line
   stays.

@@ -68,6 +68,7 @@ pub enum Act {
     Restart,
     PowerOff,
     LogOut,
+    Lock,
     /// Leave a question unanswered.
     Cancel,
     /// The question was answered with yes.
@@ -147,7 +148,8 @@ impl Shell {
         for p in crate::settings::PAGES {
             all.push((p.name.into(), "Settings".into(), p.icon, Target::App(App::Settings, Some(p.id.into())), p.words));
         }
-        all.push(("Log out".into(), "Back to the console".into(), Icon::ChevronLeft, Target::Do(Act::LogOut), "exit quit leave"));
+        all.push(("Lock".into(), "Æ + L".into(), Icon::Lock, Target::Do(Act::Lock), "screen password away"));
+        all.push(("Log out".into(), String::new(),Icon::ChevronLeft, Target::Do(Act::LogOut), "exit quit leave"));
         all.push(("Restart".into(), String::new(), Icon::Power, Target::Do(Act::Restart), "reboot"));
         all.push(("Power off".into(), String::new(), Icon::Power, Target::Do(Act::PowerOff), "shutdown halt turn"));
         let mut programs: Vec<String> = fs.list_dir("/usr/bin").unwrap_or_default().into_iter()
@@ -229,6 +231,7 @@ pub fn self_check(fs: &mut dyn Platform) {
                 Act::Restart => "Restart",
                 Act::PowerOff => "Power off",
                 Act::LogOut => "Log out",
+                Act::Lock => "Lock",
                 a => panic!("{a:?} is not in the list"),
             }),
             t => panic!("unexpected {t:?}"),
@@ -244,4 +247,5 @@ pub fn self_check(fs: &mut dyn Platform) {
     keys.dedup();
     assert_eq!(keys.len(), APPS.len());
     assert!(!keys.contains(&'q'), "Æ+Q closes windows");
+    assert!(!keys.contains(&'l'), "Æ+L locks");
 }

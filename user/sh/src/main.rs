@@ -9,7 +9,7 @@
 //! child its descriptors, `&` leaves a child running.
 //!
 //! Usage: `sh` (interactive on a terminal, or reads a script from stdin), `sh -c 'text'
-//! [name args]`, `sh file [args]`.
+//! [name args]`, `sh file [args]`, `sh --login [user]` (a login first, then interactive).
 //!
 //! The working directory is the variable PWD (the kernel has none): `cd` changes it, every
 //! child gets it in its environment, and the tools resolve relative paths against it.
@@ -27,6 +27,7 @@ use alloc::vec::Vec;
 use liboos::process;
 use liboos::tty;
 
+mod account;
 mod edit;
 mod exec;
 mod expand;
@@ -331,6 +332,9 @@ fn exit_code() -> i32 {
 
 fn main(args: liboos::Args) -> i32 {
     init_shell(&args);
+    let login = args.get(1) == Some("--login");
+    if login && !account::login(args.get(2)) { return 1; }
+    if !login { account::set_vars(false); }
     if !liboos::fs::stat("/tmp").map_or(false, |s| s.is_dir) {
         liboos::fs::mkdir("/tmp");
     }
@@ -338,7 +342,7 @@ fn main(args: liboos::Args) -> i32 {
         liboos::fs::write_file("/tmp/.null", b"");
     }
     let argv: Vec<&str> = args.iter().collect();
-    let mut i = 1;
+    let mut i = if login { argv.len() } else { 1 };
     let mut command: Option<String> = None;
     while i < argv.len() {
         match argv[i] {
@@ -393,6 +397,7 @@ fn main(args: liboos::Args) -> i32 {
     }
     loop {
         reap_jobs();
+        account::unlock();
         let (p, w) = prompt();
         let line = match edit::read_line(&p, w) {
             Some(l) => l,

@@ -19,8 +19,9 @@ Modes 1 and 2 show six option pages between Disk and Confirm. Enter edits or con
 keys change a value, Esc goes back. Nothing is written until the summary page is confirmed.
 
 1. **Account.** Host name, user name, password (optional, asked twice) and automatic login.
-   There is no root user: the account only names the user and, if a password is set, protects the
-   login. The password is stored as a salted SHA-256 hash in `/etc/passwd`, never as text.
+   The account is an administrator; there is no root user. The password is stored as a hash in
+   `/etc/shadow`, never as text. More users are added later with `useradd`:
+   [Users and login](accounts.md).
 2. **Language and region.** Installer language, system locale, keyboard layout (applies at once),
    time zone and the mode of the hardware clock (UTC, or local time when Windows is installed).
 3. **Disk layout.** ESP size and the size of the AETERNA data partition (default: all free space).
@@ -36,11 +37,11 @@ the files of the saved layer. The installer also writes `/var/log/install.log`.
 
 On the installed system:
 
-- With automatic login off, the console asks `login:` and `password:`. With it on, the user is logged
-  in at once. The prompt is `name@host:path$` and the home directory is `/home/name`.
+- With automatic login off, the console and the desktop ask for the name and the password. With it
+  on, the user is logged in at once. The prompt is `name@host:path$` and the home directory is `/home/name`.
 - The live system uses a user named `live` without a password.
-- The settings are plain files in the saved layer: `/etc/hostname`, `/etc/passwd`, `/etc/login.conf`,
-  `/etc/locale`, `/etc/keyboard`, `/etc/timezone`, `/etc/rtc_mode`, `/etc/network.conf`.
+- The settings are plain files in the saved layer: `/etc/hostname`, `/etc/passwd`, `/etc/shadow`,
+  `/etc/login.conf`, `/etc/locale`, `/etc/keyboard`, `/etc/timezone`, `/etc/rtc_mode`, `/etc/network.conf`.
 
 ## Mode 1: erase a disk
 

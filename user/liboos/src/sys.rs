@@ -90,6 +90,7 @@ pub mod nr {
     pub const TTY_CTL: u64 = 408;
     pub const KCMD: u64 = 409;
     pub const RIGHTS: u64 = 410;
+    pub const ACCOUNT: u64 = 411;
 }
 
 /// Send `signal` (9 kill, 15 terminate, 19 stop, 18 continue) to the ring-3 process `pid`.

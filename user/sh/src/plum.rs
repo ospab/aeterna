@@ -5,6 +5,8 @@
 
 #[path = "../../../src/userspace/plum/arith.rs"]
 pub mod arith;
+// Not all of it is used here. The warning about that makes the Linux build of the compiler panic.
+#[allow(dead_code)]
 #[path = "../../../src/userspace/plum/parse.rs"]
 pub mod parse;
 

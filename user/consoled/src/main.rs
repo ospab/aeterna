@@ -687,7 +687,8 @@ fn main(args: liboos::Args) -> i32 {
             let env = ["TERM=ospab", "HOME=/home/live", "PATH=/bin:/usr/bin:/sbin", "PWD=/"];
             let res = process::spawn_with(&SpawnOptions {
                 path: &shell,
-                args: &[&shell],
+                // The shell asks who is there; `-`: also where the first login is automatic.
+                args: &[&shell, "--login", "-"][..if first { 2 } else { 3 }],
                 env: &env,
                 fd_map: &[(0, sl), (1, sl), (2, sl)],
                 inherit: false,

@@ -30,7 +30,8 @@ lua wants to read /home/anna/key.  [o] this time  [a] always  [n] no:
 ```
 
 - `o`: allowed until the program ends.
-- `a`: allowed for good. It is written to `/etc/rights/<program>`.
+- `a`: allowed for good. It is written to `/etc/rights/<user>/<program>`:
+  every user decides for themselves.
 - `n`, Enter, Esc or Ctrl+C: refused. The program gets error -2 (permission denied) and is not asked
   again in this run.
 

@@ -126,6 +126,8 @@ pub trait Platform {
     fn rename(&mut self, _from: &str, _to: &str) -> bool { false }
     fn remove(&mut self, _path: &str) -> bool { false }
     fn mkdir(&mut self, _path: &str) -> bool { false }
+    /// Directory of the user, without a slash at the end.
+    fn home(&mut self) -> String { "/home".into() }
     /// Ask the session to start another app (by id) with an optional argument. An id that starts
     /// with `/` is a program file: it runs in a terminal window.
     fn launch(&mut self, _app: &str, _arg: Option<&str>) -> bool { false }

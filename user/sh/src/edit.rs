@@ -338,5 +338,5 @@ fn start_chars(before: &str, start_byte: usize) -> usize {
 const BUILTINS: &[&str] = &[
     "cd", "pwd", "echo", "export", "unset", "set", "shift", "exit", "return", "break", "continue", "local", "let",
     "source", "eval", "alias", "unalias", "type", "which", "command", "exec", "history", "jobs", "wait", "kill",
-    "read", "test", "help", "clear",
+    "read", "test", "help", "clear", "passwd", "useradd", "userdel", "su", "lock", "logout",
 ];

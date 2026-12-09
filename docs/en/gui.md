@@ -3,10 +3,10 @@
 The GUI is the crate `gui/` (`oos-ui`, `no_std` + `alloc`). Everything is drawn in software
 into ARGB8888 surfaces. There is no GPU path.
 
-The desktop is the ring-3 package `desktop` (`apps/desktop`, version 0.2.0). Install it with
-`tomato install desktop` and run `desktop`. With the kernel parameter `session=desktop` the
-console starts `/usr/bin/desktop` if it is installed. "Log out" in the prompt returns to the
-console.
+The desktop is the ring-3 package `desktop` (`apps/desktop`, version 0.3.0). Install it with
+`tomato install desktop` and run `desktop`. With the kernel parameter `session=desktop`, or the
+same line in `/etc/login.conf`, it starts instead of the console. If nobody is logged in, it shows
+the login form first ([Users and login](accounts.md)).
 
 ![Files, the editor and the terminal on the desk](../../gui/mockups/desk.png)
 
@@ -34,6 +34,7 @@ There is no task bar, no tray and no minimise. What replaces them:
 | `Æ` + Tab | the window used before |
 | `Æ` + Home | the middle of the desk |
 | `Æ` + Q, Alt + F4 | close the window |
+| `Æ` + L | lock the screen |
 | `Æ` + T, F, E, W, P, M, S | Terminal, Files, Text Editor, Surf, Packages, System Monitor, Settings |
 | wheel on the desk | zoom (with `Æ`: anywhere) |
 | drag the desk | look around (middle button: anywhere) |
@@ -48,7 +49,9 @@ The desktop is a superprogram ([System calls](syscall-abi.md), `superprogram`).
 
 ## Style
 
-Settings > Look changes the style. It applies at once and is saved in `/etc/desktop.conf`:
+Settings > Look changes the style. It applies at once and is saved in
+`~/.config/desktop.conf`. Who has no such file gets the style of `/etc/desktop.conf`, which the
+login form has too:
 
 | Line | Values |
 |---|---|

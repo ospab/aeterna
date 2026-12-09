@@ -237,10 +237,11 @@ impl Vt {
         self.dirty = false;
         let color = |i: u8| match i { FG => p.text, BG => p.bg1, i => p.ansi[i as usize] };
         // Lines below the cursor that were never written are left out: the widget shows the end
-        // of the text, and a short text belongs at the top.
+        // of the text, and a short text belongs at the top. Not if there is a scrollback: its
+        // lines would fill the place, e.g. after `clear`.
         let top = self.lines.len() - self.rows;
         let mut end = self.lines.len();
-        while end > top + self.cy + 1 && self.lines[end - 1].is_empty() { end -= 1; }
+        while top == 0 && end > self.cy + 1 && self.lines[end - 1].is_empty() { end -= 1; }
         let out = self.lines.iter().take(end).map(|l| {
             let mut v: Vec<Span> = Vec::new();
             let mut last = None;

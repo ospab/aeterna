@@ -29,9 +29,9 @@ wsl.exe -d Debian -e bash -lc 'cd /mnt/d/ospab-projects/ospab.os-v2 && ./build.s
 
 1. Builds the DOOM library if `target/doom/libdoom.a` is missing.
 2. Builds the ring-3 programs in `user/`, without `RUSTFLAGS`, which would override their linker script.
-3. For an ISO with packages (`ISO_PACKAGES` not empty): builds the programs in `apps/` and packs
-   every manifest in `apps/pkg/` (except `ospab-base`) into `apps/dist/`. A package that cannot
-   be packed is skipped without a message.
+3. For an ISO with packages (`ISO_PACKAGES` not empty): builds the programs in `apps/` and the tool
+   `tmt`, and packs every manifest in `apps/pkg/` (except `ospab-base`) into `apps/dist/`. A package
+   that cannot be packed gives a warning; the file of an earlier build stays.
 4. Builds the kernel for `x86_64-ospab.json`.
 5. Builds the ospab-boot UEFI loader in `boot/uefi` and the BIOS loader in `boot/bios`
    (`scripts/bios-image.sh`).
@@ -40,20 +40,21 @@ wsl.exe -d Debian -e bash -lc 'cd /mnt/d/ospab-projects/ospab.os-v2 && ./build.s
 
 ## Packages on the ISO
 
-`ISO_PACKAGES` is a space-separated list of file names from `apps/dist/`. The live system installs
+`ISO_PACKAGES` is a space-separated list of packages from `apps/dist/`. A name without a version
+(`desktop`) means the newest file, a file name (`desktop-0.2.0.tmt`) this one. Without the variable
+the list in `build.sh` is used. The live system installs
 these packages at boot (log line `Packages: N from the boot medium installed`), and the installer
 offers them without a network.
 
 ```bash
-ISO_PACKAGES="desktop-0.1.2.tmt testbox-0.2.0.tmt ostp-0.2.0.tmt" ./build.sh
+./build.sh                          # the usual packages
+ISO_PACKAGES="desktop testbox ostp" ./build.sh
 ISO_PACKAGES="" ./build.sh          # no packages
 ```
 
 - An ISO holds at most 13 packages: the loader takes 16 modules per entry and 3 are used. The
   script prints a warning and skips the rest.
-- A name that is not in `apps/dist/` is skipped with a warning. Check the names after a version
-  change: the default list in `build.sh` (`desktop-0.1.0.tmt testbox-0.1.0.tmt`) names old
-  versions, so set the variable.
+- A name that is not in `apps/dist/` is skipped with a warning.
 - The EFI image inside the ISO must stay under 31 MiB; `scripts/mkiso.sh` stops otherwise.
 - The disk image (`./build.sh image`) contains no packages.
 - The packages `c-examples` and `lua` need the C library first

@@ -165,6 +165,10 @@ pub fn cmd_kill(args: &str) {
         err("kill: cannot kill kernel thread\n");
         return;
     }
+    if !crate::core::rights::own_process(pid as u32) {
+        err("kill: ("); err(pid_str); err(") belongs to another user\n");
+        return;
+    }
     if crate::core::scheduler::signal_pid(pid as u32, sig.parse().unwrap_or(15)) {
         ok("kill: sent SIG"); ok(sig); ok(" to PID "); ok(pid_str); ok("\n");
     } else {

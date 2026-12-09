@@ -17,6 +17,7 @@ mod job;
 mod settings;
 mod shell;
 mod term;
+mod user;
 mod vt;
 
 use alloc::boxed::Box;
@@ -25,6 +26,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use liboos::account;
 use liboos::process::{self, SpawnOptions};
 use liboos::rights;
 use liboos::screen::{self, Framebuffer};
@@ -42,7 +44,14 @@ use shell::{Act, App, Shell, Target, APPS};
 
 liboos::entry!(main);
 
+/// The style of users who have not chosen one, and of the login form.
 const CONF: &str = "/etc/desktop.conf";
+fn own_conf() -> String { format!("{}/.config/desktop.conf", user::home()) }
+
+/// Exit status for "Console" at the login form (desktop_sessions in src/terminal.rs).
+const TO_CONSOLE: i32 = 3;
+const LOGIN_BUTTONS: [&str; 3] = ["Console", "Restart", "Power off"];
+const LOCK_BUTTONS: [&str; 2] = ["Restart", "Power off"];
 
 // ─── Requests from the windows ───────────────────────────────────────────────────────────────
 
@@ -70,6 +79,7 @@ impl Platform for System {
     fn rename(&mut self, from: &str, to: &str) -> bool { liboos::fs::rename(from, to) }
     fn remove(&mut self, path: &str) -> bool { liboos::fs::remove(path) }
     fn mkdir(&mut self, path: &str) -> bool { liboos::fs::mkdir(path) }
+    fn home(&mut self) -> String { user::home() }
 
     fn launch(&mut self, app: &str, arg: Option<&str>) -> bool {
         if app == settings::DESK {
@@ -143,7 +153,8 @@ struct Desk {
     theme: Theme,
     fb: Fb,
     shell: Shell,
-    logout: bool,
+    /// The exit status, once the session is over.
+    end: Option<i32>,
     /// The display driver reports the gap between two pictures.
     vsync: bool,
 
@@ -192,7 +203,7 @@ impl Desk {
                 }
                 let a: Box<dyn Application> = match app {
                     App::Terminal => Box::new(term::Terminal::new()),
-                    App::Files => Box::new(files::Files::new("/home")),
+                    App::Files => Box::new(files::Files::new(&user::home())),
                     App::Editor => Box::new(editor::Editor::new()),
                     App::Surf => Box::new(surf::Surf::new()),
                     App::Store => Box::new(tomato_gui_lib::TomatoGuiApp::default()),
@@ -212,7 +223,8 @@ impl Desk {
                 match act {
                     Act::Overview => self.session.desktop.toggle_overview(),
                     Act::SwitchTheme => self.set_style(Style { night: !self.shell.night, ..style::current() }, true),
-                    Act::LogOut if !windows => self.logout = true,
+                    Act::Lock => self.lock(),
+                    Act::LogOut if !windows => self.end = Some(0),
                     Act::LogOut | Act::Restart | Act::PowerOff => {
                         let what = match act { Act::Restart => "Restart", Act::PowerOff => "Power off", _ => "Log out" };
                         let question = format!("{}? {}", what, if windows { "Unsaved text in open windows is lost." } else { "No windows are open." });
@@ -221,7 +233,7 @@ impl Desk {
                     }
                     Act::Cancel => {}
                     Act::Right(a) => if let Some(q) = self.question.take() { rights::answer(q.id, a) },
-                    Act::Sure("") => self.logout = true,
+                    Act::Sure("") => self.end = Some(0),
                     Act::Sure(cmd) => if jobs().run(&[cmd]).is_none() {
                         self.session.desktop.say(&format!("The command {} could not be started", cmd));
                     },
@@ -234,8 +246,9 @@ impl Desk {
     fn full_screen(&mut self, path: &str) {
         screen::kbd_raw(false);
         screen::release();
+        let env = user::env();
         let run = process::spawn_with(&SpawnOptions {
-            path, args: &[path], env: &["TERM=ospab", "HOME=/home/live", "PATH=/bin:/usr/bin:/sbin", "PWD=/"],
+            path, args: &[path], env: &env.iter().map(String::as_str).collect::<Vec<_>>(),
             fd_map: &[(0, 0), (1, 1), (2, 2)], inherit: false, caps: 0,
         }).and_then(process::wait_pid);
         while let Err(_) = screen::acquire().map(|fb| self.fb.fb = fb) { screen::sleep_ms(50); }
@@ -257,8 +270,62 @@ impl Desk {
         self.session.desktop.set_style(s);
         self.shell.night = s.night;
         style::set_current(s);
-        if save && !liboos::fs::write_file(CONF, s.to_text().as_bytes()) {
-            self.session.desktop.say("The style could not be saved to /etc/desktop.conf");
+        if save && !liboos::fs::write_file(&own_conf(), s.to_text().as_bytes()) {
+            self.session.desktop.say(&format!("The style could not be saved to {}", own_conf()));
+        }
+    }
+
+    /// The style of the user, or the common one.
+    fn load_style(&mut self) {
+        let conf = liboos::fs::read_file(&own_conf()).or_else(|| liboos::fs::read_file(CONF)).unwrap_or_default();
+        self.set_style(Style::parse(&String::from_utf8_lossy(&conf)), false);
+    }
+
+    /// Nobody is logged in: ask who it is.
+    fn login_form(&mut self) {
+        let users = account::users().into_iter().map(|u| u.0).collect();
+        self.session.desktop.open_gate("Log in", users, &LOGIN_BUTTONS, &mut self.session.bus);
+    }
+
+    fn lock(&mut self) {
+        let Some(me) = user::me() else { return };
+        // The password may have been set or removed since the start.
+        if !account::me().is_some_and(|m| m.has_password) {
+            return self.session.desktop.say("There is no password to unlock with. Set one with passwd.");
+        }
+        account::lock();
+        self.session.desktop.open_gate("Locked", alloc::vec![me.name.clone()], &LOCK_BUTTONS, &mut self.session.bus);
+    }
+
+    /// A password was entered at the form.
+    fn enter(&mut self) {
+        let (name, password) = self.session.desktop.gate_answer();
+        self.session.desktop.gate_note("One moment");
+        self.frame(); // the check takes a while
+        let locked = user::me().is_some();
+        match if locked { account::unlock(&password) } else { account::login(&name, &password) } {
+            Ok(()) => {
+                self.session.desktop.close_gate();
+                if !locked {
+                    user::load();
+                    self.load_style();
+                }
+                // What was typed meanwhile is not meant for a window.
+                while screen::key_event().is_some() {}
+                input::reset();
+            }
+            Err(e) => self.session.desktop.gate_note(&e),
+        }
+    }
+
+    /// A button of the form.
+    fn form_button(&mut self, n: usize) {
+        let list: &[&str] = if user::me().is_some() { &LOCK_BUTTONS } else { &LOGIN_BUTTONS };
+        match list.get(n) {
+            Some(&"Console") => self.end = Some(TO_CONSOLE),
+            Some(&"Restart") => { jobs().run(&["reboot"]); }
+            Some(&"Power off") => { jobs().run(&["poweroff"]); }
+            _ => {}
         }
     }
 
@@ -317,6 +384,9 @@ impl Desk {
             }
             ShellAction::Open(id) => if let Some(t) = self.shell.target(id) { self.open(t) },
             ShellAction::Clock => self.open(Target::App(App::Settings, Some("time".into()))),
+            ShellAction::Login => self.enter(),
+            ShellAction::Button(n) => self.form_button(n),
+            ShellAction::Key('l') => self.lock(),
             ShellAction::Key(c) => if let Some(a) = APPS.iter().find(|a| a.key == c) { self.open(Target::App(a.app, None)) },
         }
     }
@@ -376,7 +446,7 @@ fn main(_args: liboos::Args) -> i32 {
         theme: DAY,
         fb: Fb { fb },
         shell: Shell::new(),
-        logout: false,
+        end: None,
         vsync: true,
         clock: None,
         date_job: None,
@@ -384,13 +454,15 @@ fn main(_args: liboos::Args) -> i32 {
         question: None,
         question_shown: false,
     });
-    d.set_style(Style::parse(&String::from_utf8_lossy(&liboos::fs::read_file(CONF).unwrap_or_default())), false);
+    let known = user::load();
+    d.load_style();
+    if !known { d.login_form(); }
 
     const FRAME_NS: u64 = 1_000_000_000 / 60;
     let mut next_frame = screen::clock_ns();
     let mut animating = true;
     let mut buttons = 0u8;
-    while !d.logout {
+    while d.end.is_none() {
         let mut busy = false;
         while let Some(ev) = input::poll_key() {
             d.input(&ev);
@@ -402,7 +474,9 @@ fn main(_args: liboos::Args) -> i32 {
             for a in core::mem::take(&mut d.session.desktop.actions) { d.shell_action(a); }
             busy = true;
         }
-        for r in unsafe { core::mem::take(&mut REQUESTS) } {
+        // What windows ask for behind the form waits until it is closed.
+        let wait = d.session.desktop.gate_open();
+        for r in if wait { Vec::new() } else { unsafe { core::mem::take(&mut REQUESTS) } } {
             busy = true;
             match r {
                 Request::Open(t) => d.open(t),
@@ -416,7 +490,7 @@ fn main(_args: liboos::Args) -> i32 {
         let now = screen::clock_ns();
         if now >= next_frame {
             jobs().pump();
-            d.rights();
+            if !wait { d.rights(); }
             d.status();
             animating = d.frame();
             next_frame = if animating && d.vsync {
@@ -431,8 +505,9 @@ fn main(_args: liboos::Args) -> i32 {
         }
     }
 
+    let end = d.end.unwrap_or(0);
     drop(d);
     screen::kbd_raw(false);
     screen::release();
-    0
+    end
 }

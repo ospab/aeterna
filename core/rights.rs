@@ -20,20 +20,30 @@
 //!
 //! The coarse capabilities (core/scheduler, `Capability`) are checked as before; rights narrow
 //! them down.
+//!
+//! Rights also say whose session a process belongs to ([`User`]). Administrators may change the
+//! system. Other users write in their own home directory, `/tmp` and `/mnt`, and do not see the
+//! homes of others ([`allowed`], checked by the file system itself, so commands of the kernel obey
+//! it too). Processes of the system, started before anybody logged in, have no user.
 
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::core::scheduler;
 use crate::core::sync::IrqSpinLock;
 
 /// Declared by packages, written by `tomato`.
 pub const DECLARED_DIR: &str = "/usr/lib/rights";
-/// The user's own decisions.
+/// The users' own decisions, a directory for each user.
 pub const USER_DIR: &str = "/etc/rights";
+/// The password hashes.
+pub const SHADOW: &str = "/etc/shadow";
+/// Closed to everybody but administrators: passwords and keys.
+const SECRETS: [&str; 2] = [SHADOW, "/etc/ostp"];
 
 /// Programs of the system itself: they act for whoever started them, with the same rights.
 const SYSTEM_DIRS: [&str; 4] = ["/bin", "/sbin", "/usr/sbin", "/usr/lib/sh"];
@@ -48,7 +58,25 @@ const COMMON: [&str; 11] = [
 const SYSTEM_FILES: [&str; 9] = ["/etc", "/usr", "/bin", "/sbin", "/boot", "/var", "/proc", "/dev", "/lib"];
 
 /// Only a program with full rights writes here, even if the path was named in its command.
-const GUARDED: [&str; 5] = [USER_DIR, DECLARED_DIR, "/etc/passwd", "/etc/login.conf", "/var/lib/tomato"];
+const GUARDED: [&str; 6] = [USER_DIR, DECLARED_DIR, SHADOW, "/etc/passwd", "/etc/login.conf", "/var/lib/tomato"];
+
+/// Whose session it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct User {
+    pub name: String,
+    pub admin: bool,
+}
+
+impl User {
+    /// May this user touch the path at all, whatever program asks?
+    fn may(&self, path: &str, write: bool) -> bool {
+        if self.admin { return true; }
+        let own = path.strip_prefix("/home/").and_then(|p| p.strip_prefix(self.name.as_str()))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        if write { own || below(path, "/tmp") || below(path, "/mnt") || below(path, "/dev") }
+        else { own || !below(path, "/home") && !under_any(path, &SECRETS) }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Grant {
@@ -61,6 +89,8 @@ struct Grant {
 #[derive(Clone, Debug, Default)]
 pub struct Rights {
     full: bool,
+    /// None: the system itself.
+    user: Option<Arc<User>>,
     /// Key of the files in DECLARED_DIR and USER_DIR.
     prog: String,
     grants: Vec<Grant>,
@@ -79,13 +109,19 @@ impl Rights {
     /// Everything the user may do: the shell, the desktop, kernel threads.
     pub fn full() -> Rights { Rights { full: true, ..Rights::default() } }
 
-    pub fn is_full(&self) -> bool { self.full }
+    /// The system itself or an administrator.
+    pub fn admin(&self) -> bool { self.user.as_ref().map_or(true, |u| u.admin) }
 
     fn may(&self, path: &str, write: bool) -> bool {
+        if !self.user_may(path, write) { return false; }
         if self.full { return true; }
-        if write && under_any(path, &GUARDED) { return false; }
+        if closed(path, write) { return false; }
         self.grants.iter().any(|g| (g.write || !write) && (g.path == path || g.tree && below(path, &g.path)))
             || self.files && !under_any(path, &SYSTEM_FILES)
+    }
+
+    fn user_may(&self, path: &str, write: bool) -> bool {
+        self.user.as_ref().map_or(true, |u| u.may(path, write))
     }
 
     fn grant(&mut self, path: String, write: bool, tree: bool) {
@@ -166,6 +202,62 @@ fn below(path: &str, dir: &str) -> bool {
 
 fn under_any(path: &str, dirs: &[&str]) -> bool { dirs.iter().any(|d| path == *d || below(path, d)) }
 
+/// Closed to programs without full rights; they cannot ask for it either.
+fn closed(path: &str, write: bool) -> bool { path == SHADOW || write && under_any(path, &GUARDED) }
+
+// ─── Users ───────────────────────────────────────────────────────────────────
+
+/// Set once somebody who is not an administrator has logged in. Until then the file system skips
+/// the check.
+static LIMITED_USERS: AtomicBool = AtomicBool::new(false);
+
+/// The current process becomes the session of this user.
+pub fn become_user(name: &str, admin: bool) {
+    if !admin { LIMITED_USERS.store(true, Ordering::Relaxed); }
+    scheduler::set_current_rights(Arc::new(Rights { user: Some(Arc::new(User { name: name.into(), admin })), ..Rights::full() }));
+}
+
+/// The session of the kernel console has ended: nobody is logged in to the current process.
+pub fn set_system() { scheduler::set_current_rights(Arc::new(Rights::full())); }
+
+/// The user of the current process; None: the system itself.
+pub fn user() -> Option<Arc<User>> { scheduler::current_rights().user.clone() }
+
+/// May the current process change the system?
+pub fn admin() -> bool { scheduler::current_rights().admin() }
+
+/// Check of the file system (vfs/mod.rs): may the user of the current process do this?
+pub fn allowed(path: &str, write: bool) -> bool {
+    !LIMITED_USERS.load(Ordering::Relaxed) || scheduler::current_rights().user_may(&clean(path), write)
+}
+
+/// Do something in the name of the system for a user who may not do it: check a password, write
+/// down a decision.
+pub fn as_system<T>(f: impl FnOnce() -> T) -> T {
+    let old = scheduler::current_rights();
+    scheduler::set_current_rights(Arc::new(Rights::full()));
+    let r = f();
+    scheduler::set_current_rights(old);
+    r
+}
+
+/// Commands of the kernel that change the system without going through the file system.
+pub fn command_allowed(name: &str, args: &[&str]) -> bool {
+    if admin() { return true; }
+    let first = args.first().copied().unwrap_or("");
+    match name {
+        "mkfs" | "fdisk" | "fsck" | "mount" | "umount" | "install" | "dump_disk" | "netconsole" | "ntpdate" => false,
+        "snap" => first == "list",
+        "seed" => matches!(first, "" | "status" | "log"),
+        "hostname" => args.is_empty(),
+        "date" => !args.iter().any(|a| *a == "-s" || *a == "set" || *a == "tz"),
+        "ip" => !args.iter().any(|a| matches!(*a, "add" | "del" | "set" | "flush" | "change" | "replace" | "dhcp" | "up" | "down")),
+        "tomato" => !args.iter().any(|a| matches!(*a, "install" | "remove" | "update" | "upgrade" | "sync")
+            || a.starts_with("-S") && !a.starts_with("-Ss") || a.starts_with("-R") || a.starts_with("-U")),
+        _ => true,
+    }
+}
+
 /// Name of the rights files of the program at `path`: the bare name for installed programs, the
 /// whole path with `_` for others, so a program in a home directory cannot pass for an
 /// installed one. No two paths share a key.
@@ -193,7 +285,7 @@ pub fn for_program(path: &str, argv: &[&str], envp: &[&str]) -> Arc<Rights> {
     let cwd = env("PWD").unwrap_or("/");
     let name = path.rsplit('/').next().unwrap_or("");
 
-    let mut r = Rights { prog: key_of(&path), ..Rights::default() };
+    let mut r = Rights { prog: key_of(&path), user: parent.user.clone(), ..Rights::default() };
     r.grant(path.clone(), false, false);
     for p in COMMON { r.grant(p.into(), false, true); }
     r.grant(format!("/tmp/{}", name), true, true);
@@ -216,7 +308,7 @@ pub fn for_program(path: &str, argv: &[&str], envp: &[&str]) -> Arc<Rights> {
         // A lone `/` may be a division sign: it shows the top directory and nothing in it.
         if p == "/" { r.grant(p, false, false) } else { r.grant(p, true, true) }
     }
-    for dir in [DECLARED_DIR, USER_DIR] {
+    for dir in [DECLARED_DIR, &user_dir()] {
         if let Some(text) = crate::fs::read_file(&format!("{}/{}", dir, r.prog)) {
             r.add_lines(&String::from_utf8_lossy(&text), &parent, env("HOME").unwrap_or(""));
         }
@@ -278,7 +370,12 @@ fn require(want: Want) -> bool {
     let mut ok = want.held(&r);
     if !ok {
         let line = want.line();
-        let guarded = matches!(&want, Want::Write(p) if under_any(p, &GUARDED));
+        // What the user may not do, or no program ever, is not asked.
+        let guarded = match &want {
+            Want::Read(p) => closed(p, false) || !r.user_may(p, false),
+            Want::Write(p) => closed(p, true) || !r.user_may(p, true),
+            _ => false,
+        };
         if !guarded && !r.denied.iter().any(|d| *d == line) {
             let answer = ask(&r.prog, &want);
             ok = matches!(answer, Answer::Once | Answer::Always);
@@ -343,9 +440,15 @@ pub fn resolved(ip: [u8; 4]) {
 /// Only for the session: commands of the kernel, questions of other programs.
 pub fn full() -> bool { scheduler::current_rights().full }
 
-/// End another program. One's own children are always allowed.
+/// End another program. One's own children are always allowed, processes of other users only to
+/// administrators.
 pub fn processes(pid: u32) -> bool {
-    started_by(pid, scheduler::current_pid()) || require(Want::Processes)
+    started_by(pid, scheduler::current_pid()) || own_process(pid) && require(Want::Processes)
+}
+
+/// Does the process belong to the user of the current one (or may they touch every process)?
+pub fn own_process(pid: u32) -> bool {
+    admin() || scheduler::rights_of(pid).is_some_and(|r| r.user == user())
 }
 
 /// Did `ancestor` start `pid`, or one of those that led to it? What the kernel's own console
@@ -364,13 +467,14 @@ fn started_by(pid: u32, ancestor: u32) -> bool {
 /// reports that, and programs that look for a file in several places cause no questions.
 pub fn read(path: &str) -> bool {
     let r = scheduler::current_rights();
-    r.full || !r.may(path, false) && !crate::fs::exists(path) || require(Want::Read(path.into()))
+    if r.full { return r.user_may(path, false); }
+    !r.may(path, false) && !crate::fs::exists(path) || require(Want::Read(path.into()))
 }
 
 /// Create, change, remove or rename.
 pub fn write(path: &str) -> bool {
     let r = scheduler::current_rights();
-    if r.full { return true; }
+    if r.full { return r.user_may(path, true); }
     // A new file in /tmp belongs to the program that makes it.
     if !r.may(path, true) && below(path, "/tmp") && !crate::fs::exists(path) {
         let mut n = (*r).clone();
@@ -545,7 +649,10 @@ pub fn valid_line(line: &str) -> bool {
     }
 }
 
-pub fn user_lines(prog: &str) -> Vec<String> { lines_of(USER_DIR, prog) }
+/// Where the decisions of the current user are.
+pub fn user_dir() -> String { format!("{}/{}", USER_DIR, user().map_or("live".into(), |u| u.name.clone())) }
+
+pub fn user_lines(prog: &str) -> Vec<String> { lines_of(&user_dir(), prog) }
 pub fn declared_lines(prog: &str) -> Vec<String> { lines_of(DECLARED_DIR, prog) }
 
 fn lines_of(dir: &str, prog: &str) -> Vec<String> {
@@ -556,12 +663,15 @@ fn lines_of(dir: &str, prog: &str) -> Vec<String> {
 /// Write the user's lines for `prog`; without lines the file goes away.
 pub fn set_user_lines(prog: &str, lines: &[String]) -> bool {
     if prog.is_empty() || prog.contains('/') { return false; }
-    let path = format!("{}/{}", USER_DIR, prog);
-    if lines.is_empty() { return !crate::fs::exists(&path) || crate::fs::remove(&path); }
-    if !crate::fs::exists(USER_DIR) { crate::fs::mkdir(USER_DIR); }
-    let mut text = lines.join("\n");
-    text.push('\n');
-    crate::fs::write_file(&path, text.as_bytes())
+    let dir = user_dir();
+    let path = format!("{}/{}", dir, prog);
+    as_system(|| {
+        if lines.is_empty() { return !crate::fs::exists(&path) || crate::fs::remove(&path); }
+        for d in [USER_DIR, &dir] { if !crate::fs::exists(d) { crate::fs::mkdir(d); } }
+        let mut text = lines.join("\n");
+        text.push('\n');
+        crate::fs::write_file(&path, text.as_bytes())
+    })
 }
 
 /// Allow `line` for good.

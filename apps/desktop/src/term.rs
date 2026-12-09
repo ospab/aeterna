@@ -47,10 +47,11 @@ impl Terminal {
         let _ = from.set_nonblocking(true);
         let s = slave.as_raw();
         tty::set_size(s, self.vt.cols as u32, self.vt.rows as u32);
+        let env = crate::user::env();
         let pid = process::spawn_with(&SpawnOptions {
             path: "/bin/sh",
             args: &["/bin/sh"],
-            env: &["TERM=ospab", "HOME=/home/live", "PATH=/bin:/usr/bin:/sbin", "PWD=/"],
+            env: &env.iter().map(String::as_str).collect::<Vec<_>>(),
             fd_map: &[(0, s), (1, s), (2, s)],
             inherit: false,
             caps: 0,
@@ -75,7 +76,12 @@ impl Terminal {
             }
             return;
         }
-        if raw { let _ = p.to.write(&[b]); return; }
+        if raw {
+            // What was typed before the program switched to raw mode comes first.
+            p.line.push(b);
+            let _ = p.to.write(&core::mem::take(&mut p.line));
+            return;
+        }
         let mut rub = 0;
         match b {
             b'\n' => {
