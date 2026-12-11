@@ -3,8 +3,9 @@
 //!
 //! Selectors: `tag`, `.class`, `#id`, `*` and their compounds (`a.nav#top`), comma separated.
 //! Rules with combinators (`div p`, `ul > li`), attribute selectors or pseudo classes are
-//! ignored. Properties: `color`, `background`, `background-color`, `font-weight`, `font-style`,
-//! `text-decoration`, `text-align`, `display: none`. At-rules are skipped.
+//! ignored. Properties: colours, `font-weight`, `font-style`, `font-size`, `text-decoration`,
+//! `text-align`, `display`, margins, paddings, `width`, `line-height`, one `border` for all sides,
+//! `border-radius`, `grid-template-columns`, `gap`. At-rules are skipped.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -74,6 +75,51 @@ pub enum Disp {
     InlineFlex,
 }
 
+/// `grid-template-columns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grid {
+    /// `repeat(auto-fill, minmax(Npx, 1fr))`: as many equal columns as fit.
+    Fit(i32),
+    /// Number of columns and, for the first eight, their size: pixels, or minus tenths of `fr`.
+    Cols(u8, [i32; 8]),
+}
+
+impl Grid {
+    fn parse(v: &str) -> Option<Grid> {
+        // Tokens outside brackets.
+        let mut toks: Vec<&str> = Vec::new();
+        let (mut depth, mut from) = (0, 0);
+        for (i, c) in v.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                c if c.is_whitespace() && depth == 0 => { toks.push(&v[from..i]); from = i + 1; }
+                _ => {}
+            }
+        }
+        toks.push(&v[from..]);
+        let mut n = 0usize;
+        let mut sizes = [-10; 8];
+        let mut add = |s: i32| { if n < 8 { sizes[n] = s; } n += 1; };
+        let size = |t: &str| -> i32 {
+            if let Some(f) = t.strip_suffix("fr").and_then(|f| f.parse::<f32>().ok()) { return -((f * 10.0) as i32).max(1); }
+            match parse_len(t) { Some(Len::Px(p)) if p > 0 => p, Some(Len::Em(h)) if h > 0 => h * 16 / 100, _ => -10 }
+        };
+        for t in toks.into_iter().filter(|t| !t.is_empty()) {
+            let Some(r) = t.strip_prefix("repeat(").map(|r| r.trim_end_matches(')')) else { add(size(t)); continue };
+            let (count, what) = r.split_once(',')?;
+            match count.trim().parse::<usize>() {
+                Ok(c) => for _ in 0..c.min(24) { for w in what.split_whitespace() { add(size(w)); } },
+                Err(_) => {
+                    let min = what.trim().trim_start_matches("minmax(").split(',').next()?;
+                    return Some(Grid::Fit(size(min).max(40)));
+                }
+            }
+        }
+        if n == 0 || n > 24 { None } else { Some(Grid::Cols(n as u8, sizes)) }
+    }
+}
+
 /// Declarations that apply to one element (`None` = not set).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Props {
@@ -95,6 +141,14 @@ pub struct Props {
     pub underline: Option<bool>,
     pub align: Option<Align>,
     pub hidden: bool,
+    pub radius: Option<Len>,
+    /// All four sides in one colour; `Some(None)`: none.
+    pub border: Option<Option<Rgb>>,
+    pub grid: Option<Grid>,
+    /// Space between the cells of a grid.
+    pub gap: Option<Len>,
+    /// `Px` or, relative to the parent, `Em`.
+    pub size: Option<Len>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -249,8 +303,29 @@ pub fn apply_declaration(p: &mut Props, name: &str, value: &str) {
                 "inline-flex" => Some(Disp::InlineFlex),
                 _ => p.disp,
             };
+            if d != "none" && p.disp.is_some() { p.hidden = false; }
         }
-        "flex-direction" => p.flex_col = lv.starts_with("column"),
+        "border-radius" => if let Some(l) = lv.split_whitespace().next().and_then(parse_len) { p.radius = Some(l); },
+        "border" => {
+            let mut none = false;
+            let mut color = None;
+            for t in lv.split_whitespace() {
+                if t == "none" || t == "0" || t == "0px" || t == "transparent" { none = true; }
+                if let Some(c) = parse_color(t) { color = Some(c); }
+            }
+            if none { p.border = Some(None); } else if color.is_some() { p.border = Some(color); }
+        }
+        "grid-template-columns" => p.grid = Grid::parse(lv.trim_end_matches("!important").trim()).or(p.grid),
+        "gap" | "grid-gap" => if let Some(l) = lv.split_whitespace().next().and_then(parse_len) { p.gap = Some(l); },
+        "font-size" => {
+            let t = lv.trim_end_matches("!important").trim();
+            // rem is a size of its own here: 16 px, whatever the parent has.
+            p.size = match t.strip_suffix("rem").and_then(|n| n.parse::<f32>().ok()) {
+                Some(n) => Some(Len::Px((n * 16.0) as i32)),
+                None => match parse_len(t) { Some(Len::Pct(n)) => Some(Len::Em(n)), Some(Len::Auto) | None => p.size, l => l },
+            };
+        }
+        "flex-direction" =>p.flex_col = lv.starts_with("column"),
         "flex-wrap" => p.wrap_flex = lv.starts_with("wrap"),
         "justify-content" => p.justify_center = lv.starts_with("center") || lv.starts_with("space-around") || lv.starts_with("space-evenly"),
         "width" => if let Some(l) = parse_len(v) { p.width = Some(l); },
@@ -391,7 +466,8 @@ fn merge(dst: &mut Props, src: &Props) {
     if src.italic.is_some() { dst.italic = src.italic; }
     if src.underline.is_some() { dst.underline = src.underline; }
     if src.align.is_some() { dst.align = src.align; }
-    if src.hidden { dst.hidden = true; }
+    // Any other `display` shows again what an earlier rule has hidden.
+    if src.hidden || src.disp.is_some() { dst.hidden = src.hidden; }
     if src.disp.is_some() { dst.disp = src.disp; }
     for i in 0..4 {
         if src.margin[i].is_some() { dst.margin[i] = src.margin[i]; }
@@ -403,12 +479,27 @@ fn merge(dst: &mut Props, src: &Props) {
     if src.flex_col { dst.flex_col = true; }
     if src.justify_center { dst.justify_center = true; }
     if src.wrap_flex { dst.wrap_flex = true; }
+    if src.radius.is_some() { dst.radius = src.radius; }
+    if src.border.is_some() { dst.border = src.border; }
+    if src.grid.is_some() { dst.grid = src.grid; }
+    if src.gap.is_some() { dst.gap = src.gap; }
+    if src.size.is_some() { dst.size = src.size; }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::html::parse;
+
+    #[test]
+    fn display_shows_again() {
+        let dom = parse("<p>a</p><p style='display:block'>b</p><i style='display:none;display:inline'>c</i>");
+        let mut sh = Stylesheet::new();
+        sh.parse("p, i { display: none }");
+        let hidden: Vec<bool> = (0..dom.nodes.len()).filter(|&n| dom.element(n).is_some_and(|e| e.tag == "p" || e.tag == "i"))
+            .map(|n| sh.props_for(&dom, n).hidden).collect();
+        assert_eq!(hidden, [true, false, false]);
+    }
 
     #[test]
     fn colors() {
@@ -476,6 +567,17 @@ mod tests {
         assert_eq!(p.line_height, Some(Len::Em(140)));
         apply_declaration(&mut p, "display", "inline-block");
         assert_eq!(p.disp, Some(Disp::InlineBlock));
+    }
+
+    #[test]
+    fn boxes_grid_and_size() {
+        let (p, _) = parse_declarations("border: 1px solid #102030; border-radius: 10px; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; font-size: 1.5rem");
+        assert_eq!(p.border, Some(Some(Rgb(0x10, 0x20, 0x30))));
+        assert_eq!((p.radius, p.gap, p.size), (Some(Len::Px(10)), Some(Len::Px(12)), Some(Len::Px(24))));
+        assert_eq!(p.grid, Some(Grid::Fit(200)));
+        assert_eq!(Grid::parse("200px 1fr 2fr"), Some(Grid::Cols(3, [200, -10, -20, -10, -10, -10, -10, -10])));
+        assert!(matches!(Grid::parse("repeat(3, 1fr)"), Some(Grid::Cols(3, _))));
+        assert_eq!(parse_declarations("border: none").0.border, Some(None));
     }
 
     #[test]

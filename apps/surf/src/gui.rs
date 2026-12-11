@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Desktop version of Surf: an `oos-ui` application.
 //!
-//! The layout follows the Python Surf: tab strip with "new tab" and "close tab", a toolbar (back,
-//! forward, reload, home, address, bookmark, menu), find bar, the page and a status line. Data
-//! (settings, history, bookmarks, session) lives in `~/.config/surf/`. Internal pages (`surf://...`)
-//! are HTML built by the engine's profile. Loading blocks the desktop for the length of the
-//! request; the status line shows "Loading" for one frame before it starts. Images load one per
-//! tick after the page is shown.
+//! The layout follows the Python Surf: tabs in the title strip, a toolbar (back, forward, reload or
+//! stop, home, address with shield and star, menu), find bar, the page and a status line with the
+//! zoom. Data (settings, history, bookmarks, session) lives in `~/.config/surf/`. Internal pages
+//! (`surf://...`) are HTML built by the engine's profile.
+//!
+//! This program never waits for the network: a page or an image is fetched by a process of its
+//! own, `surf --fetch URL`, whose output `tick` collects. So the desk needs no right to the
+//! network either. "Stop" forgets the process and lets it end by itself: it must not be killed
+//! inside the kernel's HTTP call.
 
 use alloc::format;
 use alloc::rc::Rc;
@@ -19,15 +22,18 @@ use oos_ui::page::{PageBox, PageContent, PageHit, PageImage, PageRun};
 use oos_ui::text::TextEngine;
 use oos_ui::theme::{MONO, UI, UI_SEMIBOLD};
 use oos_ui::CursorShape;
-use surf_engine::browser::{doc_from_html, fetch_image, load, pending_images, reader_doc, source_doc};
+use surf_engine::browser::{about_page, data_uri, decode_image, doc_from_html, from_response, pending_images, reader_doc, source_doc};
 use surf_engine::css::Rgb;
 use surf_engine::layout::{find_text, Cfg, FieldKind, FontSpec, FragKind, Match, Measure, Page};
 use surf_engine::profile::{find_blocked_domain, Profile, Settings};
 use surf_engine::url::{from_address_input, Url};
-use surf_engine::{Doc, Nav};
+use surf_engine::{Doc, Nav, Response};
 
-use crate::net::KernelFetcher;
-
+/// Height of the title strip with the tabs.
+const STRIP_H: i32 = 34;
+const START_PAGE: &str = "surf://welcome";
+/// Images fetched at the same time.
+const IMAGE_JOBS: usize = 3;
 const FIELD_HIT: u32 = 0x1000_0000;
 /// Where the profile was before users had their own: read, not written.
 const OLD_DIR: &str = "/home/surf";
@@ -65,17 +71,25 @@ impl Measure for PxMeasure<'_> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    /// A new entry of the history.
     New,
-    Back,
-    Forward,
-    Reload,
+    /// The entry the history stands at: reload, back, forward.
+    Same,
 }
 
-struct Pending {
+/// A page on its way.
+struct Loading {
+    job: u32,
     url: String,
     mode: Mode,
-    tab: usize,
-    delay: u8,
+    /// How far back (negative) or forward the history went for it; undone by "Stop".
+    steps: i32,
+}
+
+struct ImageJob {
+    job: u32,
+    tab: u32,
+    url: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,9 +113,11 @@ enum Act {
 }
 
 struct Tab {
+    id: u32,
+    loading: Option<Loading>,
     nav: Nav,
     doc: Option<Doc>,
-    /// Reader mode or page source, shown instead of `doc`.
+    /// Reader mode, page source or a notice, shown instead of `doc`.
     view: Option<Doc>,
     page: Option<Page>,
     title: String,
@@ -111,25 +127,24 @@ struct Tab {
 }
 
 impl Tab {
-    fn new(private: bool) -> Tab {
-        Tab { nav: Nav::new(), doc: None, view: None, page: None, title: String::new(), private, pix: Vec::new(), img_queue: Vec::new() }
+    fn new(id: u32, private: bool) -> Tab {
+        Tab { id, loading: None, nav: Nav::new(), doc: None, view: None, page: None, title: String::new(), private, pix: Vec::new(), img_queue: Vec::new() }
     }
     fn shown(&self) -> Option<&Doc> { self.view.as_ref().or(self.doc.as_ref()) }
 }
 
 pub struct Surf {
     win: WinId,
-    tab_row: NodeId,
-    tabs_w: NodeId,
-    new_tab: NodeId,
-    close_tab: NodeId,
+    strip: NodeId,
     back: NodeId,
     fwd: NodeId,
     reload: NodeId,
     home: NodeId,
+    shield: NodeId,
     addr: NodeId,
     bm: NodeId,
     menu: NodeId,
+    zoom: NodeId,
     find_row: NodeId,
     find_label: NodeId,
     find_field: NodeId,
@@ -143,10 +158,15 @@ pub struct Surf {
     tabs: Vec<Tab>,
     cur: usize,
     layout_w: i32,
+    /// An image came after the last layout. The next one waits ten times as long as the last one
+    /// took: a big page with many images must not keep the desktop busy.
+    layout_stale: bool,
+    layout_after: u64,
     base_px: u16,
     matches: Vec<Match>,
     cur_match: usize,
-    pending: Option<Pending>,
+    next_tab: u32,
+    images: Vec<ImageJob>,
     active_field: Option<usize>,
     menu_acts: Vec<Option<Act>>,
     session_dirty: bool,
@@ -156,9 +176,8 @@ impl Default for Surf {
     fn default() -> Self { Surf::new() }
 }
 
-fn short(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { String::from(s) } else { let mut t: String = s.chars().take(n.saturating_sub(1)).collect(); t.push('~'); t }
-}
+/// Is the desk dark?
+fn is_dark(t: &Theme) -> bool { t.color.bg1.r() < 128 }
 
 fn premultiply(rgba: &[u8]) -> Vec<u32> {
     rgba.chunks_exact(4).map(|p| {
@@ -171,16 +190,21 @@ fn premultiply(rgba: &[u8]) -> Vec<u32> {
 impl Surf {
     pub fn new() -> Surf {
         Surf {
-            win: 0, tab_row: 0, tabs_w: 0, new_tab: 0, close_tab: 0, back: 0, fwd: 0, reload: 0, home: 0, addr: 0, bm: 0, menu: 0,
+            win: 0, strip: 0, back: 0, fwd: 0, reload: 0, home: 0, shield: 0, addr: 0, bm: 0, menu: 0, zoom: 0,
             find_row: 0, find_label: 0, find_field: 0, find_count: 0, find_close: 0, wrap: 0, page_node: 0, status: 0,
-            profile: Profile::new(), tabs: Vec::new(), cur: 0, layout_w: 0, base_px: 15, matches: Vec::new(), cur_match: 0,
-            pending: None, active_field: None, menu_acts: Vec::new(), session_dirty: false,
+            profile: Profile::new(), tabs: Vec::new(), cur: 0, layout_w: 0, layout_stale: false, layout_after: 0, base_px: 15, matches: Vec::new(), cur_match: 0,
+            next_tab: 0, images: Vec::new(), active_field: None, menu_acts: Vec::new(), session_dirty: false,
         }
     }
 
     fn t(&self, key: &str) -> &'static str { self.profile.t(key) }
 
     fn tab(&mut self) -> &mut Tab { let i = self.cur.min(self.tabs.len() - 1); &mut self.tabs[i] }
+
+    fn add_tab(&mut self, private: bool) {
+        self.next_tab += 1;
+        self.tabs.push(Tab::new(self.next_tab, private));
+    }
 
     // --- storage ---------------------------------------------------------------------------
 
@@ -224,137 +248,273 @@ impl Surf {
         if let Some(ui) = cx.ui(self.win) { ui.set_text(n, s); }
     }
 
-    fn update_buttons(&mut self, cx: &mut Ctx) {
-        let (b, f) = self.tabs.get(self.cur).map_or((false, false), |t| (t.nav.can_back(), t.nav.can_forward()));
-        let url = self.tabs.get(self.cur).and_then(|t| t.nav.current()).map(|e| e.url.clone()).unwrap_or_default();
-        let on = self.profile.is_bookmarked(&url);
-        let label = if on { self.t("bm_on") } else { self.t("bm") };
-        let (bn, fnn, bm) = (self.back, self.fwd, self.bm);
-        if let Some(ui) = cx.ui(self.win) { ui.set_enabled(bn, b); ui.set_enabled(fnn, f); ui.set_text(bm, label); }
-    }
-
-    fn rebuild_tabs(&mut self, cx: &mut Ctx) {
-        let labels: Vec<String> = self.tabs.iter().map(|t| {
-            let base = if t.title.is_empty() { self.t("new_tab") } else { &t.title };
-            if t.private { format!("[P] {}", short(base, 16)) } else { short(base, 18) }
+    /// Tabs and toolbar show the state of the browser.
+    fn refresh(&mut self, cx: &mut Ctx) {
+        let Some(t) = self.tabs.get(self.cur) else { return };
+        let (back, fwd, busy) = (t.nav.can_back(), t.nav.can_forward(), t.loading.is_some());
+        let marked = t.nav.current().is_some_and(|e| self.profile.is_bookmarked(&e.url));
+        let zoom = t.shown().map_or(100, |d| self.profile.settings.zoom_for(&d.url.host));
+        let strip: Vec<StripTab> = self.tabs.iter().map(|t| StripTab {
+            label: if t.title.is_empty() { String::from(self.t("new_tab")) } else { t.title.clone() },
+            private: t.private,
+            busy: t.loading.is_some(),
         }).collect();
-        let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-        let (row, sel) = (self.tab_row, self.cur);
-        let mut id = 0;
+        let find = self.t("find");
         if let Some(ui) = cx.ui(self.win) {
-            ui.clear_children(row);
-            id = ui.tabs(row, &refs, sel);
+            ui.set_strip(self.strip, strip, self.cur);
+            ui.set_enabled(self.back, back);
+            ui.set_enabled(self.fwd, fwd);
+            ui.set_icon(self.reload, if busy { Icon::Close } else { Icon::Reload });
+            ui.set_icon(self.bm, if marked { Icon::StarFilled } else { Icon::Star });
+            ui.set_text(self.zoom, &format!("{}%", zoom));
+            ui.set_text(self.find_label, find);
         }
-        self.tabs_w = id;
     }
 
-    fn refresh_chrome(&mut self, cx: &mut Ctx) {
-        let (r, f, c, s) = (self.reload, self.find_label, self.menu, self.status);
-        let (tr, tf) = (self.t("reload"), self.t("find"));
-        let st = self.t("status_ready");
-        if let Some(ui) = cx.ui(self.win) { ui.set_text(r, tr); ui.set_text(f, tf); let _ = (c, s); }
-        let _ = st;
-        self.rebuild_tabs(cx);
-        self.update_buttons(cx);
+    /// The address of the tab in the address bar, unless the user is typing there.
+    fn show_address(&mut self, cx: &mut Ctx, force: bool) {
+        let t = self.tab();
+        let url = t.loading.as_ref().map(|l| &l.url).or(t.nav.current().map(|e| &e.url));
+        let url = url.filter(|u| *u != START_PAGE && *u != "surf://newtab").cloned().unwrap_or_default();
+        let a = self.addr;
+        if let Some(ui) = cx.ui(self.win) {
+            if force || ui.focused() != Some(a) { ui.set_text(a, &url); }
+        }
+    }
+
+    fn show_title(&mut self, cx: &mut Ctx) {
+        let title = &self.tab().title;
+        let shown = if title.is_empty() { String::from("Surf") } else { format!("{} - Surf", title) };
+        cx.set_title(self.win, &shown);
+    }
+
+    /// The status line when nothing else is to say.
+    fn show_state(&mut self, cx: &mut Ctx) {
+        let t = self.tab();
+        let note = t.doc.as_ref().and_then(|d| d.note.clone());
+        let s = match (&t.loading, t.nav.current()) {
+            (Some(l), _) => { let u = l.url.clone(); format!("{} {}", self.t("loading"), u) }
+            (None, Some(e)) if !e.url.starts_with("surf:") => match note { Some(n) => format!("{} ({})", e.url, n), None => e.url.clone() },
+            _ => String::new(),
+        };
+        self.set_status(cx, &s);
     }
 
     fn show_tab(&mut self, cx: &mut Ctx) {
         self.matches.clear();
         self.active_field = None;
-        let (url, title, scroll) = {
-            let t = self.tab();
-            (t.nav.current().map(|e| e.url.clone()).unwrap_or_default(), t.title.clone(), t.nav.current().map_or(0, |e| e.scroll))
-        };
-        let an = self.addr;
-        let pn = self.page_node;
-        if let Some(ui) = cx.ui(self.win) { ui.set_text(an, &url); }
-        let shown = if title.is_empty() { String::from("Surf") } else { format!("{} - Surf", title) };
-        cx.set_title(self.win, &shown);
-        if self.tab().shown().is_some() {
-            self.relayout(cx);
-            if let Some(ui) = cx.ui(self.win) { ui.set_page_scroll(pn, scroll); }
-        } else if let Some(ui) = cx.ui(self.win) { ui.set_page(pn, PageContent::new()); }
-        self.update_buttons(cx);
-    }
-
-    fn open_tab(&mut self, cx: &mut Ctx, url: &str, private: bool) {
-        if let Some(s) = self.ui_scroll_save(cx) { if !self.tabs.is_empty() { self.tab().nav.set_scroll(s); } }
-        self.tabs.push(Tab::new(private));
-        self.cur = self.tabs.len() - 1;
-        self.rebuild_tabs(cx);
-        self.show_tab(cx);
         self.session_dirty = true;
-        let u = String::from(url);
-        self.go_to(cx, &u, Mode::New);
-        if url.is_empty() {
-            let a = self.addr;
-            if let Some(ui) = cx.ui(self.win) { ui.set_focus(Some(a)); }
+        let pn = self.page_node;
+        self.show_address(cx, true);
+        self.show_title(cx);
+        let t = self.tab();
+        let entry = t.nav.current().cloned();
+        if t.shown().is_some() {
+            self.relayout(cx);
+            if let (Some(ui), Some(e)) = (cx.ui(self.win), &entry) { ui.set_page_scroll(pn, e.scroll); }
+        } else if let Some(ui) = cx.ui(self.win) { ui.set_page(pn, PageContent::new()); }
+        self.show_state(cx);
+        self.refresh(cx);
+        // A tab from the last session loads when it is first shown. Internal pages are made
+        // again: the settings may have changed.
+        let t = self.tab();
+        if let Some(e) = entry.filter(|e| t.loading.is_none() && (t.doc.is_none() || e.url.starts_with("surf:"))) {
+            let i = self.cur;
+            self.load(cx, i, e.url, Mode::Same, 0);
         }
     }
 
-    fn close_current(&mut self, cx: &mut Ctx) {
-        if self.tabs.len() <= 1 { cx.close_window(self.win); return; }
-        self.tabs.remove(self.cur);
-        self.cur = self.cur.min(self.tabs.len() - 1);
-        self.pending = None;
-        self.session_dirty = true;
-        self.rebuild_tabs(cx);
+    fn open_tab(&mut self, cx: &mut Ctx, url: &str, private: bool) {
+        self.save_scroll(cx);
+        self.add_tab(private);
+        self.cur = self.tabs.len() - 1;
         self.show_tab(cx);
+        self.go_to(cx, url);
+        let a = self.addr;
+        if let Some(ui) = cx.ui(self.win) { ui.set_focus(Some(a)); }
+    }
+
+    fn close_tab(&mut self, cx: &mut Ctx, i: usize) {
+        if i >= self.tabs.len() { return; }
+        if self.tabs.len() == 1 {
+            self.save_profile(cx);
+            self.leave(cx, 0);
+            cx.close_window(self.win);
+            return;
+        }
+        self.leave(cx, i);
+        self.tabs.remove(i);
+        let shown = i == self.cur;
+        if i < self.cur || self.cur == self.tabs.len() { self.cur -= 1; }
+        self.session_dirty = true;
+        if shown { self.show_tab(cx); } else { self.refresh(cx); }
     }
 
     fn switch_tab(&mut self, cx: &mut Ctx, i: usize) {
         if i >= self.tabs.len() || i == self.cur { return; }
-        if let Some(s) = self.ui_scroll_save(cx) { self.tab().nav.set_scroll(s); }
+        self.save_scroll(cx);
         self.cur = i;
-        self.session_dirty = true;
         self.show_tab(cx);
     }
 
     // --- navigation ------------------------------------------------------------------------
 
-    /// Start loading `target` (as typed or from a link).
-    fn go_to(&mut self, cx: &mut Ctx, target: &str, mode: Mode) {
-        let url = if mode == Mode::New { from_address_input(target, self.profile.settings.search_url()) } else { String::from(target) };
+    /// Open `target` (as typed or from a link) in the current tab.
+    fn go_to(&mut self, cx: &mut Ctx, target: &str) {
+        let url = from_address_input(target, self.profile.settings.search_url());
         if url.is_empty() { return; }
         let Some(u) = Url::parse(&url) else { let m = self.t("bad_address"); self.set_status(cx, m); return };
         if u.scheme == "surf" && u.host == "do" {
             // A command from an internal page: run it, then show the page again.
-            let lang = self.profile.lang();
-            self.profile.apply(&u.path);
-            self.save_profile(cx);
-            if lang != self.profile.lang() { self.refresh_chrome(cx); }
-            if self.tabs[self.cur].nav.current().is_some() { self.reload_page(cx); } else { self.go_to(cx, "surf://settings", Mode::New); }
+            match u.path.as_str() {
+                "/show" => { self.set_view(cx, None); return; }
+                "/retry" => {}
+                path => { self.profile.apply(path); self.save_profile(cx); }
+            }
+            self.reload_page(cx);
             return;
         }
-        if mode == Mode::New {
-            // Same document with a fragment: just scroll.
-            let same = self.tab().doc.as_ref().map_or(false, |d| d.url.without_fragment() == u.without_fragment());
-            if let (true, Some(frag)) = (same, &u.fragment) {
-                self.tab().nav.navigate(&url);
-                self.scroll_to_anchor(cx, frag);
-                self.update_buttons(cx);
-                return;
-            }
-            if !u.is_http() && u.scheme != "about" && u.scheme != "surf" {
-                let m = format!("Cannot open {}: only http, https, about and surf are supported", u.scheme);
-                self.set_status(cx, &m);
-                return;
-            }
-            if u.is_http() && self.profile.should_block(&url) {
-                let m = format!("{}: {}", self.t("blocked"), find_blocked_domain(&u.host).unwrap_or(""));
-                self.set_status(cx, &m);
-                return;
-            }
+        // Same document with a fragment: just scroll.
+        let same = self.tab().doc.as_ref().is_some_and(|d| d.url.without_fragment() == u.without_fragment());
+        if let (true, Some(frag)) = (same, &u.fragment) {
+            self.save_scroll(cx);
+            self.tab().nav.navigate(&url);
+            self.scroll_to_anchor(cx, frag);
+            self.show_address(cx, false);
+            self.refresh(cx);
+            return;
         }
-        if let Some(s) = self.ui_scroll_save(cx) { self.tab().nav.set_scroll(s); }
-        let m = format!("{} {}", self.t("loading"), url);
-        self.set_status(cx, &m);
-        self.pending = Some(Pending { url, mode, tab: self.cur, delay: 2 });
+        if !u.is_http() && u.scheme != "about" && u.scheme != "surf" {
+            let m = self.t("cannot_open");
+            self.set_status(cx, m);
+            return;
+        }
+        if u.is_http() && self.profile.should_block(&url) {
+            let m = format!("{}: {}", self.t("blocked"), find_blocked_domain(&u.host).unwrap_or(""));
+            self.set_status(cx, &m);
+            return;
+        }
+        self.save_scroll(cx);
+        let i = self.cur;
+        self.leave(cx, i);
+        self.load(cx, i, url, Mode::New, 0);
     }
 
-    fn ui_scroll_save(&mut self, cx: &mut Ctx) -> Option<i32> {
+    /// Nobody waits any more for what tab `i` was loading; the history is where it was before.
+    fn leave(&mut self, cx: &mut Ctx, i: usize) {
+        let t = &mut self.tabs[i];
+        if let Some(l) = t.loading.take() {
+            cx.platform().forget(l.job);
+            for _ in 0..l.steps { t.nav.back(); }
+            for _ in l.steps..0 { t.nav.forward(); }
+        }
+        self.drop_images(cx, i);
+    }
+
+    fn drop_images(&mut self, cx: &mut Ctx, i: usize) {
+        self.tabs[i].img_queue.clear();
+        let id = self.tabs[i].id;
+        self.images.retain(|j| {
+            if j.tab == id { cx.platform().forget(j.job); }
+            j.tab != id
+        });
+    }
+
+    fn stop(&mut self, cx: &mut Ctx) {
+        let i = self.cur;
+        self.leave(cx, i);
+        self.show_address(cx, false);
+        let m = self.t("stopped");
+        self.set_status(cx, m);
+        self.refresh(cx);
+    }
+
+    /// Start loading `url` in tab `i`.
+    fn load(&mut self, cx: &mut Ctx, i: usize, url: String, mode: Mode, steps: i32) {
+        let Some(u) = Url::parse(&url) else { return };
+        if u.is_http() {
+            match cx.platform().run(&["surf", "--fetch", &u.without_fragment()]) {
+                Some(job) => {
+                    self.tabs[i].loading = Some(Loading { job, url, mode, steps });
+                    if i == self.cur {
+                        self.show_address(cx, false);
+                        self.show_state(cx);
+                    }
+                    self.refresh(cx);
+                }
+                None => { let e = String::from(self.t("no_fetch")); self.finish(cx, i, url, mode, Err(e)); }
+            }
+            return;
+        }
+        let made = if u.scheme == "about" {
+            let mut d = doc_from_html(&url, "");
+            d.dom = about_page(&u.path);
+            Ok(d)
+        } else {
+            match self.profile.page(&u.host) { Some(h) => Ok(doc_from_html(&url, &h)), None => Err(String::from(self.t("no_page"))) }
+        };
+        self.finish(cx, i, url, mode, made);
+    }
+
+    /// A page is there, or it is certain that it will not come.
+    fn finish(&mut self, cx: &mut Ctx, i: usize, url: String, mode: Mode, result: Result<Doc, String>) {
+        self.drop_images(cx, i);
+        let (doc, good) = match result {
+            Ok(d) => { let good = d.status < 400; (d, good) }
+            Err(why) => (doc_from_html(&url, &self.profile.error_page(&url, &why)), false),
+        };
+        let web = doc.url.is_http();
+        let final_url = if web { doc.url.to_string() } else { url };
+        let title = doc.title();
+        let title = if title.is_empty() { String::from(doc.url.host.trim_start_matches("www.")) } else { title };
+        let frag = doc.url.fragment.clone();
+        let notice = if web && good && doc.script_only() { Some(doc_from_html(&final_url, &self.profile.script_page(&title, &final_url))) } else { None };
+        let queue = if self.profile.settings.load_images { pending_images(&doc, MAX_IMAGES) } else { Vec::new() };
+        let tab = &mut self.tabs[i];
+        let scroll = match mode {
+            Mode::New => { tab.nav.navigate(&final_url); 0 }
+            Mode::Same => { tab.nav.replace_url(&final_url); tab.nav.current().map_or(0, |e| e.scroll) }
+        };
+        tab.nav.mark_visited(&final_url);
+        if good && web && !tab.private { self.profile.record_visit(&final_url, &title); }
+        tab.title = title;
+        tab.img_queue = queue;
+        tab.doc = Some(doc);
+        tab.view = notice;
+        tab.page = None;
+        tab.pix.clear();
+        self.session_dirty = true;
+        if i == self.cur {
+            self.active_field = None;
+            self.matches.clear();
+            self.relayout(cx);
+            let pn = self.page_node;
+            if let Some(ui) = cx.ui(self.win) { ui.set_page_scroll(pn, scroll); }
+            if let Some(f) = frag.filter(|_| mode == Mode::New) { self.scroll_to_anchor(cx, &f); }
+            self.show_title(cx);
+            self.show_address(cx, false);
+            self.show_state(cx);
+        }
+        self.save_profile(cx);
+        self.refresh(cx);
+    }
+
+    /// Show `view` instead of the page itself.
+    fn set_view(&mut self, cx: &mut Ctx, view: Option<Doc>) {
+        self.active_field = None;
+        let t = self.tab();
+        t.view = view;
+        t.page = None;
+        self.relayout(cx);
+        let pn = self.page_node;
+        if let Some(ui) = cx.ui(self.win) { ui.set_page_scroll(pn, 0); }
+    }
+
+    fn save_scroll(&mut self, cx: &mut Ctx) {
+        // While the history is already at another page, the shown one has no entry to write to.
+        if self.tabs.is_empty() || self.tab().loading.as_ref().is_some_and(|l| l.steps != 0) { return; }
         let p = self.page_node;
-        cx.ui(self.win).map(|ui| ui.page_scroll(p))
+        if let Some(y) = cx.ui(self.win).map(|ui| ui.page_scroll(p)) { self.tab().nav.set_scroll(y); }
     }
 
     fn scroll_to_anchor(&mut self, cx: &mut Ctx, name: &str) {
@@ -363,97 +523,71 @@ impl Surf {
         if let Some(ui) = cx.ui(self.win) { ui.set_page_scroll(p, y); }
     }
 
-    fn run_pending(&mut self, cx: &mut Ctx) {
-        let Some(p) = self.pending.take() else { return };
-        if p.tab >= self.tabs.len() { return; }
-        let internal = Url::parse(&p.url).filter(|u| u.scheme == "surf");
-        let result = match &internal {
-            Some(u) => match self.profile.page(&u.host) {
-                Some(h) => { let mut d = doc_from_html(&p.url, &h); d.url = Url::parse(&p.url).unwrap(); Ok(d) }
-                None => Err(String::from("no such page")),
-            },
-            None => load(&p.url, &mut KernelFetcher),
-        };
-        let was = self.cur;
-        match result {
-            Ok(doc) => {
-                let final_url = if internal.is_some() { p.url.clone() } else { doc.url.to_string() };
-                let private = self.tabs[p.tab].private;
-                let tab = &mut self.tabs[p.tab];
-                let scroll = match p.mode {
-                    Mode::New => { tab.nav.navigate(&final_url); 0 }
-                    _ => { tab.nav.replace_url(&final_url); tab.nav.current().map_or(0, |e| e.scroll) }
-                };
-                tab.nav.mark_visited(&final_url);
-                let note = doc.note.clone();
-                let title = doc.title();
-                let frag = doc.url.fragment.clone();
-                tab.title = if title.is_empty() { String::new() } else { title.clone() };
-                tab.img_queue = if self.profile.settings.load_images { pending_images(&doc, MAX_IMAGES) } else { Vec::new() };
-                tab.doc = Some(doc);
-                tab.view = None;
-                tab.page = None;
-                tab.pix.clear();
-                if !private { self.profile.record_visit(&final_url, &title); }
-                self.session_dirty = true;
-                if p.tab == was {
-                    self.active_field = None;
-                    self.relayout(cx);
-                    let pn = self.page_node;
-                    if let Some(ui) = cx.ui(self.win) { ui.set_page_scroll(pn, scroll); }
-                    if let Some(f) = frag { if p.mode == Mode::New { self.scroll_to_anchor(cx, &f); } }
-                    let shown = if title.is_empty() { final_url.clone() } else { title };
-                    cx.set_title(self.win, &format!("{} - Surf", shown));
-                    let an = self.addr;
-                    if let Some(ui) = cx.ui(self.win) { ui.set_text(an, &final_url); }
-                    let msg = match note { Some(n) => format!("{} ({})", final_url, n), None => final_url };
-                    self.set_status(cx, &msg);
+    /// Take over one page whose process has ended.
+    fn collect_page(&mut self, cx: &mut Ctx) -> bool {
+        for i in 0..self.tabs.len() {
+            let Some(l) = &self.tabs[i].loading else { continue };
+            let Some((status, out)) = cx.platform().poll_bytes(l.job) else { continue };
+            let Some(l) = self.tabs[i].loading.take() else { continue };
+            let result = if status == 0 {
+                match (Url::parse(&l.url), Response::from_pipe(out)) {
+                    (Some(u), Some(r)) => from_response(&u, r),
+                    _ => Err(String::from(self.t("no_fetch"))),
                 }
-                self.rebuild_tabs(cx);
-            }
-            Err(e) => {
-                let tab = &mut self.tabs[p.tab];
-                if p.mode == Mode::Back { tab.nav.forward(); }
-                if p.mode == Mode::Forward { tab.nav.back(); }
-                let m = format!("{}: {}", self.t("error"), e);
-                self.set_status(cx, &m);
-            }
+            } else {
+                let why = String::from_utf8_lossy(&out);
+                Err(String::from(if why.trim().is_empty() { self.t("no_fetch") } else { why.trim() }))
+            };
+            self.finish(cx, i, l.url, l.mode, result);
+            return true;
         }
-        self.save_profile(cx);
-        self.update_buttons(cx);
+        false
     }
 
-    /// Load one queued image of the current tab.
-    fn load_one_image(&mut self, cx: &mut Ctx) {
-        let Some(url) = self.tab().img_queue.pop() else { return };
-        if self.profile.should_block(&url) { return; }
-        let Some(img) = fetch_image(&url, &mut KernelFetcher) else { return };
-        let pix = Rc::new(premultiply(&img.rgba));
-        let t = self.tab();
-        t.pix.push((url.clone(), pix));
-        if let Some(d) = t.doc.as_mut() { d.add_image(&url, img); }
-        if t.view.is_none() {
-            let pn = self.page_node;
-            let scroll = cx.ui(self.win).map_or(0, |u| u.page_scroll(pn));
-            self.relayout(cx);
-            if let Some(ui) = cx.ui(self.win) { ui.set_page_scroll(pn, scroll); }
+    /// Take over one image and ask for the next ones of the current tab.
+    fn collect_images(&mut self, cx: &mut Ctx) {
+        for k in 0..self.images.len() {
+            let Some((status, out)) = cx.platform().poll_bytes(self.images[k].job) else { continue };
+            let j = self.images.remove(k);
+            let r = if status == 0 { Response::from_pipe(out).filter(|r| r.status < 400) } else { None };
+            if let Some(r) = r { self.add_image(cx, j.tab, &j.url, r.body); }
+            return;
         }
+        if self.images.len() >= IMAGE_JOBS || self.tab().img_queue.is_empty() { return; }
+        let (url, tab) = { let t = self.tab(); (t.img_queue.remove(0), t.id) };
+        if url.starts_with("data:") {
+            if let Some((_, body)) = data_uri(&url) { self.add_image(cx, tab, &url, body); }
+        } else if Url::parse(&url).is_some_and(|u| u.is_http()) && !self.profile.should_block(&url) {
+            if let Some(job) = cx.platform().run(&["surf", "--fetch", &url]) { self.images.push(ImageJob { job, tab, url }); }
+        }
+    }
+
+    fn add_image(&mut self, cx: &mut Ctx, tab: u32, url: &str, body: Vec<u8>) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == tab) else { return };
+        let Some(img) = decode_image(body) else { return };
+        let t = &mut self.tabs[i];
+        t.pix.push((String::from(url), Rc::new(premultiply(&img.rgba))));
+        if let Some(d) = t.doc.as_mut() { d.add_image(url, img); }
+        if t.view.is_none() && i == self.cur { self.layout_stale = true; }
     }
 
     // --- layout and display list -----------------------------------------------------------
 
     fn relayout(&mut self, cx: &mut Ctx) {
         if self.tabs.is_empty() || self.tab().shown().is_none() { return; }
+        let start = cx.platform().uptime_ms();
+        self.layout_stale = false;
         let pn = self.page_node;
         let width = cx.ui(self.win).map(|ui| ui.node(pn).bounds.w).filter(|&w| w > 50)
             .or_else(|| cx.window_size(self.win).map(|s| s.0)).unwrap_or(900);
         self.layout_w = width;
         let mut cfg = Cfg::pixels();
         cfg.pad_x = 28;
-        if self.profile.settings.dark {
-            cfg.bg = Rgb(26, 26, 32);
+        if self.profile.dark() {
+            cfg.bg = Rgb(28, 27, 34);
+            cfg.code_bg = Rgb(32, 32, 40);
         } else {
-            cfg.bg = Rgb(249, 249, 251);
+            cfg.bg = Rgb(255, 255, 255);
             cfg.fg = Rgb(21, 20, 26);
             cfg.link = Rgb(0, 96, 223);
             cfg.visited = Rgb(107, 63, 160);
@@ -468,14 +602,17 @@ impl Surf {
         let ci = self.cur.min(self.tabs.len() - 1);
         let tab = &mut self.tabs[ci];
         let mut m = PxMeasure { t: cx.text(), base };
-        let page = {
+        let mut page = {
             let nav = &tab.nav;
             tab.shown().unwrap().layout(&cfg, &mut m, width, &|u| nav.is_visited(u))
         };
+        if let Some(old) = &tab.page { page.keep_fields(old); }
         tab.page = Some(page);
         self.matches.clear();
         self.cur_match = 0;
         self.rebuild(cx);
+        let end = cx.platform().uptime_ms();
+        self.layout_after = end + (end - start.min(end)) * 10;
     }
 
     /// Display list from the current layout, find matches and form state.
@@ -484,21 +621,24 @@ impl Surf {
         let i = self.cur.min(self.tabs.len() - 1);
         let Some(page) = &self.tabs[i].page else { return };
         let pix = &self.tabs[i].pix;
-        let theme = *cx.theme();
         let mut m = PxMeasure { t: cx.text(), base: self.base_px };
         let mut c = PageContent::new();
         c.height = page.height;
-        let hair = if self.profile.settings.dark { theme.color.hairline_strong } else { Color::rgba(0, 0, 0, 70) };
-        let field_fill = if self.profile.settings.dark { Color::rgba(255, 255, 255, 14) } else { Color::rgba(0, 0, 0, 10) };
-        let muted = if self.profile.settings.dark { Color::rgb(150, 154, 163) } else { Color::rgb(110, 112, 120) };
+        // Fields and buttons belong to the page, not to the desk.
+        let dark = self.profile.dark();
+        let hair = if dark { Color::rgba(255, 255, 255, 60) } else { Color::rgba(0, 0, 0, 70) };
+        let field_fill = if dark { Color::rgba(255, 255, 255, 14) } else { Color::rgba(0, 0, 0, 10) };
+        let button_fill = if dark { Color::rgba(255, 255, 255, 30) } else { Color::rgba(0, 0, 0, 22) };
+        let muted = if dark { Color::rgb(150, 154, 163) } else { Color::rgb(110, 112, 120) };
         let accent = Color::hex(u32::from_str_radix(self.profile.settings.accent.trim_start_matches('#'), 16).unwrap_or(0x0060df));
         for b in &page.boxes {
             use surf_engine::layout::BoxKind::*;
             let r = Rect::new(b.x, b.y, b.w, b.h);
             match b.kind {
-                Fill | Bar | Rule => c.boxes.push(PageBox { rect: r, fill: Some(col(b.color)), stroke: None, radius: 0 }),
-                Border => c.boxes.push(PageBox { rect: r, fill: None, stroke: Some(col(b.color)), radius: 0 }),
+                Fill | Bar | Rule => c.boxes.push(PageBox { rect: r, fill: Some(col(b.color)), stroke: None, radius: b.radius }),
+                Border => c.boxes.push(PageBox { rect: r, fill: None, stroke: Some(col(b.color)), radius: b.radius }),
             }
+            if let Some(l) = b.link { c.hits.push(PageHit { rect: r, id: l, cursor: CursorShape::Hand }); }
         }
         // Find marks go under the text.
         for (mi, mt) in self.matches.iter().enumerate() {
@@ -565,8 +705,8 @@ impl Surf {
                                 hit(&mut c, CursorShape::Hand);
                             }
                             FragKind::Button(_) => {
-                                c.boxes.push(PageBox { rect: br, fill: Some(theme.color.control), stroke: Some(hair), radius: 4 });
-                                c.runs.push(PageRun { x: br.x + 8, y: ty, text: fr.text.clone(), font: UI, size: self.base_px, color: theme.color.text, underline: false });
+                                c.boxes.push(PageBox { rect: br, fill: Some(button_fill), stroke: Some(hair), radius: 4 });
+                                c.runs.push(PageRun { x: br.x + 8, y: ty, text: fr.text.clone(), font: UI, size: self.base_px, color: fg, underline: false });
                                 hit(&mut c, CursorShape::Hand);
                             }
                             _ => {
@@ -636,7 +776,7 @@ impl Surf {
     fn submit(&mut self, cx: &mut Ctx, form: usize, clicked: Option<usize>) {
         let r = self.tab().page.as_ref().map(|p| p.submit_url(form, clicked));
         match r {
-            Some(Ok(u)) => self.go_to(cx, &u, Mode::New),
+            Some(Ok(u)) => self.go_to(cx, &u),
             Some(Err(e)) => self.set_status(cx, e),
             None => {}
         }
@@ -645,7 +785,7 @@ impl Surf {
     fn activate(&mut self, cx: &mut Ctx, id: usize) {
         if (id as u32) < FIELD_HIT {
             let href = self.tab().page.as_ref().and_then(|p| p.links.get(id)).map(|l| l.href.clone());
-            if let Some(h) = href { self.go_to(cx, &h, Mode::New); }
+            if let Some(h) = href { self.go_to(cx, &h); }
             return;
         }
         let i = id - FIELD_HIT as usize;
@@ -704,25 +844,23 @@ impl Surf {
 
     fn run(&mut self, cx: &mut Ctx, a: Act) {
         match a {
-            Act::NewTab => { let h = String::from("surf://welcome"); self.open_tab(cx, &h, false); }
-            Act::Private => { let h = String::from("surf://welcome"); self.open_tab(cx, &h, true); }
-            Act::CloseTab => self.close_current(cx),
-            Act::Bookmarks => self.go_to(cx, "surf://bookmarks", Mode::New),
-            Act::History => self.go_to(cx, "surf://history", Mode::New),
-            Act::Protection => self.go_to(cx, "surf://protection", Mode::New),
-            Act::Settings => self.go_to(cx, "surf://settings", Mode::New),
-            Act::Help => self.go_to(cx, "surf://help", Mode::New),
-            Act::About => self.go_to(cx, "surf://about", Mode::New),
+            Act::NewTab => self.open_tab(cx, START_PAGE, false),
+            Act::Private => self.open_tab(cx, START_PAGE, true),
+            Act::CloseTab => { let i = self.cur; self.close_tab(cx, i) }
+            Act::Bookmarks => self.go_to(cx, "surf://bookmarks"),
+            Act::History => self.go_to(cx, "surf://history"),
+            Act::Protection => self.go_to(cx, "surf://protection"),
+            Act::Settings => self.go_to(cx, "surf://settings"),
+            Act::Help => self.go_to(cx, "surf://help"),
+            Act::About => self.go_to(cx, "surf://about"),
             Act::Find => self.toggle_find(cx, true),
             Act::Reader => {
                 let t = self.tab();
-                if t.view.is_some() { t.view = None; } else if let Some(d) = &t.doc { t.view = Some(reader_doc(d)); }
-                self.relayout(cx);
+                let view = if t.view.is_some() { None } else { t.doc.as_ref().map(reader_doc) };
+                self.set_view(cx, view);
             }
             Act::Source => {
-                let t = self.tab();
-                if let Some(d) = &t.doc { if !d.text.is_empty() { t.view = Some(source_doc(d)); } }
-                self.relayout(cx);
+                if let Some(v) = self.tab().doc.as_ref().filter(|d| !d.text.is_empty()).map(source_doc) { self.set_view(cx, Some(v)); }
             }
             Act::CopyUrl => {
                 if let Some(u) = self.tab().nav.current().map(|e| e.url.clone()) { cx.set_clipboard(&u); }
@@ -734,8 +872,8 @@ impl Surf {
                 self.profile.settings.set_zoom(&host, next);
                 self.profile.dirty = true;
                 self.relayout(cx);
-                let m = format!("{}%", next);
-                self.set_status(cx, &m);
+                self.save_profile(cx);
+                self.refresh(cx);
             }
         }
     }
@@ -745,7 +883,7 @@ impl Surf {
         if url.is_empty() || url.starts_with("surf:") { return; }
         self.profile.toggle_bookmark(&url, &title);
         self.save_profile(cx);
-        self.update_buttons(cx);
+        self.refresh(cx);
     }
 
     // --- keys ------------------------------------------------------------------------------
@@ -768,6 +906,13 @@ impl Surf {
                 }
                 if let Some(form) = submit { self.submit(cx, form, None); return true; }
                 if changed { self.rebuild(cx); return true; }
+            } else if mods.ctrl && matches!(key, Key::Char('v' | 'V')) {
+                let clip = cx.clipboard();
+                if let Some(f) = self.tabs[self.cur].page.as_mut().and_then(|p| p.fields.get_mut(i)) {
+                    if f.rows > 1 { f.value.push_str(&clip); } else { f.value.extend(clip.chars().filter(|c| !c.is_control())); }
+                }
+                self.rebuild(cx);
+                return true;
             }
         }
         let pn = self.page_node;
@@ -794,7 +939,6 @@ impl Surf {
                 let n = self.tabs.len();
                 let next = if mods.shift { (self.cur + n - 1) % n } else { (self.cur + 1) % n };
                 self.switch_tab(cx, next);
-                self.rebuild_tabs(cx);
                 return true;
             }
         }
@@ -810,6 +954,7 @@ impl Surf {
             Key::Right if mods.alt => { self.history(cx, true); return true; }
             Key::Backspace => { self.history(cx, false); return true; }
             Key::F(5) => { self.reload_page(cx); return true; }
+            Key::Escape if self.tab().loading.is_some() => { self.stop(cx); return true; }
             Key::Escape => { self.toggle_find(cx, false); return true; }
             Key::Char('l') if mods.ctrl => {
                 let a = self.addr;
@@ -827,6 +972,9 @@ impl Surf {
                     let next = (start..n).find(|&j| matches!(p.fields[j].kind, FieldKind::Text | FieldKind::Password | FieldKind::Textarea));
                     self.active_field = next;
                     self.rebuild(cx);
+                    // After the last one, the address bar.
+                    let a = if next.is_some() { pn } else { self.addr };
+                    if let Some(ui) = cx.ui(self.win) { ui.set_focus(Some(a)); ui.select_all(a); }
                 }
                 return true;
             }
@@ -840,24 +988,24 @@ impl Surf {
     }
 
     fn history(&mut self, cx: &mut Ctx, forward: bool) {
-        if let Some(s) = self.ui_scroll_save(cx) { self.tab().nav.set_scroll(s); }
-        let e = if forward { self.tab().nav.forward() } else { self.tab().nav.back() };
-        let url = e.map(|e| e.url.clone());
-        if let Some(e) = url {
-            let m = format!("{} {}", self.t("loading"), e);
-            self.set_status(cx, &m);
-            self.pending = Some(Pending { url: e, mode: if forward { Mode::Forward } else { Mode::Back }, tab: self.cur, delay: 2 });
-        }
-        self.update_buttons(cx);
+        self.save_scroll(cx);
+        let t = self.tab();
+        if !(if forward { t.nav.can_forward() } else { t.nav.can_back() }) { return; }
+        // Pressed again before the page was there: one step more from where the history is now.
+        let mut steps = if forward { 1 } else { -1 };
+        if let Some(l) = t.loading.take() { steps += l.steps; cx.platform().forget(l.job); }
+        let t = self.tab();
+        let e = if forward { t.nav.forward() } else { t.nav.back() };
+        let Some(url) = e.map(|e| e.url.clone()) else { return };
+        let i = self.cur;
+        self.load(cx, i, url, Mode::Same, steps);
     }
 
     fn reload_page(&mut self, cx: &mut Ctx) {
-        if let Some(u) = self.tab().nav.current().map(|e| e.url.clone()) {
-            if let Some(s) = self.ui_scroll_save(cx) { self.tab().nav.set_scroll(s); }
-            let m = format!("{} {}", self.t("loading"), u);
-            self.set_status(cx, &m);
-            self.pending = Some(Pending { url: u, mode: Mode::Reload, tab: self.cur, delay: 2 });
-        }
+        self.save_scroll(cx);
+        let i = self.cur;
+        self.leave(cx, i);
+        if let Some(u) = self.tab().nav.current().map(|e| e.url.clone()) { self.load(cx, i, u, Mode::Same, 0); }
     }
 }
 
@@ -867,35 +1015,31 @@ impl Application for Surf {
     fn start(&mut self, cx: &mut Ctx, arg: Option<&str>) {
         self.load_profile(cx);
         let t = *cx.theme();
+        self.profile.system_dark = is_dark(&t);
         let mut ui = Ui::new(Axis::Column, t.color.bg1);
         let root = ui.root();
         ui.gap(root, 0);
 
-        // Tab strip.
-        let strip = ui.row(root);
-        ui.padding(strip, Insets::new(8, 6, 8, 2));
-        ui.gap(strip, 6);
-        ui.align(strip, Align::Start, Align::Center);
-        self.tab_row = ui.row(strip);
-        ui.width(self.tab_row, Length::Fill(1));
-        self.new_tab = ui.icon_button(strip, Icon::Plus);
-        self.close_tab = ui.icon_button(strip, Icon::Close);
+        self.strip = ui.tab_strip(root);
+        ui.size(self.strip, Length::Fill(1), Length::Px(STRIP_H));
 
         // Toolbar.
         let bar = ui.row(root);
-        ui.padding(bar, Insets::new(8, 6, 8, 6));
-        ui.gap(bar, 6);
+        ui.padding(bar, Insets::new(6, 6, 6, 6));
+        ui.gap(bar, 4);
         ui.align(bar, Align::Start, Align::Center);
         self.back = ui.icon_button(bar, Icon::ChevronLeft);
         self.fwd = ui.icon_button(bar, Icon::ChevronRight);
-        self.reload = ui.button(bar, self.profile.t("reload"), ButtonKind::Ghost);
-        self.home = ui.icon_button(bar, Icon::Logo);
-        self.addr = ui.text_field(bar, "", self.profile.t("address"));
+        self.reload = ui.icon_button(bar, Icon::Reload);
+        self.home = ui.icon_button(bar, Icon::Home);
+        let address = ui.container(bar, Axis::Row, BoxStyle { bg: Some(t.color.field), border: Some(t.color.hairline_strong), radius: t.radius.md });
+        ui.width(address, Length::Fill(1));
+        ui.align(address, Align::Start, Align::Center);
+        self.shield = ui.icon_button(address, Icon::Shield);
+        self.addr = ui.bare_field(address, "", self.profile.t("address"));
         ui.width(self.addr, Length::Fill(1));
-        self.bm = ui.button(bar, self.profile.t("bm"), ButtonKind::Ghost);
-        self.menu = ui.icon_button(bar, Icon::Grid);
-        ui.set_enabled(self.back, false);
-        ui.set_enabled(self.fwd, false);
+        self.bm = ui.icon_button(address, Icon::Star);
+        self.menu = ui.icon_button(bar, Icon::Menu);
 
         self.find_row = ui.row(root);
         ui.padding(self.find_row, Insets::new(8, 0, 8, 6));
@@ -913,11 +1057,15 @@ impl Application for Surf {
         ui.size(self.wrap, Length::Fill(1), Length::Fill(1));
         self.page_node = ui.page(self.wrap);
         ui.separator(root);
-        self.status = ui.label(root, self.profile.t("status_ready"), TextRole::Caption);
-        ui.padding(self.status, Insets::new(10, 4, 10, 4));
+        let foot = ui.row(root);
+        ui.padding(foot, Insets::new(10, 0, 4, 0));
+        ui.align(foot, Align::Start, Align::Center);
+        self.status = ui.label(foot, self.profile.t("status_ready"), TextRole::Caption);
+        ui.width(self.status, Length::Fill(1));
+        self.zoom = ui.button(foot, "100%", ButtonKind::Ghost);
         ui.set_focus(Some(self.addr));
 
-        self.win = cx.open_window(WindowSpec::new("Surf", 1000, 680).min_size(480, 300), ui);
+        self.win = cx.open_window(WindowSpec::new("Surf", 1000, 680).min_size(480, 300).strip(STRIP_H), ui);
 
         // First tab: the address from the launcher, the last session, or the home page.
         let mut urls: Vec<String> = Vec::new();
@@ -931,14 +1079,17 @@ impl Application for Surf {
         }
         if let Some(a) = arg.filter(|a| !a.is_empty()) { urls.push(String::from(a)); active = urls.len() - 1; }
         if urls.is_empty() { urls.push(self.profile.settings.homepage.clone()); }
-        for (i, u) in urls.iter().enumerate() {
-            self.tabs.push(Tab::new(false));
-            if i == active.min(urls.len() - 1) { self.cur = i; }
+        self.cur = active.min(urls.len() - 1);
+        let engine = self.profile.settings.search_url();
+        for u in &urls {
             // Only the active tab is loaded now; the others load when selected.
-            if i == self.cur { self.rebuild_tabs(cx); self.go_to(cx, u, Mode::New); }
-            else { self.tabs[i].nav.navigate(u); }
+            self.add_tab(false);
+            let u = from_address_input(u, engine);
+            let t = self.tabs.last_mut().unwrap();
+            t.title = Url::parse(&u).filter(|u| u.is_http()).map(|u| u.host).unwrap_or_default();
+            t.nav.navigate(&u);
         }
-        self.rebuild_tabs(cx);
+        self.show_tab(cx);
     }
 
     fn event(&mut self, cx: &mut Ctx, win: WinId, ev: &AppEvent) {
@@ -949,28 +1100,23 @@ impl Application for Surf {
             AppEvent::Action(a) => match *a {
                 Action::Clicked(n) if n == self.back => self.history(cx, false),
                 Action::Clicked(n) if n == self.fwd => self.history(cx, true),
-                Action::Clicked(n) if n == self.reload => self.reload_page(cx),
-                Action::Clicked(n) if n == self.home => { let h = self.profile.settings.homepage.clone(); self.go_to(cx, &h, Mode::New); }
+                Action::Clicked(n) if n == self.reload => if self.tab().loading.is_some() { self.stop(cx) } else { self.reload_page(cx) },
+                Action::Clicked(n) if n == self.home => { let h = self.profile.settings.homepage.clone(); self.go_to(cx, &h); }
+                Action::Clicked(n) if n == self.shield => self.run(cx, Act::Protection),
                 Action::Clicked(n) if n == self.bm => self.toggle_bookmark(cx),
                 Action::Clicked(n) if n == self.menu => self.open_menu(cx),
-                Action::Clicked(n) if n == self.new_tab => self.run(cx, Act::NewTab),
-                Action::Clicked(n) if n == self.close_tab => self.run(cx, Act::CloseTab),
+                Action::Clicked(n) if n == self.zoom => self.run(cx, Act::ZoomReset),
+                Action::Clicked(n) if n == self.strip => self.run(cx, Act::NewTab),
+                Action::Closed(n, i) if n == self.strip => self.close_tab(cx, i),
+                Action::Selected(n, i) if n == self.strip => self.switch_tab(cx, i),
                 Action::Clicked(n) if n == self.find_close => self.toggle_find(cx, false),
                 Action::MenuChosen(n, i) if n == self.menu => {
                     if let Some(Some(act)) = self.menu_acts.get(i).copied() { self.run(cx, act); }
                 }
-                Action::Selected(n, i) if n == self.tabs_w => {
-                    self.switch_tab(cx, i);
-                    // A tab restored from the session loads on first use.
-                    if self.tabs[self.cur].doc.is_none() && self.pending.is_none() {
-                        if let Some(u) = self.tabs[self.cur].nav.current().map(|e| e.url.clone()) {
-                            self.pending = Some(Pending { url: u, mode: Mode::Reload, tab: self.cur, delay: 1 });
-                        }
-                    }
-                }
                 Action::Submitted(n) if n == self.addr => {
-                    let t = cx.ui(self.win).map(|u| String::from(u.text(n))).unwrap_or_default();
-                    self.go_to(cx, &t, Mode::New);
+                    let p = self.page_node;
+                    let t = cx.ui(self.win).map(|u| { u.set_focus(Some(p)); String::from(u.text(n)) }).unwrap_or_default();
+                    self.go_to(cx, &t);
                 }
                 Action::Submitted(n) if n == self.find_field => self.step_match(cx, 1),
                 Action::TextChanged(n) if n == self.find_field => self.do_find(cx),
@@ -983,18 +1129,22 @@ impl Application for Surf {
     }
 
     fn tick(&mut self, cx: &mut Ctx) {
-        if let Some(p) = &mut self.pending {
-            if p.delay > 0 { p.delay -= 1; return; }
-            self.run_pending(cx);
+        if self.tabs.is_empty() || self.collect_page(cx) { return; }
+        let dark = is_dark(cx.theme());
+        if dark != self.profile.system_dark {
+            self.profile.system_dark = dark;
+            self.save_scroll(cx);
+            self.show_tab(cx);
             return;
         }
-        if self.tabs.is_empty() { return; }
         // The window was resized: lay the page out again for the new width.
         if self.tab().shown().is_some() {
             let pn = self.page_node;
             let w = cx.ui(self.win).map_or(0, |u| u.node(pn).bounds.w);
             if w > 50 && (w - self.layout_w).abs() > 2 { self.relayout(cx); return; }
         }
-        if !self.tab().img_queue.is_empty() { self.load_one_image(cx); }
+        self.collect_images(cx);
+        if self.layout_stale && cx.platform().uptime_ms() >= self.layout_after { self.relayout(cx); }
+        self.save_profile(cx);
     }
 }

@@ -344,6 +344,12 @@ fn is_scope_boundary(tag: &str) -> bool {
     matches!(tag, "table" | "td" | "th" | "caption" | "html" | "button" | "object" | "template" | "body")
 }
 
+/// Deepest nesting of elements. What lies deeper becomes a child of the last level, so that a page
+/// cannot use up the stack: layout calls itself for every level.
+pub const MAX_DEPTH: usize = 96;
+
+fn place(stack: &[NodeId]) -> NodeId { stack[(stack.len() - 1).min(MAX_DEPTH)] }
+
 pub fn parse(src: &str) -> Dom {
     let mut dom = Dom::new();
     let mut stack: Vec<NodeId> = alloc::vec![Dom::ROOT];
@@ -363,7 +369,7 @@ pub fn parse(src: &str) -> Dom {
                     continue;
                 }
                 if skip_text { skip_text = false; continue; }
-                let cur = *stack.last().unwrap();
+                let cur = place(&stack);
                 dom.add_text(cur, &t);
             }
             Token::Start { tag, attrs, self_closing } => {
@@ -403,7 +409,7 @@ pub fn parse(src: &str) -> Dom {
                     pending_style = Some(print);
                 }
                 if tag == "script" { skip_text = true; }
-                let cur = *stack.last().unwrap();
+                let cur = place(&stack);
                 let void = is_void(&tag);
                 let id = dom.add_element(cur, &tag, attrs);
                 if !void && !self_closing_ok(&tag, self_closing) {
@@ -418,12 +424,12 @@ pub fn parse(src: &str) -> Dom {
                 skip_text = false;
                 if tag == "body" || tag == "html" { continue; }
                 if tag == "br" {
-                    let cur = *stack.last().unwrap();
+                    let cur = place(&stack);
                     dom.add_element(cur, "br", Vec::new());
                     continue;
                 }
                 if tag == "p" && !stack.iter().any(|&n| tag_of(&dom, n) == "p") {
-                    let cur = *stack.last().unwrap();
+                    let cur = place(&stack);
                     dom.add_element(cur, "p", Vec::new());
                     continue;
                 }

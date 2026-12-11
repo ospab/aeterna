@@ -60,7 +60,7 @@ In WSL or Linux:
 4. Fix what does not compile. Put changes behind `#ifdef __ospab__` and pass `-D__ospab__`.
 5. Look for functions that compile and then fail. `pthread_create`, `symlink`, `setitimer`
    and `fork` exist in the library, but return an error. `ports/port.sh scan <name>` lists them.
-6. Check the stack. It is 64 KiB. Move large local arrays to `malloc`.
+6. Check the stack. It is 1 MiB and does not grow. Move large local arrays to `malloc`.
 7. Write it down as a recipe, `ports/<name>/recipe.sh`: source with its SHA-256, build, files of the
    package. Then anyone can repeat the port with one command. See [Port recipes](ports.md).
 

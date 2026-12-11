@@ -1200,7 +1200,7 @@ pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, alloc::strin
         if !crate::core::rights::host(&host) { return Err(String::from("not allowed")); }
         let conn = open_tcp(&host, port)?;
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tomato/1.0 (æterna)\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0 (compatible; ospab.os)\r\nAccept: */*\r\nConnection: close\r\n\r\n",
             path, host);
 
         let mut acc: Vec<u8> = Vec::with_capacity(16 * 1024);

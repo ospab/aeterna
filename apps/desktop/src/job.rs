@@ -16,7 +16,11 @@ struct Job {
     text: Vec<u8>,
     /// Exit status once the process has ended.
     done: Option<i32>,
+    dropped: bool,
 }
+
+/// What is kept of the output of a job. A web page is up to 1 MiB.
+const MAX_OUTPUT: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Jobs {
@@ -51,7 +55,7 @@ impl Jobs {
             caps: 0,
         }).ok()?;
         self.next += 1;
-        self.list.push(Job { id: self.next, pid, out, text: Vec::new(), done: None });
+        self.list.push(Job { id: self.next, pid, out, text: Vec::new(), done: None, dropped: false });
         Some(self.next)
     }
 
@@ -67,20 +71,28 @@ impl Jobs {
             };
             while let Ok(n) = j.out.read(&mut buf) {
                 if n == 0 { break; }
-                if j.text.len() < 256 * 1024 { j.text.extend_from_slice(&buf[..n]); }
+                if j.text.len() < MAX_OUTPUT { j.text.extend_from_slice(&buf[..n]); }
             }
             j.done = ended;
+            if j.dropped { j.text.clear(); }
         }
+        self.list.retain(|j| !(j.dropped && j.done.is_some()));
         unsafe { (*core::ptr::addr_of_mut!(FORGOTTEN)).retain(|&p| matches!(process::wait(Some(p), true), Ok(None))); }
     }
 
     /// Status and output of a finished job; the job is removed.
-    pub fn poll(&mut self, id: u32) -> Option<(i32, String)> {
-        let Some(i) = self.list.iter().position(|j| j.id == id) else { return Some((-1, String::new())) };
+    pub fn poll(&mut self, id: u32) -> Option<(i32, Vec<u8>)> {
+        let Some(i) = self.list.iter().position(|j| j.id == id) else { return Some((-1, Vec::new())) };
         let st = self.list[i].done?;
         let j = self.list.remove(i);
-        Some((st, String::from_utf8_lossy(&j.text).into_owned()))
+        Some((st, j.text))
     }
 
-    pub fn busy(&self) -> bool { self.list.iter().any(|j| j.done.is_none()) }
+    /// Nobody waits for this job: it ends by itself, its output is thrown away.
+    pub fn drop_job(&mut self, id: u32) {
+        let Some(i) = self.list.iter().position(|j| j.id == id) else { return };
+        if self.list[i].done.is_some() { self.list.remove(i); } else { self.list[i].dropped = true; }
+    }
+
+    pub fn busy(&self) -> bool { self.list.iter().any(|j| j.done.is_none() && !j.dropped) }
 }

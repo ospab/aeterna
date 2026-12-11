@@ -8,6 +8,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Entries after March 2026 are grouped by commit date. Since build 193 the version is 1.1.N, where
 N is the build number minus 192 ([Building](docs/en/building.md)).
 
+## 2026-12-11
+
+### Added
+
+- `surf` 0.4.0 and `desktop` 0.4.0: the tabs are in the title strip of the window (cross, plus, middle
+  click), a toolbar with icons, the zoom in the status line, a start page with tiles.
+  See [Surf](docs/en/surf.md).
+- Surf: a page that did not open says why and offers another try. A page that only scripts can fill
+  says so instead of staying empty.
+- Surf: page theme "like the system"; `border`, `border-radius`, `font-size` and simple
+  `display: grid` in CSS.
+- Toolkit: `WindowSpec::strip`, `Ui::tab_strip`, `Platform::poll_bytes` and `forget`.
+
+### Changed
+
+- Surf in the desktop loads pages and images in processes of their own. The desk does not stand still
+  while a page loads, and the reload button stops it.
+- `http_fetch` (system call 280) says in words why a request failed. The HTTP client names itself
+  `Mozilla/5.0 (compatible; ospab.os)`.
+- Surf searches with DuckDuckGo by default: the others do not answer a browser without scripts.
+  DuckDuckGo sometimes asks to prove that a person searches.
+- The stack of a program is 1 MiB, it was 64 KiB.
+
+### Fixed
+
+- Surf: a page with deeply nested elements used up the stack and ended the whole desktop.
+- Network: a packet to a neighbour whose ARP entry was older than 30 seconds stopped the processor
+  with interrupts off until the reply came. Keys and mouse movements were lost meanwhile.
+- Surf forgot what was typed into the fields of a page when an image arrived or the window changed.
+- Surf: text after a block or a table took over its width and alignment; `<center>` centred the text
+  inside tables; `display: block` did not undo `display: none`; images did not count in the width of
+  table columns.
+
 ## 2026-12-10
 
 ### Added

@@ -216,7 +216,7 @@ int uname(struct utsname *u)
 
 int getrlimit(int res, struct rlimit *rl)
 {
-	rl->rlim_cur = rl->rlim_max = res == RLIMIT_STACK ? 60 * 1024 : RLIM_INFINITY;
+	rl->rlim_cur = rl->rlim_max = res == RLIMIT_STACK ? 1020 * 1024 : RLIM_INFINITY;
 	return 0;
 }
 int setrlimit(int res, const struct rlimit *rl) { errno = EPERM; return -1; }

@@ -130,7 +130,18 @@ pub fn http(op: u64, a1: u64) -> i64 {
                     }
                     n as i64
                 }
-                Err(_) => E::IoError as i64,
+                Err(why) => {
+                    // Status 0: the reason in words, in place of the address.
+                    let mut info: WireHttpInfo = unsafe { core::mem::zeroed() };
+                    let n = why.len().min(info.url.len());
+                    info.url[..n].copy_from_slice(&why.as_bytes()[..n]);
+                    info.url_len = n as u32;
+                    let raw = unsafe {
+                        core::slice::from_raw_parts(&info as *const WireHttpInfo as *const u8, size_of::<WireHttpInfo>())
+                    };
+                    let _ = usercopy::copy_to_user(req.info_ptr, raw);
+                    E::IoError as i64
+                }
             }
         }
 

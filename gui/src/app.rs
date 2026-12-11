@@ -51,7 +51,7 @@ pub use crate::icons::Icon;
 pub use crate::menu::MenuItem;
 pub use crate::proto::WinId;
 pub use crate::theme::Theme;
-pub use crate::ui::{Action, Align, Axis, BoxStyle, ButtonKind, Column, Length, ListItem, NodeId, Span, TextRole, Ui};
+pub use crate::ui::{Action, Align, Axis, BoxStyle, ButtonKind, Column, Length, ListItem, NodeId, Span, StripTab, TextRole, Ui};
 pub use crate::window::AppEvent;
 
 /// `use oos_ui::app::prelude::*;` brings the whole app API into scope.
@@ -83,12 +83,17 @@ pub struct WindowSpec {
     pub resizable: bool,
     /// Defaults to the app icon.
     pub icon: Option<Icon>,
+    /// Height of the title strip if the widgets draw it.
+    pub strip: Option<i32>,
 }
 
 impl WindowSpec {
     pub fn new(title: &str, w: i32, h: i32) -> WindowSpec {
-        WindowSpec { title: title.into(), size: (w, h), min: (240, 160), resizable: true, icon: None }
+        WindowSpec { title: title.into(), size: (w, h), min: (240, 160), resizable: true, icon: None, strip: None }
     }
+    /// The top `h` pixels of the widget tree are the title strip: make the first widget a
+    /// [`Ui::tab_strip`] of this height.
+    pub fn strip(mut self, h: i32) -> Self { self.strip = Some(h); self }
     pub fn min_size(mut self, w: i32, h: i32) -> Self { self.min = (w, h); self }
     pub fn fixed(mut self) -> Self { self.resizable = false; self.min = self.size; self }
     pub fn icon(mut self, i: Icon) -> Self { self.icon = Some(i); self }
@@ -135,7 +140,13 @@ pub trait Platform {
     /// [`Platform::poll`], or None if it could not be started.
     fn run(&mut self, _argv: &[&str]) -> Option<u32> { None }
     /// Exit status and output of a finished job; None while it runs. Returns the result once.
-    fn poll(&mut self, _job: u32) -> Option<(i32, String)> { None }
+    fn poll(&mut self, job: u32) -> Option<(i32, String)> {
+        self.poll_bytes(job).map(|(s, b)| (s, String::from_utf8_lossy(&b).into_owned()))
+    }
+    /// Like [`Platform::poll`], for output that is not text.
+    fn poll_bytes(&mut self, _job: u32) -> Option<(i32, Vec<u8>)> { None }
+    /// Nobody waits for this job any more: its output is thrown away.
+    fn forget(&mut self, _job: u32) {}
     /// Wall-clock time as "HH:MM" etc. is app business; this is ms since boot.
     fn uptime_ms(&mut self) -> u64 { 0 }
 }
@@ -237,7 +248,8 @@ impl<'a> Ctx<'a> {
     /// Create a window showing `ui`. Returns its id.
     pub fn open_window(&mut self, spec: WindowSpec, ui: Ui) -> WinId {
         let icon = spec.icon.unwrap_or(self.st.icon);
-        let w = ClientWindow::new(self.out, &spec.title, icon, spec.size.0, spec.size.1, spec.min, spec.resizable, None, ui);
+        let mut w = ClientWindow::new(self.out, &spec.title, icon, spec.size.0, spec.size.1, spec.min, spec.resizable, None, ui);
+        if let Some(h) = spec.strip { w.set_own_strip(h); }
         let id = w.id;
         self.st.windows.push(w);
         id

@@ -587,7 +587,7 @@ Implementation: `core/syscall/http.rs`; wrappers `http_get` and `http_fetch` in
 | No. | Call | Arguments → result |
 |---|---|---|
 | 280 | op 6, http_get | request* (url pointer u64, url length u32, output pointer u64, maximum u32) → body bytes, at most 512 KiB |
-| 280 | op 9, http_fetch | request* (the same four fields, then a pointer to the reply record) → body bytes, at most 1 MiB. The record holds status (u32), truncated (u32), content type length, URL length (u32), content type (64 bytes), final URL (512 bytes) |
+| 280 | op 9, http_fetch | request* (the same four fields, then a pointer to the reply record) → body bytes, at most 1 MiB. The record holds status (u32), truncated (u32), content type length, URL length (u32), content type (64 bytes), final URL (512 bytes). If the request fails, the status is 0 and the URL field holds the reason in words |
 
 The first argument is the operation, the second the request. Other operations give
 InvalidArgument. The client follows `/etc/proxy.conf` ([Networking](networking.md)).

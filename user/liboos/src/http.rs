@@ -79,6 +79,11 @@ pub struct HttpReply {
 /// Fetch a URL (HTTP or HTTPS) with the kernel's network and TLS stack and
 /// return status, content type, final URL and body. At most 1 MiB of body.
 pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, i64> {
+    http_fetch_why(url, max_bytes).map_err(|e| e.0)
+}
+
+/// Like [`http_fetch`]; an error also says in words what went wrong (may be empty).
+pub fn http_fetch_why(url: &str, max_bytes: usize) -> Result<HttpReply, (i64, String)> {
     let max_bytes = max_bytes.min(1024 * 1024);
     let mut buf = alloc::vec![0u8; max_bytes.max(1)];
     let mut info = WireHttpInfo { status: 0, truncated: 0, ctype_len: 0, url_len: 0, ctype: [0; 64], url: [0; 512] };
@@ -90,12 +95,12 @@ pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, i64> {
         info_ptr: &mut info as *mut _ as u64,
     };
     let r = unsafe { sys::syscall2(nr::HTTP, OP_HTTP_FETCH, &req as *const _ as u64) };
+    let ul = (info.url_len as usize).min(512);
     if r < 0 {
-        return Err(r);
+        return Err((r, String::from_utf8_lossy(&info.url[..ul]).into_owned()));
     }
     buf.truncate(r as usize);
     let cl = (info.ctype_len as usize).min(64);
-    let ul = (info.url_len as usize).min(512);
     Ok(HttpReply {
         status: info.status as u16,
         content_type: String::from_utf8_lossy(&info.ctype[..cl]).into_owned(),

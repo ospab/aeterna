@@ -691,7 +691,8 @@ pub fn getrandom(buf: &mut [u8]) -> Result<(), i64>;   // NOT_SUPPORTED without 
 ## HTTP (`http`)
 
 `http::http_get(url, max_bytes)` and `http::http_fetch(url, max_bytes)` fetch HTTP and HTTPS
-with the kernel's client (system call 280; limits 512 KiB and 1 MiB). It uses the system proxy
+with the kernel's client (system call 280; limits 512 KiB and 1 MiB). `http::http_fetch_why` also
+gives the reason of an error in words. It uses the system proxy
 of `/etc/proxy.conf` if there is one.
 
 ## Raw system calls (`sys`)

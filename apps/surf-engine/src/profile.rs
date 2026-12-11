@@ -38,10 +38,22 @@ pub fn find_blocked_domain(host: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    /// Like the desktop.
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub fn code(self) -> &'static str { match self { Theme::System => "system", Theme::Light => "light", Theme::Dark => "dark" } }
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub lang: Lang,
-    pub dark: bool,
+    pub theme: Theme,
     pub accent: String,
     pub engine: String,
     pub homepage: String,
@@ -56,7 +68,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            lang: Lang::En, dark: true, accent: String::from("#0060df"), engine: String::from("google"),
+            lang: Lang::En, theme: Theme::System, accent: String::from("#0060df"), engine: String::from("duckduckgo"), // has a version without scripts
             homepage: String::from("surf://welcome"), block_trackers: true, save_history: true, restore_session: true,
             load_images: true, zoom: Vec::new(),
         }
@@ -79,7 +91,7 @@ impl Settings {
         let b = v == "1" || v == "on";
         match key {
             "lang" => self.lang = Lang::from_code(v),
-            "theme" => self.dark = v != "light",
+            "theme" => self.theme = match v { "light" => Theme::Light, "dark" => Theme::Dark, _ => Theme::System },
             "accent" => if v.len() == 7 && v.starts_with('#') { self.accent = String::from(v) },
             "engine" => if SEARCH_ENGINES.iter().any(|e| e.0 == v) { self.engine = String::from(v) },
             "homepage" => self.homepage = String::from(v),
@@ -97,7 +109,7 @@ impl Settings {
         let f = |b: bool| if b { "1" } else { "0" };
         let mut s = format!(
             "lang={}\ntheme={}\naccent={}\nengine={}\nhomepage={}\nblock={}\nhistory={}\nrestore={}\nimages={}\n",
-            self.lang.code(), if self.dark { "dark" } else { "light" }, self.accent, self.engine, self.homepage,
+            self.lang.code(), self.theme.code(), self.accent, self.engine, self.homepage,
             f(self.block_trackers), f(self.save_history), f(self.restore_session), f(self.load_images)
         );
         for (h, p) in &self.zoom { s.push_str(&format!("zoom.{}={}\n", h, p)); }
@@ -134,9 +146,35 @@ pub struct Profile {
     pub bookmarks: Vec<Bookmark>,
     pub blocked: Vec<(String, u32)>,
     pub dirty: bool,
+    /// The desktop is dark now (`Theme::System` follows it).
+    pub system_dark: bool,
 }
 
 const HISTORY_MAX: usize = 500;
+
+/// On the start page while there is no history: sites that work without scripts.
+const SUGGESTED: &[(&str, &str)] = &[
+    ("Wikipedia", "https://en.wikipedia.org/wiki/Main_Page"),
+    ("Hacker News", "https://news.ycombinator.com/"),
+    ("OSDev Wiki", "https://wiki.osdev.org/Main_Page"),
+    ("Lobsters", "https://lobste.rs/"),
+];
+
+/// Shortcuts of the desktop version, and what they do (text keys).
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+L", "go_address"), ("Ctrl+T", "new_tab"), ("Ctrl+Shift+P", "private_tab"), ("Ctrl+W", "close_tab"), ("Ctrl+Tab", "next_tab"),
+    ("Alt+\u{2190}", "back"), ("Alt+\u{2192}", "forward"), ("F5", "reload"), ("Esc", "stop"),
+    ("Ctrl+D", "add_bookmark"), ("Ctrl+H", "history"), ("Ctrl+F", "find"), ("Ctrl+Alt+R", "reader"), ("Ctrl+U", "source"),
+    ("Ctrl++", "zoom_in"), ("Ctrl+-", "zoom_out"), ("Ctrl+0", "zoom_reset"),
+];
+
+struct Colors {
+    bg: &'static str,
+    card: &'static str,
+    text: &'static str,
+    muted: &'static str,
+    border: &'static str,
+}
 
 impl Profile {
     pub fn new() -> Profile { Profile::default() }
@@ -233,115 +271,161 @@ impl Profile {
 
     // --- pages -----------------------------------------------------------------------------
 
-    fn colors(&self) -> (&'static str, &'static str, &'static str, &'static str) {
-        // page bg, text, muted, card bg
-        if self.settings.dark { ("#1a1a20", "#fbfbfe", "#a4a4b2", "#24242d") } else { ("#f9f9fb", "#15141a", "#5b5b66", "#ffffff") }
+    pub fn dark(&self) -> bool {
+        match self.settings.theme { Theme::System => self.system_dark, t => t == Theme::Dark }
     }
 
+    /// The colours of the PyQt surf.
+    fn colors(&self) -> Colors {
+        if self.dark() { Colors { bg: "#1c1b22", card: "#2b2a33", text: "#fbfbfe", muted: "#a4a4b2", border: "#3d3c4a" } }
+        else { Colors { bg: "#f9f9fb", card: "#ffffff", text: "#15141a", muted: "#5b5b66", border: "#e0e0e6" } }
+    }
+
+    /// The accent as a text colour: paler on a dark page.
+    fn accent_text(&self) -> String {
+        let v = u32::from_str_radix(self.settings.accent.trim_start_matches('#'), 16).unwrap_or(0x0060DF);
+        if !self.dark() { return format!("#{:06x}", v); }
+        let f = |sh: u32| { let c = v >> sh & 255; c + (255 - c) * 45 / 100 };
+        format!("#{:02x}{:02x}{:02x}", f(16), f(8), f(0))
+    }
+
+    /// Start of an internal page: title, style and an open column.
     fn head(&self, title: &str) -> String {
-        let (bg, fg, _, _) = self.colors();
-        format!("<title>{}</title><body style=\"background:{};color:{}\">", esc(title), bg, fg)
+        let c = self.colors();
+        format!("<title>{}</title><style>
+            body{{background:{bg};color:{text}}}
+            .wrap{{max-width:860px;margin:0 auto}}
+            .card{{background:{card};border:1px solid {border};border-radius:10px;padding:14px 18px;margin:0 0 12px 0}}
+            .grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}}
+            .pair{{display:grid;grid-template-columns:260px 1fr;gap:10px;padding:4px 0}}
+            .entry{{display:grid;grid-template-columns:1fr 90px;gap:10px;padding:4px 0}}
+            .tile{{display:block;background:{card};border:1px solid {border};border-radius:10px;padding:14px;color:{text};text-decoration:none}}
+            .letter{{font-size:22px;font-weight:bold;color:{acc}}}
+            .name{{font-weight:bold}}
+            .muted{{color:{muted};font-size:14px}}
+            .link{{color:{acc};text-decoration:none}}
+            .opt{{color:{acc};text-decoration:none;padding:0 14px 0 0}}
+            .cur{{color:{text};font-weight:bold;padding:0 14px 0 0}}
+            .off{{color:{muted};text-decoration:none}}
+            </style><body><div class=wrap>", esc(title), bg = c.bg, text = c.text, card = c.card, border = c.border, muted = c.muted, acc = self.accent_text())
     }
 
-    fn nav_links(&self) -> String {
-        let a = &self.settings.accent;
-        let mut s = String::from("<p>");
+    /// Head, links to the other internal pages and the title.
+    fn sheet(&self, host: &str) -> String {
+        let mut s = self.head(self.t(host));
+        s.push_str("<p>");
         for (u, k) in [("welcome", "home"), ("history", "history"), ("bookmarks", "bookmarks"), ("protection", "protection"), ("settings", "settings"), ("help", "help"), ("about", "about")] {
-            s.push_str(&format!("<a href=\"surf://{}\" style=\"color:{};padding:0 10px 0 0\">{}</a> ", u, a, self.t(k)));
+            if u == host { s.push_str(&format!("<span class=cur>{}</span> ", self.t(k))); }
+            else { s.push_str(&format!("<a class=opt href=\"surf://{}\">{}</a> ", u, self.t(k))); }
         }
-        s.push_str("</p><hr>");
+        s.push_str(&format!("</p><h2>{}</h2>", self.t(host)));
         s
+    }
+
+    fn entry(&self, url: &str, title: &str, note: &str, remove: &str) -> String {
+        let label = if title.is_empty() { url } else { title };
+        format!("<div class=entry><div><a class=link href=\"{}\">{}</a><br><span class=muted>{}{}</span></div><div><a class=off href=\"surf://do/{}\">{}</a></div></div>",
+            esc(url), esc(&short(label, 80)), esc(&host_of(url)), note, remove, self.t("remove"))
+    }
+
+    fn tiles(&self, h: &mut String, title: &str, sites: &[(String, String)]) {
+        if sites.is_empty() { return; }
+        h.push_str(&format!("<p class=muted>{}</p><div class=grid>", self.t(title)));
+        for (name, url) in sites {
+            let host = host_of(url);
+            let name = if name.is_empty() { &host } else { name };
+            let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+            h.push_str(&format!("<a class=tile href=\"{}\"><div class=letter>{}</div><div class=name>{}</div><div class=muted>{}</div></a>",
+                esc(url), esc(&letter), esc(&short(name, 20)), esc(&short(host.trim_start_matches("www."), 24))));
+        }
+        h.push_str("</div>");
+    }
+
+    /// In place of a page that did not load. `surf://do/retry` is for the front end.
+    pub fn error_page(&self, url: &str, why: &str) -> String {
+        let mut h = self.head(self.t("err_title"));
+        h.push_str(&format!("<h2>{}</h2><div class=card><p class=name>{}</p><p>{} {}</p></div><p><a class=link href=\"surf://do/retry\">{}</a></p>",
+            self.t("err_title"), esc(&short(url, 100)), self.t("err_note"), esc(why), self.t("try_again")));
+        h
+    }
+
+    /// In place of a page that is empty without its scripts. `surf://do/show` is for the front end.
+    pub fn script_page(&self, title: &str, url: &str) -> String {
+        let mut h = self.head(title);
+        h.push_str(&format!("<h2>{}</h2><div class=card><p class=name>{}</p><p>{}</p></div><p><a class=link href=\"surf://do/show\">{}</a></p>",
+            self.t("js_title"), esc(&short(url, 100)), self.t("js_note"), self.t("show_anyway")));
+        h
     }
 
     /// HTML of `surf://<host>`; `None` for an unknown page.
     pub fn page(&self, host: &str) -> Option<String> {
-        let (_, _, muted, card) = self.colors();
-        let acc = &self.settings.accent;
         let t = |k| self.t(k);
         let mut h;
         match host {
             "welcome" | "newtab" => {
-                h = self.head("surf");
-                h.push_str(&format!("<h1 style=\"text-align:center;color:{}\">surf</h1><p style=\"text-align:center;color:{}\">{}</p>", acc, muted, t("welcome_sub")));
+                h = self.head(t("new_tab"));
+                h.push_str(&format!("<div style=\"text-align:center\"><div style=\"font-size:54px;font-weight:bold;padding:24px 0 0 0\">surf</div><p class=muted>{}</p>", t("welcome_sub")));
                 let engine = self.settings.search_url();
                 let (base, q) = engine.split_once('?').unwrap_or((engine, "q=%s"));
                 let name = q.split('=').next().unwrap_or("q");
-                h.push_str(&format!("<form action=\"{}\" style=\"text-align:center\"><input type=\"search\" name=\"{}\" size=\"44\" placeholder=\"{}\"> <input type=\"submit\" value=\"{}\"></form>", esc(base), esc(name), t("address"), t("search")));
-                h.push_str(&format!("<h3 style=\"text-align:center;color:{}\">{}</h3><div style=\"text-align:center\">", muted, t("top_sites")));
-                let top = self.top_sites(8);
-                if top.is_empty() { h.push_str(&format!("<p style=\"color:{}\">{}</p>", muted, t("no_sites"))); }
-                for e in top {
-                    let label = if e.title.is_empty() { host_of(&e.url) } else { e.title.clone() };
-                    h.push_str(&format!("<a href=\"{}\" style=\"display:inline-block;background:{};padding:14px 18px;margin:6px;color:{}\">{}</a> ", esc(&e.url), card, acc, esc(&short(&label, 24))));
+                h.push_str(&format!("<form action=\"{}\"><input type=\"search\" name=\"{}\" size=\"44\" placeholder=\"{}\"> <input type=\"submit\" value=\"{}\"></form></div>", esc(base), esc(name), t("search"), t("search")));
+                let top: Vec<_> = self.top_sites(8).into_iter().map(|e| (e.title.clone(), e.url.clone())).collect();
+                let marks: Vec<_> = self.bookmarks.iter().filter(|b| !top.iter().any(|t| t.1 == b.url)).take(8).map(|b| (b.title.clone(), b.url.clone())).collect();
+                if top.is_empty() && marks.is_empty() {
+                    self.tiles(&mut h, "suggested", &SUGGESTED.iter().map(|s| (String::from(s.0), String::from(s.1))).collect::<Vec<_>>());
                 }
-                h.push_str("</div>");
-                h.push_str(&self.nav_links());
+                self.tiles(&mut h, "top_sites", &top);
+                self.tiles(&mut h, "bookmarks", &marks);
             }
             "history" => {
-                h = self.head(t("history"));
-                h.push_str(&self.nav_links());
-                h.push_str(&format!("<h2>{}</h2><p><a href=\"surf://do/history-clear\" style=\"color:{}\">{}</a></p>", t("history"), acc, t("clear_history")));
-                if self.history.is_empty() { h.push_str(&format!("<p style=\"color:{}\">{}</p>", muted, t("no_history"))); }
+                h = self.sheet("history");
+                if self.history.is_empty() { h.push_str(&format!("<p class=muted>{}</p>", t("no_history"))); return Some(h); }
+                h.push_str(&format!("<p><a class=link href=\"surf://do/history-clear\">{}</a></p><div class=card>", t("clear_history")));
                 for (i, e) in self.history.iter().enumerate().rev().take(200) {
-                    let label = if e.title.is_empty() { e.url.clone() } else { e.title.clone() };
-                    h.push_str(&format!("<p><a href=\"{}\" style=\"color:{}\">{}</a> <span style=\"color:{}\">{} - {} {}</span> <a href=\"surf://do/history-del/{}\" style=\"color:{}\">[{}]</a></p>",
-                        esc(&e.url), acc, esc(&short(&label, 70)), muted, esc(&host_of(&e.url)), e.count, t("visits"), i, muted, t("remove")));
+                    h.push_str(&self.entry(&e.url, &e.title, &format!(" \u{00B7} {} {}", e.count, t("visits")), &format!("history-del/{}", i)));
                 }
+                h.push_str("</div>");
             }
             "bookmarks" => {
-                h = self.head(t("bookmarks"));
-                h.push_str(&self.nav_links());
-                h.push_str(&format!("<h2>{}</h2>", t("bookmarks")));
-                if self.bookmarks.is_empty() { h.push_str(&format!("<p style=\"color:{}\">{}</p>", muted, t("no_bookmarks"))); }
-                for (i, b) in self.bookmarks.iter().enumerate() {
-                    h.push_str(&format!("<p><a href=\"{}\" style=\"color:{}\">{}</a> <span style=\"color:{}\">{}</span> <a href=\"surf://do/bookmark-del/{}\" style=\"color:{}\">[{}]</a></p>",
-                        esc(&b.url), acc, esc(&short(&b.title, 70)), muted, esc(&host_of(&b.url)), i, muted, t("remove")));
-                }
+                h = self.sheet("bookmarks");
+                if self.bookmarks.is_empty() { h.push_str(&format!("<p class=muted>{}</p>", t("no_bookmarks"))); return Some(h); }
+                h.push_str("<div class=card>");
+                for (i, b) in self.bookmarks.iter().enumerate() { h.push_str(&self.entry(&b.url, &b.title, "", &format!("bookmark-del/{}", i))); }
+                h.push_str("</div>");
             }
             "settings" => {
-                h = self.head(t("settings"));
-                h.push_str(&self.nav_links());
-                h.push_str(&format!("<h2>{}</h2>", t("settings")));
+                h = self.sheet("settings");
                 let s = &self.settings;
                 let opt = |name: &str, key: &str, val: &str, cur: bool| -> String {
-                    if cur { format!("<b style=\"color:{}\">[{}]</b> ", acc, name) } else { format!("<a href=\"surf://do/set/{}/{}\" style=\"color:{}\">{}</a> ", key, val, acc, name) }
+                    if cur { format!("<span class=cur>{}</span> ", name) } else { format!("<a class=opt href=\"surf://do/set/{}/{}\">{}</a> ", key, val, name) }
                 };
-                h.push_str(&format!("<p>{}: ", t("language")));
-                h.push_str(&opt("Русский", "lang", "ru", s.lang == Lang::Ru));
-                h.push_str(&opt("English", "lang", "en", s.lang == Lang::En));
-                h.push_str(&format!("</p><p>{}: ", t("theme")));
-                h.push_str(&opt(t("dark"), "theme", "dark", s.dark));
-                h.push_str(&opt(t("light"), "theme", "light", !s.dark));
-                h.push_str(&format!("</p><p>{}: ", t("accent")));
-                for (hex, name) in ACCENTS { h.push_str(&opt(name, "accent", &hex.replace('#', "%23"), s.accent == *hex)); }
-                h.push_str(&format!("</p><p>{}: ", t("search_engine")));
-                for (id, name, _) in SEARCH_ENGINES { h.push_str(&opt(name, "engine", id, s.engine == *id)); }
+                let mut row = |label: &str, options: String| h.push_str(&format!("<div class=pair><div>{}</div><div>{}</div></div>", self.t(label), options));
+                row("language", opt("Русский", "lang", "ru", s.lang == Lang::Ru) + &opt("English", "lang", "en", s.lang == Lang::En));
+                row("theme", [("as_system", Theme::System), ("light", Theme::Light), ("dark", Theme::Dark)].iter().map(|&(k, v)| opt(t(k), "theme", v.code(), s.theme == v)).collect());
+                row("accent", ACCENTS.iter().map(|(hex, name)| opt(name, "accent", &hex.replace('#', "%23"), s.accent == *hex)).collect());
+                row("search_engine", SEARCH_ENGINES.iter().map(|(id, name, _)| opt(name, "engine", id, s.engine == *id)).collect());
                 for (label, key, cur) in [("save_history", "history", s.save_history), ("restore_session", "restore", s.restore_session), ("block_trackers", "block", s.block_trackers), ("load_images", "images", s.load_images)] {
-                    h.push_str(&format!("</p><p>{}: ", t(label)));
-                    h.push_str(&opt(t("on"), key, "1", cur));
-                    h.push_str(&opt(t("off"), key, "0", !cur));
+                    row(label, opt(t("on"), key, "1", cur) + &opt(t("off"), key, "0", !cur));
                 }
-                h.push_str(&format!("</p><p>{}: {}</p>", t("homepage"), esc(&s.homepage)));
+                row("homepage", esc(&s.homepage));
             }
             "protection" => {
-                h = self.head(t("protection"));
-                h.push_str(&self.nav_links());
-                h.push_str(&format!("<h2>{}</h2><p>{}</p><p>{}: <b>{}</b> ({})</p>", t("protection"), t("prot_note"), t("block_trackers"),
-                    if self.settings.block_trackers { t("on") } else { t("off") }, BLOCKED_DOMAINS.len()));
-                h.push_str(&format!("<p>{}: <b>{}</b></p>", t("blocked_total"), self.blocked_total()));
-                if self.blocked.is_empty() { h.push_str(&format!("<p style=\"color:{}\">{}</p>", muted, t("blocked_none"))); }
-                for (d, n) in &self.blocked { h.push_str(&format!("<p>{} - {}</p>", esc(d), n)); }
-                h.push_str(&format!("<h3>{}</h3><p style=\"color:{}\">{}</p>", t("blocked_list"), muted, BLOCKED_DOMAINS.join(", ")));
+                h = self.sheet("protection");
+                h.push_str(&format!("<div class=card><p>{}</p><p>{}: <b>{}</b></p><p>{}: <b>{}</b></p>", t("prot_note"), t("block_trackers"),
+                    if self.settings.block_trackers { t("on") } else { t("off") }, t("blocked_total"), self.blocked_total()));
+                if self.blocked.is_empty() { h.push_str(&format!("<p class=muted>{}</p>", t("blocked_none"))); }
+                for (d, n) in &self.blocked { h.push_str(&format!("<p>{}: {}</p>", esc(d), n)); }
+                h.push_str(&format!("</div><h3>{} ({})</h3><p class=muted>{}</p>", t("blocked_list"), BLOCKED_DOMAINS.len(), BLOCKED_DOMAINS.join(", ")));
             }
             "help" => {
-                h = self.head(t("help"));
-                h.push_str(&self.nav_links());
-                h.push_str(&format!("<h2>{}</h2><p>{}</p>", t("help"), t("help_text")));
+                h = self.sheet("help");
+                h.push_str(&format!("<p>{}</p><div class=card>", t("help_text")));
+                for (keys, what) in SHORTCUTS { h.push_str(&format!("<div class=pair><div class=name>{}</div><div>{}</div></div>", keys, t(what))); }
+                h.push_str("</div>");
             }
             "about" => {
-                h = self.head("surf");
-                h.push_str(&self.nav_links());
-                h.push_str(&format!("<h2>surf {}</h2><p>{}</p>", env!("CARGO_PKG_VERSION"), t("about_text")));
+                h = self.sheet("about");
+                h.push_str(&format!("<div class=card><p class=name>surf {}</p><p>{}</p><p class=muted>ospab foundation</p></div>", env!("CARGO_PKG_VERSION"), t("about_text")));
             }
             _ => return None,
         }
@@ -387,6 +471,18 @@ mod tests {
         assert_eq!(s.zoom_for("example.org"), 150);
         assert_eq!(s.engine, "bing");
         assert!(!p.apply("nonsense"));
+    }
+
+    #[test]
+    fn theme_follows_the_system_until_chosen() {
+        let mut p = Profile::new();
+        p.system_dark = true;
+        assert!(p.dark() && p.page("settings").unwrap().contains("background:#1c1b22"));
+        assert!(p.apply("/set/theme/light"));
+        assert!(!p.dark() && p.page("settings").unwrap().contains("background:#f9f9fb"));
+        assert_eq!(Settings::from_text(&p.settings.to_text()).theme, Theme::Light);
+        assert!(p.error_page("http://a/<b>", "x").contains("a/&lt;b&gt;"));
+        for (_, k) in SHORTCUTS { assert_ne!(p.t(k), "?", "{}", k); }
     }
 
     #[test]

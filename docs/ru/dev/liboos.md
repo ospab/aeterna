@@ -708,7 +708,8 @@ pub fn getrandom(buf: &mut [u8]) -> Result<(), i64>;   // NOT_SUPPORTED без R
 ## HTTP (`http`)
 
 `http::http_get(url, max_bytes)` и `http::http_fetch(url, max_bytes)` загружают HTTP и HTTPS
-клиентом ядра (системный вызов 280; пределы 512 КиБ и 1 МиБ). Если в `/etc/proxy.conf` задан
+клиентом ядра (системный вызов 280; пределы 512 КиБ и 1 МиБ). `http::http_fetch_why` при ошибке
+отдаёт ещё и причину словами. Если в `/etc/proxy.conf` задан
 системный прокси, загрузка идёт через него.
 
 ## Сырые системные вызовы (`sys`)

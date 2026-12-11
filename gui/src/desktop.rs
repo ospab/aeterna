@@ -1143,7 +1143,15 @@ impl Desktop {
         let (px, py) = (self.cursor.x, self.cursor.y);
         if button == MouseButton::Left { self.left_down = false; }
         match self.grab.take() {
-            Some(Grab::Pan { .. }) => self.set_cursor_shape(CursorShape::Arrow),
+            Some(Grab::Pan { px: x0, py: y0, .. }) => {
+                self.set_cursor_shape(CursorShape::Arrow);
+                // The middle button moves the desk; without a movement it is a click in the window.
+                if button != MouseButton::Middle || self.overview() || (px - x0).abs() > 3 || (py - y0).abs() > 3 { return; }
+                if let Some(i) = self.window_at(px, py) {
+                    self.send(i, Event::PointerDown { x: px, y: py, button }, bus);
+                    self.send(i, Event::PointerUp { x: px, y: py, button }, bus);
+                }
+            }
             Some(Grab::Move { id, moving: true, .. }) => if let Some(r) = self.window(id).map(|w| w.rect) {
                 let snap = |v: i32| (v + CELL / 4).div_euclid(CELL / 2) * (CELL / 2);
                 let to = self.nearest_free(Rect::new(snap(r.x), snap(r.y), r.w, r.h), id);

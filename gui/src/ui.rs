@@ -146,12 +146,31 @@ impl Span {
     pub fn new(text: &str, color: Color) -> Span { Span { text: text.into(), color, bg: None } }
 }
 
+/// One tab of a [`Widget::TabStrip`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StripTab {
+    pub label: String,
+    /// Shows a lock (private tab).
+    pub private: bool,
+    /// Shows a dot (loading).
+    pub busy: bool,
+}
+
+/// Where the pointer is in a tab strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripPart {
+    Tab(usize),
+    Close(usize),
+    New,
+}
+
 pub enum Widget {
     Container { axis: Axis, style: BoxStyle, scroll: i32 },
     Label { text: String, role: TextRole, color: Option<Color>, wrap: bool, center: bool },
     Button { label: String, kind: ButtonKind, icon: Option<Icon> },
     IconButton { icon: Icon },
-    TextField { text: String, placeholder: String, caret: usize, anchor: usize, scroll: i32 },
+    /// `bare`: without a box of its own; the container around it is the box and shows the focus.
+    TextField { text: String, placeholder: String, caret: usize, anchor: usize, scroll: i32, bare: bool },
     Checkbox { label: String, checked: bool },
     Toggle { on: bool, pos: f32, anim_from: f32, anim_start: u64, animating: bool },
     List { columns: Vec<Column>, header: bool, items: Vec<ListItem>, selected: Option<usize>, scroll: i32, row_h: i32 },
@@ -165,6 +184,9 @@ pub enum Widget {
     Slider { value: u16 },
     /// Segmented tab bar; selecting a tab emits `Action::Selected`.
     Tabs { labels: Vec<String>, selected: usize },
+    /// Tabs of documents in the title strip of a window (`WindowSpec::strip`): `Action::Selected`,
+    /// `Action::Closed` and, for the plus, `Action::Clicked`. The free part moves the window.
+    TabStrip { tabs: Vec<StripTab>, selected: usize, hover: Option<StripPart> },
     Progress { value: f32 },
     /// Scrollable display list built by the application (web page, document).
     /// A click on a hit region emits `Action::Activated(node, hit.id)`.
@@ -197,6 +219,8 @@ pub enum Action {
     Selected(NodeId, usize),
     Activated(NodeId, usize),
     MenuChosen(NodeId, usize),
+    /// The cross of a tab in a tab strip, or a middle click on the tab.
+    Closed(NodeId, usize),
     /// Slider moved (0..=1000).
     ValueChanged(NodeId, u16),
 }
@@ -218,6 +242,8 @@ pub struct Ui {
     hover: Option<NodeId>,
     hover_row: Option<(NodeId, usize)>,
     pressed: Option<NodeId>,
+    /// What was pressed in a tab strip.
+    strip_down: Option<StripPart>,
     focus: Option<NodeId>,
     drag: Drag,
     damage: Damage,
@@ -234,6 +260,8 @@ pub struct Ui {
 }
 
 const FOCUS_OUTSET: i32 = 4;
+const STRIP_TAB_MIN: i32 = 44;
+const STRIP_TAB_MAX: i32 = 210;
 
 impl Ui {
     pub fn new(axis: Axis, bg: Color) -> Ui {
@@ -244,7 +272,7 @@ impl Ui {
         };
         Ui {
             nodes: vec![root], root: 0, rect: Rect::default(), bg,
-            hover: None, hover_row: None, pressed: None, focus: None, drag: Drag::None,
+            hover: None, hover_row: None, pressed: None, strip_down: None, focus: None, drag: Drag::None,
             damage: Damage::new(), actions: Vec::new(), needs_layout: true,
             now: 0, caret_epoch: 0, caret_on: true, menu: None, shadows: ShadowCache::new(),
             active: true, last_click: (usize::MAX, 0, 0),
@@ -316,7 +344,30 @@ impl Ui {
     pub fn icon_button(&mut self, parent: NodeId, icon: Icon) -> NodeId { self.add(parent, Widget::IconButton { icon }) }
     pub fn text_field(&mut self, parent: NodeId, text: &str, placeholder: &str) -> NodeId {
         let n = text.chars().count();
-        self.add(parent, Widget::TextField { text: text.into(), placeholder: placeholder.into(), caret: n, anchor: n, scroll: 0 })
+        self.add(parent, Widget::TextField { text: text.into(), placeholder: placeholder.into(), caret: n, anchor: n, scroll: 0, bare: false })
+    }
+    /// A text field without a box, for a container that looks like the field and holds more.
+    pub fn bare_field(&mut self, parent: NodeId, text: &str, placeholder: &str) -> NodeId {
+        let id = self.text_field(parent, text, placeholder);
+        if let Widget::TextField { bare, .. } = &mut self.nodes[id].widget { *bare = true; }
+        id
+    }
+    /// Another picture on an icon button or icon.
+    pub fn set_icon(&mut self, id: NodeId, i: Icon) {
+        if let Widget::IconButton { icon } | Widget::Icon { icon, .. } = &mut self.nodes[id].widget {
+            if *icon != i { *icon = i; self.invalidate(id); }
+        }
+    }
+    pub fn tab_strip(&mut self, parent: NodeId) -> NodeId {
+        self.add(parent, Widget::TabStrip { tabs: Vec::new(), selected: 0, hover: None })
+    }
+    pub fn set_strip(&mut self, id: NodeId, new: Vec<StripTab>, sel: usize) {
+        if let Widget::TabStrip { tabs, selected, .. } = &mut self.nodes[id].widget {
+            if *tabs == new && *selected == sel { return; }
+            *tabs = new;
+            *selected = sel;
+            self.invalidate(id);
+        }
     }
     pub fn checkbox(&mut self, parent: NodeId, label: &str, checked: bool) -> NodeId {
         self.add(parent, Widget::Checkbox { label: label.into(), checked })
@@ -612,7 +663,9 @@ impl Ui {
 
     /// Mark a node for repaint.
     pub fn invalidate(&mut self, id: NodeId) {
-        let b = self.nodes[id].bounds.outset(FOCUS_OUTSET);
+        // The box of a bare field is its container.
+        let shown = match self.nodes[id].widget { Widget::TextField { bare: true, .. } => self.nodes[id].parent.unwrap_or(id), _ => id };
+        let b = self.nodes[shown].bounds.outset(FOCUS_OUTSET);
         self.damage.add(b);
     }
 
@@ -749,6 +802,7 @@ impl Ui {
                 let w: i32 = labels.iter().map(|l| text.measure(st.font, st.size, l) + 28).sum();
                 Size::new(w + 4, m.control_h)
             }
+            Widget::TabStrip { .. } => Size::new(240, m.control_h),
             Widget::Progress { .. } => Size::new(120, 6),
             Widget::Page { .. } => Size::new(320, 200),
         };
@@ -878,7 +932,58 @@ impl Ui {
     // ── Hit testing ──────────────────────────────────────────────────────
 
     fn interactive(w: &Widget) -> bool {
-        matches!(w, Widget::Button { .. } | Widget::IconButton { .. } | Widget::TextField { .. } | Widget::Checkbox { .. } | Widget::Toggle { .. } | Widget::List { .. } | Widget::Editor { .. } | Widget::Slider { .. } | Widget::Tabs { .. } | Widget::Page { .. })
+        matches!(w, Widget::Button { .. } | Widget::IconButton { .. } | Widget::TextField { .. } | Widget::Checkbox { .. } | Widget::Toggle { .. } | Widget::List { .. } | Widget::Editor { .. } | Widget::Slider { .. } | Widget::Tabs { .. } | Widget::TabStrip { .. } | Widget::Page { .. })
+    }
+
+    /// Pixels for the tabs: without the plus, a piece to move the window by, and the window controls.
+    fn strip_room(b: Rect) -> i32 { (b.w - 6 - 32 - 40 - crate::window::BTN_W * 2).max(STRIP_TAB_MIN) }
+
+    /// First tab shown and the width of one tab.
+    fn strip_sizes(b: Rect, n: usize, selected: usize) -> (usize, i32) {
+        let room = Self::strip_room(b);
+        let w = (room / n.max(1) as i32).clamp(STRIP_TAB_MIN, STRIP_TAB_MAX);
+        let fit = (room / w).max(1) as usize;
+        (if n > fit { (selected + 1).saturating_sub(fit) } else { 0 }, w)
+    }
+
+    fn strip_tab_rect(b: Rect, n: usize, selected: usize, i: usize) -> Option<Rect> {
+        let (first, w) = Self::strip_sizes(b, n, selected);
+        let room = Self::strip_room(b);
+        if i < first || (i - first) as i32 >= (room / w).max(1) { return None; }
+        Some(Rect::new(b.x + 6 + (i - first) as i32 * w, b.y + 4, w - 2, b.h - 4))
+    }
+
+    /// The cross of a tab; a narrow tab has it only when selected.
+    fn strip_cross(t: Rect, chosen: bool) -> Option<Rect> {
+        if t.w >= 76 || chosen { Some(Rect::new(t.right() - 22, t.y + (t.h - 18) / 2, 18, 18)) } else { None }
+    }
+
+    fn strip_plus(b: Rect, n: usize, selected: usize) -> Rect {
+        let last = (0..n).rev().find_map(|i| Self::strip_tab_rect(b, n, selected, i)).map_or(b.x + 4, |r| r.right());
+        Rect::new(last + 4, b.y + (b.h + 4 - 24) / 2, 26, 24)
+    }
+
+    /// The part of a tab strip under (x, y). None: the free part, or no tab strip.
+    pub fn strip_at(&self, id: NodeId, x: i32, y: i32) -> Option<StripPart> {
+        let Widget::TabStrip { tabs, selected, .. } = &self.nodes[id].widget else { return None };
+        let (b, n) = (self.nodes[id].bounds, tabs.len());
+        for i in 0..n {
+            let Some(t) = Self::strip_tab_rect(b, n, *selected, i) else { continue };
+            if Self::strip_cross(t, i == *selected).is_some_and(|c| c.contains(x, y)) { return Some(StripPart::Close(i)); }
+            if t.contains(x, y) { return Some(StripPart::Tab(i)); }
+        }
+        if Self::strip_plus(b, n, *selected).contains(x, y) { Some(StripPart::New) } else { None }
+    }
+
+    /// Does this point of the title strip belong to a widget? Elsewhere it moves the window.
+    pub fn takes_pointer(&self, x: i32, y: i32) -> bool {
+        self.hit_test(x, y).is_some_and(|id| !matches!(self.nodes[id].widget, Widget::TabStrip { .. }) || self.strip_at(id, x, y).is_some())
+    }
+
+    fn set_strip_hover(&mut self, id: NodeId, part: Option<StripPart>) {
+        if let Widget::TabStrip { hover, .. } = &mut self.nodes[id].widget {
+            if *hover != part { *hover = part; self.invalidate(id); }
+        }
     }
 
     fn hit(&self, id: NodeId, x: i32, y: i32) -> Option<NodeId> {
@@ -910,7 +1015,7 @@ impl Ui {
     fn focus_order(&self, id: NodeId, out: &mut Vec<NodeId>) {
         let n = &self.nodes[id];
         if !n.visible { return; }
-        if n.enabled && Self::interactive(&n.widget) { out.push(id); }
+        if n.enabled && Self::interactive(&n.widget) && !matches!(n.widget, Widget::TabStrip { .. }) { out.push(id); }
         for &c in &n.children { self.focus_order(c, out); }
     }
 
@@ -997,8 +1102,9 @@ impl Ui {
                     Drag::None => {}
                 }
                 let h = self.hit_test(x, y);
+                if let Some(id) = h { let part = self.strip_at(id, x, y); self.set_strip_hover(id, part); }
                 if h != self.hover {
-                    if let Some(o) = self.hover { self.invalidate(o); }
+                    if let Some(o) = self.hover { self.set_strip_hover(o, None); self.invalidate(o); }
                     if let Some(n) = h { self.invalidate(n); }
                     self.hover = h;
                 }
@@ -1022,12 +1128,21 @@ impl Ui {
                 h.is_some()
             }
             Event::PointerLeave => {
-                if let Some(o) = self.hover.take() { self.invalidate(o); }
+                if let Some(o) = self.hover.take() { self.set_strip_hover(o, None); self.invalidate(o); }
                 if let Some((l, _)) = self.hover_row.take() { self.invalidate(l); }
                 true
             }
             Event::PointerDown { x, y, button: MouseButton::Left } => {
                 let h = self.hit_test(x, y).filter(|&id| self.nodes[id].enabled);
+                if let Some(id) = h.filter(|&id| matches!(self.nodes[id].widget, Widget::TabStrip { .. })) {
+                    // The keyboard stays where it was.
+                    self.pressed = h;
+                    self.strip_down = self.strip_at(id, x, y);
+                    if let (Some(StripPart::Tab(i)), Widget::TabStrip { selected, .. }) = (self.strip_down, &self.nodes[id].widget) {
+                        if i != *selected { self.actions.push(Action::Selected(id, i)); }
+                    }
+                    return true;
+                }
                 self.set_focus(h);
                 self.pressed = h;
                 let id = match h { Some(id) => id, None => return false };
@@ -1086,11 +1201,27 @@ impl Ui {
                 }
                 true
             }
+            Event::PointerDown { x, y, button: MouseButton::Middle } => {
+                let Some(id) = self.hit_test(x, y) else { return false };
+                let Some(StripPart::Tab(i) | StripPart::Close(i)) = self.strip_at(id, x, y) else { return false };
+                self.actions.push(Action::Closed(id, i));
+                true
+            }
             Event::PointerUp { x, y, button: MouseButton::Left } => {
                 self.drag = Drag::None;
                 let p = self.pressed.take();
                 if let Some(id) = p {
                     self.invalidate(id);
+                    if let Some(part) = self.strip_down.take() {
+                        if self.strip_at(id, x, y) == Some(part) {
+                            match part {
+                                StripPart::Close(i) => self.actions.push(Action::Closed(id, i)),
+                                StripPart::New => self.actions.push(Action::Clicked(id)),
+                                StripPart::Tab(_) => {}
+                            }
+                        }
+                        return true;
+                    }
                     if self.hit_test(x, y) == Some(id) && self.nodes[id].enabled {
                         if matches!(self.nodes[id].widget, Widget::Page { .. }) {
                             let hit = self.page_hit_at(id, x, y);
@@ -1329,7 +1460,8 @@ impl Ui {
     }
 
     fn key(&mut self, key: Key, mods: crate::event::Modifiers, ch: Option<char>, text: &mut TextEngine, theme: &Theme) -> bool {
-        if key == Key::Tab {
+        // A page has fields of its own: the application goes through them first.
+        if key == Key::Tab && !self.focus.is_some_and(|f| matches!(self.nodes[f].widget, Widget::Page { .. })) {
             let mut order = Vec::new();
             self.focus_order(self.root, &mut order);
             if order.is_empty() { return false; }
@@ -1677,12 +1809,19 @@ impl Ui {
                 icons::draw(c, *icon, Rect::new(b.x + (b.w - 16) / 2, b.y + (b.h - 16) / 2, 16, 16), fg);
                 if focus { Self::focus_ring(c, b, r, theme); }
             }
-            Widget::TextField { text: s, placeholder, caret, anchor, scroll } => {
-                let r = theme.radius.md;
-                c.fill_round_rect(b, r, col.field);
-                let border = if focus { col.accent } else if hover && enabled { col.hairline_strong.mix(Color::WHITE, 40) } else { col.hairline_strong };
-                c.stroke_round_rect(b, r, 1, border);
-                if focus { c.stroke_round_rect(b.outset(2), r + 2, 2, col.accent_wash); }
+            Widget::TextField { text: s, placeholder, caret, anchor, scroll, bare } => {
+                if *bare {
+                    if let Some(Node { bounds, widget: Widget::Container { style, .. }, .. }) = n.parent.filter(|_| focus).map(|p| &self.nodes[p]) {
+                        c.stroke_round_rect(*bounds, style.radius, 1, col.accent);
+                        c.stroke_round_rect(bounds.outset(2), style.radius + 2, 2, col.accent_wash);
+                    }
+                } else {
+                    let r = theme.radius.md;
+                    c.fill_round_rect(b, r, col.field);
+                    let border = if focus { col.accent } else if hover && enabled { col.hairline_strong.mix(Color::WHITE, 40) } else { col.hairline_strong };
+                    c.stroke_round_rect(b, r, 1, border);
+                    if focus { c.stroke_round_rect(b.outset(2), r + 2, 2, col.accent_wash); }
+                }
                 let inner = self.field_inner(id);
                 let st = theme.text.body;
                 let lm = text.metrics(st.font, st.size);
@@ -1840,8 +1979,42 @@ impl Ui {
                 }
                 if focus { Self::focus_ring(c, b, theme.radius.md + 1, theme); }
             }
+            Widget::TabStrip { tabs, selected, hover } => {
+                // The title strip of the focused window is inverted.
+                let (bg, ink, dim) = if self.active { (col.text, col.bg1, col.bg1.with_alpha(190)) } else { (col.bg0, col.text, col.text_secondary) };
+                c.fill_rect(b, bg);
+                let st = theme.text.body;
+                let lm = text.metrics(st.font, st.size);
+                for (i, t) in tabs.iter().enumerate() {
+                    let sel = i == *selected;
+                    let Some(r) = Self::strip_tab_rect(b, tabs.len(), *selected, i) else { continue };
+                    let over = matches!(hover, Some(StripPart::Tab(h) | StripPart::Close(h)) if *h == i);
+                    if sel {
+                        c.fill_rect(r, col.bg1);
+                        c.fill_rect(Rect::new(r.x, r.y, r.w, 2), col.accent);
+                    } else if over {
+                        c.fill_rect(Rect::new(r.x, r.y, r.w, r.h - 2), ink.with_alpha(40));
+                    } else if i + 1 != *selected {
+                        c.fill_rect(Rect::new(r.right(), r.y + 8, 1, r.h - 16), ink.with_alpha(60));
+                    }
+                    let fg = if sel { col.text } else if over { ink } else { dim };
+                    let mut x = r.x + 10;
+                    if t.private { icons::draw(c, Icon::Lock, Rect::new(x, r.y + (r.h - 12) / 2, 12, 12), fg); x += 17; }
+                    if t.busy { c.fill_circle(x as f32 + 4.0, r.y as f32 + r.h as f32 / 2.0, 3.5, if sel { col.accent } else { fg }); x += 14; }
+                    let cross = Self::strip_cross(r, sel);
+                    let right = cross.map_or(r.right() - 6, |k| k.x - 2);
+                    if right > x { text.draw_ellipsis(c, x, r.y + (r.h - lm.height) / 2, right - x, st.font, st.size, fg, &t.label); }
+                    if let Some(k) = cross.filter(|_| sel || over) {
+                        if *hover == Some(StripPart::Close(i)) { c.fill_round_rect(k, theme.radius.md, fg.with_alpha(50)); }
+                        icons::draw(c, Icon::Close, Rect::new(k.x + 3, k.y + 3, 12, 12), fg);
+                    }
+                }
+                let plus = Self::strip_plus(b, tabs.len(), *selected);
+                if *hover == Some(StripPart::New) { c.fill_round_rect(plus, theme.radius.md, ink.with_alpha(40)); }
+                icons::draw(c, Icon::Plus, Rect::new(plus.x + 6, plus.y + 5, 14, 14), ink);
+            }
             Widget::Slider { value } => {
-                let tr = Rect::new(b.x + 8, b.y + b.h / 2 - 2, b.w - 16, 4);
+                let tr =Rect::new(b.x + 8, b.y + b.h / 2 - 2, b.w - 16, 4);
                 c.fill_round_rect(tr, 2, col.control_hover);
                 let kx = tr.x + tr.w * *value as i32 / 1000;
                 c.fill_round_rect(Rect::new(tr.x, tr.y, kx - tr.x + 2, 4), 2, if enabled { col.accent } else { col.text_disabled });
@@ -1987,5 +2160,34 @@ mod tests {
         }
         // The address field no longer takes the keys.
         assert_eq!(ui.focus, Some(page));
+    }
+
+    #[test]
+    fn tab_strip_parts() {
+        let mut text = TextEngine::new();
+        let mut ui = Ui::new(Axis::Column, Color::BLACK);
+        let root = ui.root;
+        let strip = ui.tab_strip(root);
+        ui.height(strip, Length::Px(34));
+        let field = ui.text_field(root, "", "");
+        let tabs = |n: usize| (0..n).map(|i| StripTab { label: alloc::format!("tab {}", i), ..StripTab::default() }).collect::<Vec<_>>();
+        ui.set_strip(strip, tabs(2), 0);
+        ui.layout(&mut text, &DAY, Rect::new(0, 0, 700, 300));
+        ui.set_focus(Some(field));
+        let mut click = |ui: &mut Ui, x: i32, button| {
+            ui.handle(&Event::PointerDown { x, y: 18, button }, &mut text, &DAY);
+            ui.handle(&Event::PointerUp { x, y: 18, button }, &mut text, &DAY);
+            ui.drain_actions()
+        };
+        assert_eq!(click(&mut ui, 240, MouseButton::Left), [Action::Selected(strip, 1)]);
+        assert_eq!(click(&mut ui, 240, MouseButton::Middle), [Action::Closed(strip, 1)]);
+        assert_eq!(click(&mut ui, 6 + 208 - 12, MouseButton::Left), [Action::Closed(strip, 0)]);
+        assert_eq!(click(&mut ui, 6 + 420 + 12, MouseButton::Left), [Action::Clicked(strip)]);
+        assert!(!ui.takes_pointer(600, 18), "the free part moves the window");
+        assert_eq!(ui.focus, Some(field), "tabs leave the keyboard where it is");
+        // More tabs than fit: the selected one is shown.
+        ui.set_strip(strip, tabs(60), 59);
+        assert!((0..700).any(|x| ui.strip_at(strip, x, 18) == Some(StripPart::Tab(59))));
+        assert!((0..700).any(|x| ui.strip_at(strip, x, 18) == Some(StripPart::New)));
     }
 }

@@ -37,7 +37,7 @@ There is no task bar, no tray and no minimise. What replaces them:
 | `Æ` + L | lock the screen |
 | `Æ` + T, F, E, W, P, M, S | Terminal, Files, Text Editor, Surf, Packages, System Monitor, Settings |
 | wheel on the desk | zoom (with `Æ`: anywhere) |
-| drag the desk | look around (middle button: anywhere) |
+| drag the desk | look around (middle button: anywhere; a middle click without a drag goes to the window) |
 | double click on the desk | open something at that place |
 | Ctrl + Alt + Backspace | end a desktop that hangs |
 

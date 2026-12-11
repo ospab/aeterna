@@ -264,7 +264,7 @@ maintainers (see [Contributing](../../../CONTRIBUTIONS.md)).
   The shell keeps only the low 8 bits of the status.
 - **Faults.** A bad pointer in a system call returns an error (-10), it does not kill you. A bad
   access in your own code (null pointer, stack overflow, writing read-only memory) is a page fault
-  and ends the process. The user stack is 64 KiB: do not put large arrays on it, use `Vec` or
+  and ends the process. The user stack is 1 MiB: do not put large arrays on it, use `Vec` or
   `Box`.
 - **Hangs.** Ctrl+C stops a program that is blocked in a call or in the shell's wait loop. A
   program that owns the screen or the raw keyboard is stopped at its next `key_event`,

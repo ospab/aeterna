@@ -9,14 +9,12 @@
 
 extern crate alloc;
 
-#[cfg(feature = "ring3")]
 mod gui;
 #[cfg(feature = "ring3")]
 pub mod net;
 #[cfg(feature = "ring3")]
 pub mod tui;
 
-#[cfg(feature = "ring3")]
 pub use gui::Surf;
 
 /// Where free text in the address bar goes (`%s` is the encoded query).

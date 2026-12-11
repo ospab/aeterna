@@ -24,7 +24,7 @@ const PAGE: u64 = physical::FRAME_SIZE;
 /// Highest address of the user stack (exclusive); the stack grows down from here.
 pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
 /// Size of the user stack mapped for a new program.
-const USER_STACK_PAGES: u64 = 16; // 64 KiB
+const USER_STACK_PAGES: u64 = 256; // 1 MiB
 /// Programs may not load below this (keeps the null page and low memory unmapped).
 const MIN_LOAD_ADDR: u64 = 0x0000_0000_0040_0000;
 /// Upper bound for program segments (the mmap area starts at 0x1000_0000_0000).

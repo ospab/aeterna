@@ -172,7 +172,7 @@ Differences from Unix that programs notice:
 - `clock()` counts from boot, not from the start of the program.
 - `getrandom` calls kernel call 353 (RDRAND). It fails with `ENOTSUP` on a CPU without RDRAND
   (QEMU needs `-cpu max`). There is no `/dev/urandom`.
-- The stack is 64 KiB (`getrlimit(RLIMIT_STACK)` says 60 KiB). Do not put big arrays on it.
+- The stack is 1 MiB (`getrlimit(RLIMIT_STACK)` says 1020 KiB) and does not grow. Do not put big arrays on it.
 - Files written to the RAM layer reach the disk with a delay; `fsync` does nothing.
 - Paths are at most 255 characters.
 

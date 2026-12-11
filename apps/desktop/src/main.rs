@@ -101,7 +101,8 @@ impl Platform for System {
     }
 
     fn run(&mut self, argv: &[&str]) -> Option<u32> { jobs().run(argv) }
-    fn poll(&mut self, job: u32) -> Option<(i32, String)> { jobs().poll(job) }
+    fn poll_bytes(&mut self, job: u32) -> Option<(i32, Vec<u8>)> { jobs().poll(job) }
+    fn forget(&mut self, job: u32) { jobs().drop_job(job) }
     fn uptime_ms(&mut self) -> u64 { screen::clock_ns() / 1_000_000 }
 }
 
@@ -355,6 +356,7 @@ impl Desk {
         let now = now_s();
         if let Some((_, out)) = self.date_job.and_then(|j| jobs().poll(j)) {
             self.date_job = None;
+            let out = String::from_utf8_lossy(&out);
             // "2026-12-09 14:28:03 ...  (NTP)"
             let hms = out.split_whitespace().nth(1).unwrap_or("");
             let mut p = hms.split(|c: char| !c.is_ascii_digit()).map(|v| v.parse::<u64>().ok());

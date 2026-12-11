@@ -307,7 +307,7 @@ There is no vertical sync and no flip. You wait yourself.
   about 12 MiB plus `w * h * 4` bytes, tries the native size and falls back to 1/2, 1/3, 1/4.
 - The VM needs the RAM for it. [drift](../drift.md) quotes about 32 MiB of heap for its 1080p
   default.
-- The stack is 64 KiB. Large arrays belong on the heap.
+- The stack is 1 MiB. Large arrays belong on the heap.
 
 ## Performance of a software renderer
 

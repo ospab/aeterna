@@ -63,6 +63,10 @@ that touches the rings or the TCP table raises the counter (`BusyGuard`, `poll_r
 receive ring while the counter is non-zero. Data that both a handler and a task read, such as
 the ARP and DNS caches and the UDP mailboxes, are behind `IrqSpinLock`.
 
+Sending never waits for ARP, so it may happen in the interrupt handler. A packet to a neighbour
+whose address is not known is held (16 packets, 3 seconds) and sent when the reply comes. An address
+older than 30 seconds stays in use while a new request is out.
+
 ## Scheduler
 
 `core/scheduler/mod.rs`. One run queue over a table of task control blocks (16 slots for the idle

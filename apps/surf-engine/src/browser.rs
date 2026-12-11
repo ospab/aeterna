@@ -23,6 +23,27 @@ pub struct Response {
     pub truncated: bool,
 }
 
+impl Response {
+    /// The line before the body when a response goes through a pipe (`surf --fetch`).
+    pub fn head_line(&self) -> String {
+        let one = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        format!("surf1\t{}\t{}\t{}\t{}\t{}\n", self.status, self.truncated as u8, self.body.len(), one(&self.content_type), one(&self.final_url))
+    }
+
+    /// The reverse: that line and the body after it.
+    pub fn from_pipe(mut data: Vec<u8>) -> Option<Response> {
+        let end = data.iter().position(|&b| b == b'\n')?;
+        let body = data.split_off(end + 1);
+        let line = core::str::from_utf8(&data[..end]).ok()?;
+        let mut p = line.split('\t');
+        if p.next()? != "surf1" { return None; }
+        let status = p.next()?.parse().ok()?;
+        let cut = p.next()? == "1";
+        let len: usize = p.next()?.parse().ok()?;
+        Some(Response { status, content_type: String::from(p.next()?), final_url: String::from(p.next()?), truncated: cut || body.len() < len, body })
+    }
+}
+
 pub trait Fetcher {
     fn fetch(&mut self, url: &str) -> Result<Response, String>;
 }
@@ -110,8 +131,11 @@ pub fn fetch_image(url: &str, f: &mut dyn Fetcher) -> Option<Image> {
         if !u.is_http() { return None; }
         f.fetch(url).ok().filter(|r| r.status < 400)?.body
     };
-    png::decode(&unpack(body))
+    decode_image(body)
 }
+
+/// PNG only.
+pub fn decode_image(body: Vec<u8>) -> Option<Image> { png::decode(&unpack(body)) }
 
 fn media_type(ct: &str) -> String {
     ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
@@ -137,7 +161,13 @@ pub fn load(url: &str, f: &mut dyn Fetcher) -> Result<Doc, String> {
         return Ok(Doc { url: u.clone(), status: 200, dom: about_page(&u.path), sheet: Stylesheet::new(), note: None, images: Vec::new(), text: String::new() });
     }
     if !u.is_http() { return Err(format!("unsupported scheme: {}", u.scheme)); }
-    let mut r = f.fetch(&u.without_fragment())?;
+    let r = f.fetch(&u.without_fragment())?;
+    from_response(&u, r)
+}
+
+/// The document in a response to a request for `u`.
+pub fn from_response(u: &Url, mut r: Response) -> Result<Doc, String> {
+    let u = u.clone();
     r.body = unpack(core::mem::take(&mut r.body));
     let final_url = Url::parse(&r.final_url).map(|mut x| { x.fragment = u.fragment.clone(); x }).unwrap_or(u);
     let mt = media_type(&r.content_type);
@@ -207,6 +237,28 @@ pub fn reader_doc(doc: &Doc) -> Doc {
 }
 
 impl Doc {
+    /// True if the page is made by its scripts: it has some, and nothing to show without them.
+    pub fn script_only(&self) -> bool {
+        fn walk(dom: &Dom, sheet: &Stylesheet, id: html::NodeId, script: &mut bool, shown: &mut usize) {
+            match &dom.nodes[id].kind {
+                html::NodeKind::Text(t) => *shown += t.chars().filter(|c| !c.is_whitespace()).count(),
+                html::NodeKind::Element(e) => match e.tag.as_str() {
+                    "script" => { *script = true; return; }
+                    "style" | "noscript" | "template" | "title" | "svg" => return,
+                    "input" if e.attr("type") == Some("hidden") => {}
+                    _ if e.attr("hidden").is_some() || sheet.props_for(dom, id).hidden => return,
+                    "img" | "input" | "textarea" | "pre" => *shown += 1000,
+                    _ => {}
+                },
+                html::NodeKind::Document => {}
+            }
+            for &c in &dom.nodes[id].children { walk(dom, sheet, c, script, shown); }
+        }
+        let (mut script, mut shown) = (false, 0);
+        walk(&self.dom, &self.sheet, Dom::ROOT, &mut script, &mut shown);
+        script && shown < 60
+    }
+
     pub fn add_image(&mut self, url: &str, img: Image) { self.images.push((String::from(url), img)); }
 
     pub fn infos(&self) -> Vec<ImgInfo> {
@@ -313,6 +365,28 @@ mod tests {
         assert_eq!(data_uri("data:text/plain,a%20b").unwrap().1, b"a b");
         let r = reader_doc(&doc_from_html("http://a.org/", "<title>T</title><nav>menu</nav><article><p>body</p></article>"));
         assert!(r.dom.text_of(Dom::ROOT).contains("body") && !r.dom.text_of(Dom::ROOT).contains("menu"));
+    }
+
+    #[test]
+    fn response_goes_through_a_pipe() {
+        let r = resp("text/html; charset=utf-8", b"a\nb\0\xFF");
+        let pipe = |r: &Response| [r.head_line().as_bytes(), &r.body].concat();
+        let q = Response::from_pipe(pipe(&r)).unwrap();
+        assert_eq!((q.status, q.truncated, q.content_type, q.final_url, q.body), (200, false, r.content_type.clone(), r.final_url.clone(), r.body.clone()));
+        let mut cut = pipe(&r);
+        cut.pop();
+        assert!(Response::from_pipe(cut).unwrap().truncated);
+        assert!(Response::from_pipe(b"surf: no network\n".to_vec()).is_none());
+    }
+
+    #[test]
+    fn pages_made_by_scripts() {
+        let only = |h: &str| doc_from_html("http://a.org/", h).script_only();
+        assert!(only("<title>App</title><div id=root></div><noscript>You need to enable JavaScript to run this app, so please do that now.</noscript><script src=a.js></script>"));
+        assert!(only("<script>x</script><div style='display:none'>Having trouble? This text is long enough, but nobody can see it on the page.</div>"));
+        assert!(!only("<div id=root></div>"));
+        assert!(!only("<script>x</script><input name=q>"));
+        assert!(!only("<script>x</script><p>A page with words enough to be worth reading, even if the scripts of it do not run.</p>"));
     }
 
     #[test]

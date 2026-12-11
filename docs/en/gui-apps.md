@@ -102,6 +102,7 @@ let win = cx.open_window(
 | Method | Purpose |
 |---|---|
 | `WindowSpec::fixed()` | Not resizable (minimum = size) |
+| `WindowSpec::strip(h)` | The widgets draw the title strip themselves: the first one is a `ui.tab_strip(root)` of height `h`. Fill and close stay at its right end, its free part moves the window. `Action::Selected`, `Action::Closed` and, for the plus, `Action::Clicked` |
 | `cx.set_title(win, "...")` | Change the title |
 | `cx.window_size(win)` | Current size |
 | `cx.activate(win)` | Raise and focus |
@@ -231,6 +232,7 @@ liboos system calls, `System` in `apps/desktop/src/main.rs`). Every method has a
 | `mkdir`, `remove`, `rename` | Namespace changes |
 | `launch(app_id, arg)` | Start another app by id (for example `"org.ospab.editor"`) |
 | `run(argv)`, `poll(job)` | Run a command in the background; `poll` gives its exit code and output once it has ended |
+| `poll_bytes(job)`, `forget(job)` | The output as bytes (at most 2 MiB are kept); `forget`: the output is not needed any more, the command ends by itself |
 | `uptime_ms()` | Milliseconds since boot |
 
 ## Run it

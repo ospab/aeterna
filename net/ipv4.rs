@@ -108,11 +108,21 @@ pub fn send_ipv4_ttl(protocol: u8, dst_ip: [u8; 4], payload: &[u8], ttl: u8) {
         return;
     }
 
-    // Determine destination MAC
-    let dst_mac = resolve_mac(dst_ip);
-
-    // Send via Ethernet
-    super::ethernet::send_frame(dst_mac, super::ethernet::ETHERTYPE_IPV4, &pkt[..total_len]);
+    let pkt = &pkt[..total_len];
+    let (our_ip, mask) = unsafe { (super::OUR_IP, super::SUBNET_MASK) };
+    let local = (0..4).all(|i| dst_ip[i] & mask[i] == our_ip[i] & mask[i]);
+    // Everybody on the wire: 255.255.255.255, the subnet's last address, or no address of our own.
+    let all = dst_ip == [255; 4] || our_ip == [0; 4] || (local && (0..4).all(|i| dst_ip[i] | mask[i] == 255));
+    if all {
+        super::ethernet::send_frame([0xFF; 6], super::ethernet::ETHERTYPE_IPV4, pkt);
+    } else if local {
+        super::arp::send_to(dst_ip, pkt);
+    } else {
+        // Route via the gateway; its MAC is kept even when the cache entry is old.
+        let (gw_ip, gw_mac) = unsafe { (super::GATEWAY_IP, super::GATEWAY_MAC) };
+        let mac = super::arp::cache_lookup(gw_ip).unwrap_or(gw_mac);
+        super::ethernet::send_frame(mac, super::ethernet::ETHERTYPE_IPV4, pkt);
+    }
 }
 
 /// Loopback packets not yet delivered. Bounded: a full queue drops, like a NIC ring.
@@ -142,47 +152,6 @@ pub fn drain_loopback() {
 /// Build and send an IPv4 packet with the default TTL of 64.
 pub fn send_ipv4(protocol: u8, dst_ip: [u8; 4], payload: &[u8]) {
     send_ipv4_ttl(protocol, dst_ip, payload, 64);
-}
-
-/// Resolve MAC for IP: check ARP cache first, then fall back to gateway/broadcast
-fn resolve_mac(dst_ip: [u8; 4]) -> [u8; 6] {
-    let our_ip = unsafe { super::OUR_IP };
-    let mask   = unsafe { super::SUBNET_MASK };
-
-    // 1. Loopback check
-    if dst_ip[0] == 127 { return [0, 0, 0, 0, 0, 0]; }
-    if dst_ip == our_ip { return unsafe { super::OUR_MAC }; }
-
-    // 2. Direct cache look-up — covers both local and remote (via gateway ARP)
-    if let Some(mac) = super::arp::cache_lookup(dst_ip) {
-        return mac;
-    }
-
-    // 3. Check if destination is on our subnet
-    let same_subnet = (dst_ip[0] & mask[0]) == (our_ip[0] & mask[0])
-        && (dst_ip[1] & mask[1]) == (our_ip[1] & mask[1])
-        && (dst_ip[2] & mask[2]) == (our_ip[2] & mask[2])
-        && (dst_ip[3] & mask[3]) == (our_ip[3] & mask[3]);
-
-    if same_subnet {
-        // Send ARP request and wait briefly for reply
-        super::arp::send_request(dst_ip);
-        for _ in 0..100 {
-            super::poll_rx();
-            if let Some(mac) = super::arp::cache_lookup(dst_ip) {
-                return mac;
-            }
-            for _ in 0..50_000u32 { unsafe { core::arch::asm!("pause"); } }
-        }
-        [0xFF; 6] // fallback: broadcast
-    } else {
-        // Route via gateway — use cached gateway MAC or broadcast
-        let gw_ip = unsafe { super::GATEWAY_IP };
-        if let Some(mac) = super::arp::cache_lookup(gw_ip) {
-            return mac;
-        }
-        unsafe { super::GATEWAY_MAC }
-    }
 }
 
 /// Compute IP checksum (one's complement of one's complement sum of 16-bit words)
