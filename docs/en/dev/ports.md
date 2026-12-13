@@ -27,6 +27,7 @@ there is not downloaded again. The program is compiled in `/tmp/oos-ports`.
 | Port | Version | License |
 |---|---|---|
 | `lua` | 5.4.7 | MIT |
+| `tcc` | 0.9.27 | LGPL-2.1 |
 
 ## Write a recipe
 

@@ -10,6 +10,14 @@ N is the build number minus 192 ([Building](docs/en/building.md)).
 
 ## 2026-12-13
 
+### Added
+
+- `tcc` 0.9.27: TinyCC, a C compiler that runs in ospab.os, with the headers and the static C
+  library. It builds itself from the source in `/usr/share/tcc/src`. The ISO carries it instead of
+  `hello-gui`.
+- The kernel log of a fault in a program names the instruction, the stack pointer and the error
+  code.
+
 ### Changed
 
 - `surf` 0.4.1, `desktop` 0.4.1.

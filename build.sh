@@ -35,7 +35,7 @@ BUILD_IMAGE=false
 # User-configurable: specify which packages from apps/dist/ to bundle into the ISO.
 # Example: ISO_PACKAGES="desktop testbox ostp" (or a file name: desktop-0.2.0.tmt). At most 13.
 # Leave empty ("") to build an ISO without bundled packages.
-ISO_PACKAGES="${ISO_PACKAGES-desktop ostp surf sysmon testbox tomato-gui c-examples lua drv-e1000 drv-rtl8139 hello-gui calc drift}"
+ISO_PACKAGES="${ISO_PACKAGES-desktop ostp surf sysmon testbox tomato-gui c-examples lua drv-e1000 drv-rtl8139 tcc calc drift}"
 export ISO_PACKAGES
 
 # --- Auto-increment ISO number ---

@@ -29,7 +29,7 @@ Start with the [developer guide](dev/README.md).
 - [Overview](dev/README.md): what you can write, where it lives, how much runs in ring 0.
 - [Your first program](dev/first-program.md): create a crate, build, package, install, debug.
 - [liboos reference](dev/liboos.md): the API of ring 3 programs, with examples and error codes.
-- [C programs](dev/c-programs.md): the C library, `oos-cc`, the C examples and Lua.
+- [C programs](dev/c-programs.md): the C library, `oos-cc`, the C examples, Lua, and `tcc`, the compiler that runs in ospab.os.
 - [Porting a program](dev/porting.md): what can be ported, how, and what is missing for Python and Qt.
 - [Drivers in ring 3](dev/drivers.md): `devmgr`, `libdriver`, driver packages.
 - [Writing a game](dev/games.md): screen, raw keyboard, sound, frame pacing, heap size.

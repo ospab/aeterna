@@ -756,7 +756,13 @@ extern "C" fn exception_dispatch(saved_state: *mut u8, vector: u64) {
         crate::arch::x86_64::serial::write_str(name);
         crate::arch::x86_64::serial::write_str(" at 0x");
         serial_hex(fault_addr);
-        crate::arch::x86_64::serial::write_str(". Terminating.\r\n");
+        crate::arch::x86_64::serial::write_str(" (rip 0x");
+        serial_hex(fault_rip);
+        crate::arch::x86_64::serial::write_str(" rsp 0x");
+        serial_hex(fault_rsp);
+        crate::arch::x86_64::serial::write_str(" error 0x");
+        serial_hex(error_code);
+        crate::arch::x86_64::serial::write_str("). Terminating.\r\n");
 
         // The framebuffer belongs to the legacy subsystems: only the boot CPU draws on it.
         if crate::arch::x86_64::percpu::cpu_id() == 0 {

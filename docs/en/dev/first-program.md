@@ -257,7 +257,7 @@ maintainers (see [Contributing](../../../CONTRIBUTIONS.md)).
   | 0 | success, or whatever your `main` returned |
   | 101 | Rust panic. The message is printed as `panic: ...` before the exit. |
   | 130 | Ctrl+C |
-  | 139 | the kernel killed the process after a fault. The shell prints `terminated by the kernel (fault)` and the serial log has a line `[CRITICAL] Process N name at 0x.... Terminating.` with the faulting address. |
+  | 139 | the kernel killed the process after a fault. The shell prints `terminated by the kernel (fault)` and the serial log has a line `[CRITICAL] Process N name at 0x... (rip 0x... rsp 0x... error 0x...). Terminating.` with the faulting address, the instruction, the stack pointer and the error code. |
   | 126 | the file is not a loadable program; the shell says why |
   | 127 | command not found |
 

@@ -253,6 +253,39 @@ that the library finds the TLS segment. Details: [System call ABI](../syscall-ab
 Run it in WSL after `scripts/build-libc.sh`. The standard library works except `require` of C
 modules (no `dlopen`). `os.execute` and `io.popen` start `/bin/sh`, which the default image has.
 
+## Compile in ospab.os: tcc
+
+The package `tcc` is TinyCC 0.9.27 (LGPL-2.1) with the headers and the static C library. It
+compiles C inside ospab.os, without a PC:
+
+```
+# tcc -o /tmp/hello /usr/share/tcc/hello.c
+# /tmp/hello
+Hello from tcc on ospab.os: fib(20) = 6765, pi = 3.1416 (27 chars, 1 args)
+```
+
+- Every program is linked statically; `-static` is not needed. tcc defines `__ospab__`.
+- Paths: headers in `/usr/include` and `/usr/lib/tcc/include`, the library and the start files in
+  `/usr/lib`, the runtime of tcc in `/usr/lib/tcc/libtcc1.a`.
+- tcc may read `/usr/include`. Your sources and the output file outside `/tmp` are asked for, as
+  for any program ([Rights](../rights.md)).
+- `tcc -run` does not work: it needs memory that is writable and executable.
+
+tcc builds itself from its source, which the package carries in `/usr/share/tcc/src`:
+
+```
+# tcc -o /tmp/tcc /usr/share/tcc/src/tcc.c
+# rights allow /tmp/tcc read /usr/include
+# /tmp/tcc -o /tmp/tcc2 /usr/share/tcc/src/tcc.c
+```
+
+The second and the third generation are the same file. A program outside `/usr/bin` has no
+rights of its own, so the new compiler needs `rights allow` for the headers.
+
+The recipe `ports/tcc` has three patches. Two of them fix static linking in 0.9.27: calls through
+`R_X86_64_PLT32`, which clang emits, got PLT slots that were never filled, and the GOT was filled
+after the relocation sections were dropped.
+
 ## Files
 
 | Path | What |

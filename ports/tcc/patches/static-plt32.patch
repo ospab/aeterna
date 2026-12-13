@@ -1,0 +1,18 @@
+A static program needs no PLT: the address of every function is known when it is linked.
+clang calls functions through R_X86_64_PLT32, and tcc 0.9.27 makes PLT slots for them that it
+fills only in dynamic programs, so the C library built by clang crashed at its first call.
+Turn such relocations into plain PC32 when linking statically.
+
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -1081,8 +1081,9 @@
+ #ifdef TCC_TARGET_X86_64
+             if ((type == R_X86_64_PLT32 || type == R_X86_64_PC32) &&
+-                (ELFW(ST_VISIBILITY)(sym->st_other) != STV_DEFAULT ||
++                (s1->static_link ||
++                 ELFW(ST_VISIBILITY)(sym->st_other) != STV_DEFAULT ||
+ 		 ELFW(ST_BIND)(sym->st_info) == STB_LOCAL)) {
+                 rel->r_info = ELFW(R_INFO)(sym_index, R_X86_64_PC32);
+                 continue;
+             }
+ #endif
