@@ -8,6 +8,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Entries after March 2026 are grouped by commit date. Since build 193 the version is 1.1.N, where
 N is the build number minus 192 ([Building](docs/en/building.md)).
 
+## 2026-12-13
+
+### Changed
+
+- `surf` 0.4.1, `desktop` 0.4.1.
+- Desktop: a filled window covers the whole screen above the bottom bar. It left a margin on every
+  side.
+- Surf: CSS selectors for descendants (`a b`) and children (`a > b`). Tables take the `width` of the
+  table and of its cells, count fields and buttons in the width of a column, and stand in the middle
+  under `<center>`.
+
+### Fixed
+
+- Surf: the search field of the Google start page had no width.
+
 ## 2026-12-11
 
 ### Added

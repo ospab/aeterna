@@ -21,8 +21,8 @@ Versions are the ones in `apps/pkg/`. This list does not say what is uploaded to
 
 | Package | Version | Contents |
 |---|---|---|
-| `desktop` | 0.4.0 | the desktop and its applications ([GUI](gui.md)) |
-| `surf` | 0.4.0 | web browser ([Surf](surf.md)) |
+| `desktop` | 0.4.1 | the desktop and its applications ([GUI](gui.md)) |
+| `surf` | 0.4.1 | web browser ([Surf](surf.md)) |
 | `sysmon` | 0.2.0 | system monitor ([sysmon](sysmon.md)) |
 | `tomato-gui` | 0.2.0 | package list and installer, the Packages window of the desktop |
 | `ostp` | 0.2.0 | OSTP client and proxy ([Networking](networking.md)) |

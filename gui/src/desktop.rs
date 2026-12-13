@@ -46,6 +46,8 @@ const GAP: i32 = 40;
 const MARGIN_X: i32 = 34;
 const MARGIN_Y: i32 = 32;
 const LABEL_H: i32 = 24;
+/// Row the bottom bar ("Open", clock) keeps free under a filled window.
+const FILL_BAR: i32 = LABEL_H + 8;
 const ROW_H: i32 = 28;
 const PROMPT_ROWS: usize = 10;
 const INPUT_H: i32 = 44;
@@ -294,8 +296,11 @@ impl Desktop {
         self.invalidate_all();
     }
 
-    /// Size a window gets when it fills the view.
+    /// Largest size a new window gets: the view less the margins for the markers.
     pub fn view_size(&self) -> (i32, i32) { (self.width - 2 * MARGIN_X, self.height - 2 * MARGIN_Y) }
+
+    /// Size of a window that fills the view: the whole screen above the row of the bottom bar.
+    pub fn fill_size(&self) -> (i32, i32) { (self.width, self.height - FILL_BAR) }
 
     /// The whole desk is shown: windows are picked and moved, not used.
     pub fn overview(&self) -> bool { self.to_inv > 1.01 }
@@ -393,7 +398,13 @@ impl Desktop {
 
     /// Show a window at scale 1. One larger than the view is shown from its top left corner.
     pub fn go_to(&mut self, id: WinId) {
-        let Some(r) = self.window(self.owner(id)).map(|w| w.rect) else { return };
+        let Some(w) = self.window(self.owner(id)) else { return };
+        let r = w.rect;
+        if w.saved.is_some() {
+            // A filled window starts at the top left corner of the screen.
+            self.fly((r.x + self.width / 2) as f32, (r.y + self.height / 2) as f32, 1.0);
+            return;
+        }
         let (vw, vh) = self.view_size();
         let x = if r.w <= vw { r.x + r.w / 2 } else { r.x - MARGIN_X + self.width / 2 };
         let y = if r.h <= vh { r.y + r.h / 2 } else { r.y - MARGIN_Y + self.height / 2 };
@@ -545,7 +556,7 @@ impl Desktop {
 
     /// Give a window the size of the view, or its old size back.
     pub fn toggle_fill(&mut self, id: WinId, bus: &mut Bus) {
-        let (vw, vh) = self.view_size();
+        let (vw, vh) = self.fill_size();
         let Some(i) = self.idx(id).filter(|&i| self.windows[i].resizable) else { return };
         let w = &mut self.windows[i];
         let to = match w.saved.take() {
@@ -568,7 +579,7 @@ impl Desktop {
         self.height = h;
         self.back = Surface::new(w, h);
         self.backdrop_old = true;
-        let (vw, vh) = self.view_size();
+        let (vw, vh) = self.fill_size();
         let filled: Vec<(WinId, Rect)> = self.windows.iter().filter(|w| w.saved.is_some()).map(|w| (w.id, w.rect)).collect();
         for (id, r) in filled {
             let r = self.nearest_free(Rect::new(r.x, r.y, vw, vh), id);
@@ -1748,6 +1759,20 @@ mod tests {
                 t.no_overlap();
             }
         }
+    }
+
+    #[test]
+    fn a_filled_window_covers_the_screen() {
+        let mut t = Rig::new();
+        let w = t.open(600, 400, None);
+        t.d.toggle_fill(w, &mut t.bus);
+        t.settle();
+        let r = t.d.window(w).unwrap().rect;
+        assert_eq!((r.w, r.h), (t.d.width, t.d.height - FILL_BAR));
+        assert!(t.d.view_shows(r));
+        t.d.toggle_fill(w, &mut t.bus);
+        let r = t.d.window(w).unwrap().rect;
+        assert_eq!((r.w, r.h), (600, 400));
     }
 
     #[test]

@@ -156,16 +156,35 @@ pub struct Selector {
     pub tag: Option<String>,
     pub id: Option<String>,
     pub classes: Vec<String>,
+    /// Ancestors, the nearest first; `true`: it must be the parent.
+    pub up: Vec<(Selector, bool)>,
 }
 
 impl Selector {
     pub fn specificity(&self) -> u32 {
-        (self.id.is_some() as u32) * 100 + self.classes.len() as u32 * 10 + self.tag.is_some() as u32
+        let own = (self.id.is_some() as u32) * 100 + self.classes.len() as u32 * 10 + self.tag.is_some() as u32;
+        own + self.up.iter().map(|(s, _)| s.specificity()).sum::<u32>()
     }
+    /// The element itself matches, whatever its ancestors.
     pub fn matches(&self, e: &Element) -> bool {
         if let Some(t) = &self.tag { if *t != e.tag { return false; } }
         if let Some(i) = &self.id { if e.attr("id") != Some(i.as_str()) { return false; } }
         self.classes.iter().all(|c| e.has_class(c))
+    }
+    /// The element and its ancestors match (`a b`, `a > b`).
+    pub fn matches_at(&self, dom: &Dom, id: NodeId) -> bool {
+        let Some(e) = dom.element(id) else { return false };
+        self.matches(e) && Self::up_from(&self.up, dom, dom.nodes[id].parent)
+    }
+    fn up_from(up: &[(Selector, bool)], dom: &Dom, mut at: Option<NodeId>) -> bool {
+        let Some(((sel, child), rest)) = up.split_first() else { return true };
+        while let Some(n) = at {
+            let parent = dom.nodes[n].parent;
+            if dom.element(n).is_some_and(|e| sel.matches(e)) && Self::up_from(rest, dom, parent) { return true; }
+            if *child { return false; }
+            at = parent;
+        }
+        false
     }
 }
 
@@ -372,9 +391,25 @@ pub fn parse_declarations(src: &str) -> (Props, Props) {
     (normal, important)
 }
 
+/// `a b > c`: the subject `c`, then its ancestors from the nearest, each with "must be the parent".
 fn parse_selector(s: &str) -> Option<Selector> {
     let s = s.trim();
-    if s.is_empty() || s.contains(|c: char| c.is_whitespace() || matches!(c, '>' | '+' | '~' | '[' | ':' | '(')) { return None; }
+    if s.is_empty() || s.contains(|c: char| matches!(c, '+' | '~' | '[' | ':' | '(')) { return None; }
+    let spaced = s.replace('>', " > ");
+    let mut parts: Vec<&str> = spaced.split_whitespace().collect();
+    let mut sel = parse_compound(parts.pop()?)?;
+    let mut child = false;
+    while let Some(p) = parts.pop() {
+        if p == ">" { child = true; continue; }
+        sel.up.push((parse_compound(p)?, child));
+        child = false;
+    }
+    if child || sel.up.len() > 8 { return None; }
+    Some(sel)
+}
+
+fn parse_compound(s: &str) -> Option<Selector> {
+    if s.is_empty() || s == ">" { return None; }
     let mut sel = Selector::default();
     let mut cur = String::new();
     let mut kind = 't';
@@ -443,7 +478,7 @@ impl Stylesheet {
     pub fn props_for(&self, dom: &Dom, id: NodeId) -> Props {
         let Some(e) = dom.element(id) else { return Props::default() };
         let mut matched: Vec<(u32, usize)> = self.rules.iter().enumerate()
-            .filter(|(_, r)| r.selector.matches(e)).map(|(i, r)| (r.selector.specificity(), i)).collect();
+            .filter(|(_, r)| r.selector.matches(e) && r.selector.matches_at(dom, id)).map(|(i, r)| (r.selector.specificity(), i)).collect();
         matched.sort();
         let mut p = Props::default();
         for &(_, i) in &matched { merge(&mut p, &self.rules[i].props); }
@@ -490,6 +525,19 @@ fn merge(dst: &mut Props, src: &Props) {
 mod tests {
     use super::*;
     use crate::html::parse;
+
+    #[test]
+    fn descendant_and_child_selectors() {
+        let dom = parse("<div id=f><p><a>x</a></p><a>y</a></div><a>z</a>");
+        let mut sh = Stylesheet::new();
+        sh.parse("#f a { color: #f00 } #f > a { font-weight: bold } p>a{text-decoration:underline} a:hover{color:#0f0}");
+        let links: Vec<NodeId> = (0..dom.nodes.len()).filter(|&n| dom.element(n).is_some_and(|e| e.tag == "a")).collect();
+        let p: Vec<Props> = links.iter().map(|&n| sh.props_for(&dom, n)).collect();
+        assert_eq!(p.iter().map(|p| p.color.is_some()).collect::<Vec<_>>(), [true, true, false]);
+        assert_eq!(p.iter().map(|p| p.bold == Some(true)).collect::<Vec<_>>(), [false, true, false]);
+        assert_eq!(p.iter().map(|p| p.underline == Some(true)).collect::<Vec<_>>(), [true, false, false]);
+        assert_eq!(sh.rules.len(), 3);
+    }
 
     #[test]
     fn display_shows_again() {
@@ -543,8 +591,9 @@ mod tests {
     fn unsupported_selectors_and_at_rules_are_skipped() {
         let mut sh = Stylesheet::new();
         sh.parse("@media (max-width: 600px) { p { color: red } } @import url(x.css); div p { color: blue } a:hover { color: red } ul > li { color: red } b { font-weight: 700 }");
-        assert_eq!(sh.rules.len(), 1);
-        assert_eq!(sh.rules[0].props.bold, Some(true));
+        // `div p` and `ul > li` are known; the media query, the import and `:hover` are not.
+        assert_eq!(sh.rules.len(), 3);
+        assert_eq!(sh.rules[2].props.bold, Some(true));
     }
 
     #[test]

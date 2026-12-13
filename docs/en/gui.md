@@ -30,7 +30,7 @@ There is no task bar, no tray and no minimise. What replaces them:
 | `Æ` + Shift + arrow | move the window to that side |
 | an arrow held while a window opens | the window opens on that side of the active one |
 | `Æ` + Space | see the whole desk, and back |
-| `Æ` + Enter | fill the view, or the old size |
+| `Æ` + Enter | fill the screen above the bottom bar, or the old size |
 | `Æ` + Tab | the window used before |
 | `Æ` + Home | the middle of the desk |
 | `Æ` + Q, Alt + F4 | close the window |

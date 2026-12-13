@@ -382,6 +382,22 @@ fn is_block(t: &str) -> bool {
         | "noscript" | "legend" | "caption" | "tr" | "tbody" | "thead" | "tfoot")
 }
 
+/// How a table sits in its line: the width it asks for, and whether it is centred.
+#[derive(Clone, Copy, Default)]
+struct Fit {
+    want: Option<i32>,
+    center: bool,
+}
+
+/// `width="40%"` or `width="300"` of a table or a cell, in units of `of`.
+fn size_attr(v: &str, of: i32) -> Option<i32> {
+    let v = v.trim();
+    match v.strip_suffix('%') {
+        Some(p) => p.trim().parse::<i32>().ok().map(|p| of * p.clamp(0, 100) / 100),
+        None => v.trim_end_matches("px").parse::<i32>().ok(),
+    }
+}
+
 fn spec_of(inh: &Inh) -> FontSpec {
     FontSpec { bold: inh.bold, italic: inh.italic, mono: inh.mono, scale: inh.scale }
 }
@@ -1049,7 +1065,7 @@ impl<'a> Ctx<'a> {
             self.flush();
         } else {
             let grid: Vec<Vec<(NodeId, usize)>> = alloc::vec![items.iter().map(|&c| (c, 1)).collect()];
-            self.table_grid(&grid, &[None], s, cx, cw, false);
+            self.table_grid(&grid, &[None], s, cx, cw, false, Fit::default());
         }
     }
 
@@ -1089,13 +1105,15 @@ impl<'a> Ctx<'a> {
         t.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// Width of the images in a cell whose size is known: all together, and the widest.
-    fn image_widths(&self, id: NodeId) -> (i32, i32) {
+    /// Width of the images and form fields in a cell: all together, and the widest.
+    fn object_widths(&mut self, id: NodeId) -> (i32, i32) {
         let (mut sum, mut max) = (0, 0);
         if !self.cfg.css_spacing { return (0, 0); }
-        for &c in &self.dom.nodes[id].children {
-            let (s, m) = match self.dom.element(c) {
-                Some(e) if e.tag == "img" => {
+        let kids = self.dom.nodes[id].children.clone();
+        for c in kids {
+            let Some(e) = self.dom.element(c) else { continue };
+            let (s, m) = match e.tag.as_str() {
+                "img" => {
                     let attr = e.attr("width").and_then(|w| w.trim().parse::<i32>().ok()).filter(|&w| w > 0);
                     let own = || {
                         let url = self.base.resolve(e.attr("src")?)?.to_string();
@@ -1104,7 +1122,25 @@ impl<'a> Ctx<'a> {
                     let w = attr.or_else(own).unwrap_or(0);
                     (w, w)
                 }
-                _ => self.image_widths(c),
+                "input" | "textarea" | "button" => {
+                    let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
+                    let label = match (e.tag.as_str(), ty.as_str()) {
+                        ("button", _) => Some(self.dom.text_of(c)),
+                        (_, "submit" | "button" | "reset") => Some(String::from(e.attr("value").unwrap_or("Submit"))),
+                        _ => None,
+                    };
+                    let n = |a: &str| e.attr(a).and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0);
+                    let chars = if e.tag == "textarea" { n("cols").unwrap_or(30) } else { n("size").unwrap_or(24) }.min(80);
+                    let hidden = matches!(ty.as_str(), "hidden" | "checkbox" | "radio");
+                    let css = self.sheet.props_for(self.dom, c).width.and_then(|l| match l { Len::Px(p) => Some(p), _ => None });
+                    let w = if hidden { 0 } else if let Some(l) = label {
+                        self.m.width(l.trim(), FontSpec { bold: false, italic: false, mono: false, scale: 100 }) + self.cfg.field_hpad * 2
+                    } else {
+                        css.unwrap_or_else(|| self.m.field_width(chars) + self.cfg.field_hpad * 2)
+                    };
+                    (w, w)
+                }
+                _ => self.object_widths(c),
             };
             sum += s;
             max = max.max(m);
@@ -1146,12 +1182,17 @@ impl<'a> Ctx<'a> {
             placed |= self.dom.element(n).is_some_and(|e| e.tag == "center" || e.attr("align").is_some());
             up = self.dom.nodes[n].parent;
         }
+        let center = placed && s.align == Align::Center;
         if placed { s.align = self.sheet.props_for(self.dom, id).align.unwrap_or(Align::Left); }
-        self.table_grid(&grid, &row_nodes, &s, x0, width, bordered);
+        let em = self.m.em(spec_of(&s));
+        let css = if self.cfg.css_spacing { self.sheet.props_for(self.dom, id).width.filter(|l| *l != Len::Auto).map(|l| l.px(em, width)) } else { None };
+        let want = css.or_else(|| el.attr("width").and_then(|w| size_attr(w, width))).filter(|&w| w > 0).map(|w| w.min(width));
+        self.table_grid(&grid, &row_nodes, &s, x0, width, bordered, Fit { want, center });
     }
 
     /// Lay out rows of cells `(node, colspan)` as a table. `rows[i]` is the `<tr>` (if any).
-    fn table_grid(&mut self, grid: &[Vec<(NodeId, usize)>], rows: &[Option<NodeId>], s: &Inh, x0: i32, width: i32, bordered: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn table_grid(&mut self, grid: &[Vec<(NodeId, usize)>], rows: &[Option<NodeId>], s: &Inh, x0: i32, width: i32, bordered: bool, fit: Fit) {
         let ncols = grid.iter().map(|r| r.iter().map(|c| c.1).sum::<usize>()).max().unwrap_or(0);
         if ncols == 0 { return; }
         let pad = self.cfg.cell_pad;
@@ -1165,16 +1206,23 @@ impl<'a> Ctx<'a> {
                     let th = self.dom.element(c).map_or(false, |e| e.tag == "th");
                     let spec = FontSpec { bold: s.bold || th, italic: s.italic, mono: s.mono, scale: s.scale };
                     let txt = self.flat_text(c);
-                    let (pics, widest) = self.image_widths(c);
+                    let (pics, widest) = self.object_widths(c);
                     let nat = self.m.width(&txt, spec) + pics + 2 * pad;
                     let longest = txt.split(' ').map(|w| self.m.width(w, spec)).max().unwrap_or(0).max(widest) + 2 * pad;
                     maxw[col] = maxw[col].max(nat);
                     minw[col] = minw[col].max(longest.min(nat));
+                    // `width` of the cell: what the page asks for, if the content fits.
+                    let tw = fit.want.unwrap_or(width);
+                    let asked = self.dom.element(c).and_then(|e| e.attr("width")).and_then(|w| size_attr(w, tw)).filter(|_| self.cfg.css_spacing);
+                    if let Some(a) = asked.filter(|&a| a > 0 && a <= tw) {
+                        maxw[col] = maxw[col].max(a);
+                        minw[col] = minw[col].max(a.min(minw[col].max(a / 2)));
+                    }
                 }
                 col += span;
             }
         }
-        let avail = (width - colgap * (ncols as i32 - 1)).max(ncols as i32);
+        let avail = (fit.want.unwrap_or(width) - colgap * (ncols as i32 - 1)).max(ncols as i32);
         let sum_max: i32 = maxw.iter().sum();
         let sum_min: i32 = minw.iter().sum();
         let widths: Vec<i32> = if sum_max <= avail {
@@ -1186,6 +1234,21 @@ impl<'a> Ctx<'a> {
             let want: i32 = maxw.iter().zip(&minw).map(|(a, b)| a - b).sum::<i32>().max(1);
             minw.iter().zip(&maxw).map(|(&mn, &mx)| mn + (mx - mn) * extra / want).collect()
         };
+        // A table with a width of its own spreads the rest over its columns.
+        let mut widths = widths;
+        let used: i32 = widths.iter().sum();
+        if fit.want.is_some() && used < avail {
+            let total = used.max(1);
+            let mut left = avail - used;
+            for w in widths.iter_mut() {
+                let add = ((avail - used) as i64 * *w as i64 / total as i64) as i32;
+                *w += add.min(left);
+                left -= add.min(left);
+            }
+            if let Some(w) = widths.last_mut() { *w += left; }
+        }
+        let full = widths.iter().sum::<i32>() + colgap * (ncols as i32 - 1);
+        let x0 = if fit.center && full < width { x0 + (width - full) / 2 } else { x0 };
         let mut xs = Vec::new();
         let mut cur = x0;
         for w in &widths { xs.push(cur); cur += w + colgap; }
@@ -1519,6 +1582,25 @@ mod tests {
             let run = move || ppage(&html, 600).lines.len();
             assert!(std::thread::Builder::new().stack_size(512 * 1024).spawn(run).unwrap().join().unwrap() >= 1);
         }
+    }
+
+    /// The search form of the Google start page without scripts.
+    #[test]
+    fn form_tables_keep_their_fields() {
+        let html = "<center><form><table cellpadding=0 cellspacing=0><tr><td width=25%>&nbsp;</td><td align=center>\
+            <div style='display:inline-block'><input name=q size=57></div><br><input type=submit value='Google Search'></td>\
+            <td width=25% align=left><a href=/a>Advanced search</a></td></tr></table></form></center>";
+        let p = ppage(html, 1000);
+        let field = p.lines.iter().flat_map(|l| &l.frags).find(|f| matches!(f.kind, FragKind::Input(_))).expect("a field");
+        assert!(field.w >= 570, "field {}", field.w);
+        let link = p.lines.iter().flat_map(|l| &l.frags).find(|f| f.text.contains("Advanced")).unwrap();
+        assert!(link.x > field.x + field.w);
+        // The table is in the middle of the line.
+        let p = ppage("<center><table><tr><td>abc</td></tr></table></center>", 600);
+        assert!(p.lines[0].frags[0].x > 250);
+        let p = ppage("<table width=50%><tr><td>a</td><td>b</td></tr></table>", 600);
+        let b = p.lines.iter().flat_map(|l| &l.frags).find(|f| f.text == "b").unwrap();
+        assert!(b.x >= 150 && b.x < 300, "b at {}", b.x);
     }
 
     #[test]

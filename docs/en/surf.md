@@ -1,6 +1,6 @@
 # Surf
 
-Surf is the web browser of ospab.os. Version 0.4.0. It has its own engine (`apps/surf-engine`,
+Surf is the web browser of ospab.os. Version 0.4.1. It has its own engine (`apps/surf-engine`,
 `no_std`) and two front ends: the desktop application (`surf::Surf`, GUI) and the console
 program (`surf`, TUI). There is no JavaScript.
 
@@ -56,7 +56,10 @@ The console version fetches in its own process.
   `display: inline`, `inline-block`, `block`, `flex` (row), `flex-direction`, `justify-content:
   center`. Inline padding and margin separate links on one line. A flex row or a list with inline
   items flows along the line and wraps; if its items contain blocks, they become the cells of a
-  table row. Combinators, attribute selectors, pseudo classes and `@media` are still ignored.
+  table row. Selectors: tag, class, id, descendant (`a b`) and child (`a > b`). Sibling combinators,
+  attribute selectors, pseudo classes, `@media` and stylesheets in separate files are still ignored.
+- Tables: `width` of the table and of its cells (pixels or percent), fields and images count in the
+  width of a column, `<center>` and `align=center` centre the table.
 - Forms: `<input type=search|text|password>`, `<textarea cols rows>`, placeholder text, CSS
   width. GET forms only.
 - Responses: gzip is unpacked when a body starts with the gzip header; the engine has zlib and
