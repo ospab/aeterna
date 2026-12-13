@@ -596,6 +596,115 @@ impl Console {
     }
 }
 
+// ─── System dialog ──────────────────────────────────────────────────────────
+//
+// A command wants to change the system (docs/en/accounts.md, "Changes of the system"). The
+// shell that runs it waits inside the system call, so the console server asks: it owns the
+// keyboard and the screen. The keys go to the dialog, not to the shell.
+
+use liboos::rights::{self, Approval, Answer};
+
+enum Stage {
+    Name,
+    Password,
+    Confirm,
+}
+
+struct Dialog {
+    id: u32,
+    stage: Stage,
+    /// Whose password: the user of the session if they are an administrator.
+    name: String,
+    /// The name is asked: the user of the session is not an administrator.
+    ask_name: bool,
+    input: String,
+    tries: u32,
+}
+
+impl Dialog {
+    fn start(q: rights::Question, term: &mut Term) -> Dialog {
+        term.write(alloc::format!("\n\x1b[1;33m{} wants to change the system: {}.\x1b[0m\n", q.program, q.what).as_bytes());
+        let mut d = Dialog { id: q.id, stage: Stage::Confirm, name: String::new(), ask_name: false, input: String::new(), tries: 0 };
+        match q.system {
+            Some(Approval::Password(user)) => {
+                let admin = liboos::account::users().iter().any(|(n, a)| *a && *n == user);
+                d.ask_name = !admin;
+                d.name = if admin { user } else { String::new() };
+                d.prompt(term);
+            }
+            _ => term.write(b"Allow it? [y/N] "),
+        }
+        d
+    }
+
+    fn prompt(&mut self, term: &mut Term) {
+        self.input.clear();
+        if self.ask_name && self.name.is_empty() {
+            self.stage = Stage::Name;
+            term.write(b"Administrator (Esc: cancel): ");
+        } else {
+            self.stage = Stage::Password;
+            term.write(alloc::format!("Password of {} (Esc: cancel): ", self.name).as_bytes());
+        }
+    }
+
+    /// One key. True: the dialog is over.
+    fn key(&mut self, b: u8, term: &mut Term) -> bool {
+        if b == 0x1B || b == 0x03 {
+            term.write(b"\nCancelled.\n");
+            rights::answer(self.id, Answer::No);
+            return true;
+        }
+        if let Stage::Confirm = self.stage {
+            let yes = matches!(b, b'y' | b'Y');
+            term.write(if yes { b"yes\n" } else { b"no\n" });
+            rights::answer(self.id, if yes { Answer::Once } else { Answer::No });
+            return true;
+        }
+        match b {
+            0x7F | 0x08 => {
+                if self.input.pop().is_some() {
+                    term.write(b"\x08 \x08");
+                }
+            }
+            b'\n' | b'\r' => {
+                term.write(b"\n");
+                if let Stage::Name = self.stage {
+                    if self.input.is_empty() {
+                        term.write(b"Cancelled.\n");
+                        rights::answer(self.id, Answer::No);
+                        return true;
+                    }
+                    self.name = core::mem::take(&mut self.input);
+                    self.prompt(term);
+                    return false;
+                }
+                term.render();
+                if rights::approve(self.id, &self.name, &self.input).is_ok() {
+                    term.write(b"Approved.\n");
+                    return true;
+                }
+                self.tries += 1;
+                term.write(b"\x1b[31mWrong name or password of an administrator.\x1b[0m\n");
+                if self.tries >= 3 {
+                    rights::answer(self.id, Answer::No);
+                    return true;
+                }
+                if self.ask_name {
+                    self.name.clear();
+                }
+                self.prompt(term);
+            }
+            0x20..=0x7E if self.input.len() < 64 => {
+                self.input.push(b as char);
+                term.write(if let Stage::Password = self.stage { &b"*"[..] } else { core::slice::from_ref(&b) });
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 // ─── Start ──────────────────────────────────────────────────────────────────
 
 fn log(msg: &str) {
@@ -657,6 +766,8 @@ fn main(args: liboos::Args) -> i32 {
     let mut first = true;
     let mut buf = alloc::vec![0u8; 4096];
     let mut evbytes: Vec<u8> = Vec::new();
+    let mut dialog: Option<Dialog> = None;
+    let mut next_look = 0u64;
 
     loop {
         // Keep the shell running.
@@ -717,6 +828,18 @@ fn main(args: liboos::Args) -> i32 {
         }
 
         let mut busy = false;
+        // A change of the system asks here.
+        if dialog.as_ref().is_some_and(|d| !rights::is_open(d.id)) {
+            // The command was ended meanwhile.
+            dialog = None;
+            con.term.write(b"\n");
+        } else if dialog.is_none() && now >= next_look {
+            next_look = now + 5;
+            if let Some(q) = rights::take(rights::Taker::Console) {
+                dialog = Some(Dialog::start(q, &mut con.term));
+                busy = true;
+            }
+        }
         // Keys.
         loop {
             let ev = screen::key_event();
@@ -727,6 +850,14 @@ fn main(args: liboos::Args) -> i32 {
             busy = true;
             evbytes.clear();
             con.keys.translate(ev, &mut evbytes);
+            if let Some(d) = dialog.as_mut() {
+                if let Some(&b) = evbytes.first() {
+                    if d.key(b, &mut con.term) {
+                        dialog = None;
+                    }
+                }
+                continue;
+            }
             for i in 0..evbytes.len() {
                 let b = evbytes[i];
                 // An escape sequence goes to the reader whole.

@@ -548,7 +548,7 @@ fn wait_and_ask(pid: u32, fg: &[u32]) -> process::Result<process::Status> {
     let start = liboos::uptime_ticks();
     loop {
         if let Some((_, s)) = process::wait(Some(pid), true)? { return Ok(s); }
-        if let Some(q) = liboos::rights::take(true) {
+        if let Some(q) = liboos::rights::take(liboos::rights::Taker::Shell) {
             ask(&q);
             tty::set_foreground(0, fg);
         }

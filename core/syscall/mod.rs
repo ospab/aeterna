@@ -330,11 +330,16 @@ fn proc_signal(pid: u64, signal: u64) -> i64 {
 
 /// 410: rights(op, a, b, c). Questions of programs to the user (core/rights.rs). Only for a
 /// program with the rights of the session: a shell, the desktop.
-/// op 0: take a question; `a` is a buffer of `b` bytes for "program\nwhat it wants to do".
-///       `c` 1: only of programs the caller started (a shell), 0: what no shell has taken.
-///       Returns the number of the question, 0 if there is none.
-/// op 1: answer question `a`: `b` 0 = no, 1 = this time, 2 = always.
+/// op 0: take a question; `a` is a buffer of `b` bytes for "program\nwhat it wants to do", and
+///       for a change of the system a third line: `password <user of the session>` or `confirm`.
+///       `c` 1: only of programs the caller started (a shell), 0: what no shell has taken (the
+///       desktop), 2: only the system dialog (the console server). A change of the system goes
+///       only to the owner of the screen. Returns the number of the question, 0 if there is none.
+/// op 1: answer question `a`: `b` 0 = no, 1 = this time, 2 = always. A change of the system takes
+///       a yes only on the live system.
 /// op 2: 1 if question `a` still waits, else 0.
+/// op 3: approve the change of the system of question `a`: `b` points to "name\0password", `c`
+///       bytes. PermissionDenied: wrong name or password, the question stays open.
 fn rights_ctl(op: u64, a: u64, b: u64, c: u64) -> i64 {
     if !rights::full() {
         return SyscallError::PermissionDenied as i64;
@@ -342,13 +347,22 @@ fn rights_ctl(op: u64, a: u64, b: u64, c: u64) -> i64 {
     match op {
         0 => {
             if !crate::mm::usercopy::range_ok(a, b as usize) { return SyscallError::BadAddress as i64; }
-            let Some((id, prog, sentence)) = rights::take_question(c == 1) else { return 0 };
-            let text = alloc::format!("{}\n{}\0", prog, sentence);
-            let n = text.len().min(b as usize);
-            match crate::mm::usercopy::copy_to_user(a, &text.as_bytes()[..n]) {
-                Ok(()) => id as i64,
+            let taker = match c { 1 => rights::Taker::Shell, 2 => rights::Taker::Console, _ => rights::Taker::Desktop };
+            let Some(q) = rights::take_question(taker) else { return 0 };
+            let kind = match &q.system {
+                Some(rights::Approval::Password(u)) => alloc::format!("\npassword {}", u),
+                Some(rights::Approval::Confirm) => alloc::string::String::from("\nconfirm"),
+                None => alloc::string::String::new(),
+            };
+            let text = alloc::format!("{}\n{}{}\0", q.prog, q.what, kind);
+            if text.len() > b as usize {
+                rights::answer(q.id, rights::Answer::No);
+                return SyscallError::InvalidArgument as i64;
+            }
+            match crate::mm::usercopy::copy_to_user(a, text.as_bytes()) {
+                Ok(()) => q.id as i64,
                 Err(e) => {
-                    rights::answer(id, rights::Answer::No);
+                    rights::answer(q.id, rights::Answer::No);
                     SyscallError::from(e) as i64
                 }
             }
@@ -358,6 +372,18 @@ fn rights_ctl(op: u64, a: u64, b: u64, c: u64) -> i64 {
             if rights::answer(a as u32, answer) { 0 } else { SyscallError::NotFound as i64 }
         }
         2 => rights::question_open(a as u32) as i64,
+        3 => {
+            let req = match crate::mm::usercopy::read_user_bytes(b, c as usize, 256) {
+                Ok(r) => r,
+                Err(e) => return SyscallError::from(e) as i64,
+            };
+            let Ok(text) = core::str::from_utf8(&req) else { return SyscallError::InvalidArgument as i64 };
+            let Some((name, password)) = text.split_once('\0') else { return SyscallError::InvalidArgument as i64 };
+            match rights::answer_system(a as u32, name, password) {
+                Ok(()) => 0,
+                Err(_) => SyscallError::PermissionDenied as i64,
+            }
+        }
         _ => SyscallError::InvalidArgument as i64,
     }
 }

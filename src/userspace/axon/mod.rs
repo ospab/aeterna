@@ -70,7 +70,7 @@ pub fn run(name: &str, args: &[String]) -> bool {
     let joined = || args.join(" ");
     let words: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
     if !crate::core::rights::command_allowed(name, &words) {
-        io::err(&alloc::format!("{}: only an administrator may do this\n", name));
+        io::err(&alloc::format!("{}: this changes the system and was not approved by an administrator\n", name));
         io::set_status(1);
         return true;
     }

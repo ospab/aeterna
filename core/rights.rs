@@ -21,10 +21,17 @@
 //! The coarse capabilities (core/scheduler, `Capability`) are checked as before; rights narrow
 //! them down.
 //!
-//! Rights also say whose session a process belongs to ([`User`]). Administrators may change the
-//! system. Other users write in their own home directory, `/tmp` and `/mnt`, and do not see the
-//! homes of others ([`allowed`], checked by the file system itself, so commands of the kernel obey
-//! it too). Processes of the system, started before anybody logged in, have no user.
+//! Rights also say whose session a process belongs to ([`User`]). Every user, administrators
+//! too, writes in their own home directory, `/tmp` and `/mnt`, and does not see the homes of
+//! others ([`allowed`], checked by the file system itself, so commands of the kernel obey it
+//! too). Processes of the system, started before anybody logged in, have no user.
+//!
+//! A change of the system (a file outside these places, a command such as `mkfs` or `tomato
+//! install`, a program of another user) needs the password of an administrator, typed into a
+//! system dialog ([`elevate`]). Only the command that asked gets the right, and only until it
+//! ends: a command of a shell ([`command_scope`]) or a program with all it starts. An
+//! administrator is a person who may approve such a change, not a session that may do anything.
+//! The homes of others stay closed even then. The live system asks yes or no instead.
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -68,14 +75,20 @@ pub struct User {
 }
 
 impl User {
-    /// May this user touch the path at all, whatever program asks?
+    /// May this user touch the path at all, whatever program asks? The same for administrators.
     fn may(&self, path: &str, write: bool) -> bool {
-        if self.admin { return true; }
-        let own = path.strip_prefix("/home/").and_then(|p| p.strip_prefix(self.name.as_str()))
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        let own = self.own(path);
         if write { own || below(path, "/tmp") || below(path, "/mnt") || below(path, "/dev") }
         else { own || !below(path, "/home") && !under_any(path, &SECRETS) }
     }
+
+    fn own(&self, path: &str) -> bool {
+        path.strip_prefix("/home/").and_then(|p| p.strip_prefix(self.name.as_str()))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+
+    /// In the home of somebody else: closed even after an administrator approved a change.
+    fn foreign(&self, path: &str) -> bool { below(path, "/home") && !self.own(path) }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,17 +116,25 @@ pub struct Rights {
     files: bool,
     /// Not to be asked again: answered with no in this run, or `deny` in USER_DIR.
     denied: Vec<String>,
+    /// An administrator approved a change of the system for this command ([`elevate`]).
+    system: bool,
+    /// A command of a shell runs ([`command_scope`]): an approval lasts until it ends.
+    scope: bool,
 }
 
 impl Rights {
     /// Everything the user may do: the shell, the desktop, kernel threads.
     pub fn full() -> Rights { Rights { full: true, ..Rights::default() } }
 
-    /// The system itself or an administrator.
-    pub fn admin(&self) -> bool { self.user.as_ref().map_or(true, |u| u.admin) }
+    /// The system itself, or a command an administrator approved.
+    pub fn changes_system(&self) -> bool { self.user.is_none() || self.system }
 
     fn may(&self, path: &str, write: bool) -> bool {
-        if !self.user_may(path, write) { return false; }
+        self.user_may(path, write) && self.prog_may(path, write)
+    }
+
+    /// The program part: what its start and its package gave it.
+    fn prog_may(&self, path: &str, write: bool) -> bool {
         if self.full { return true; }
         if closed(path, write) { return false; }
         self.grants.iter().any(|g| (g.write || !write) && (g.path == path || g.tree && below(path, &g.path)))
@@ -121,7 +142,12 @@ impl Rights {
     }
 
     fn user_may(&self, path: &str, write: bool) -> bool {
-        self.user.as_ref().map_or(true, |u| u.may(path, write))
+        self.user.as_ref().map_or(true, |u| u.may(path, write) || self.system && !u.foreign(path))
+    }
+
+    /// Could an approval of an administrator open the path? Not the homes of others.
+    fn approvable(&self, path: &str) -> bool {
+        self.user.as_ref().is_some_and(|u| !u.foreign(path))
     }
 
     fn grant(&mut self, path: String, write: bool, tree: bool) {
@@ -169,6 +195,7 @@ impl Rights {
         self.hosts.retain(|h| parent.host(h));
         self.processes &= parent.processes;
         self.files &= parent.files;
+        self.system &= parent.system;
         self.grants.retain(|g| parent.may(&g.path, g.write)
             && (!g.tree || parent.files || parent.grants.iter().any(|p| p.tree && (p.write || !g.write) && (p.path == g.path || below(&g.path, &p.path)))));
     }
@@ -207,14 +234,14 @@ fn closed(path: &str, write: bool) -> bool { path == SHADOW || write && under_an
 
 // ─── Users ───────────────────────────────────────────────────────────────────
 
-/// Set once somebody who is not an administrator has logged in. Until then the file system skips
-/// the check.
+/// Set once somebody has logged in. Until then the file system skips the check.
 static LIMITED_USERS: AtomicBool = AtomicBool::new(false);
 
-/// The current process becomes the session of this user.
-pub fn become_user(name: &str, admin: bool) {
-    if !admin { LIMITED_USERS.store(true, Ordering::Relaxed); }
-    scheduler::set_current_rights(Arc::new(Rights { user: Some(Arc::new(User { name: name.into(), admin })), ..Rights::full() }));
+/// The current process becomes the session of this user. `system`: the session may change the
+/// system without asking (Recovery, where physical access stands in for the password).
+pub fn become_user(name: &str, admin: bool, system: bool) {
+    LIMITED_USERS.store(true, Ordering::Relaxed);
+    scheduler::set_current_rights(Arc::new(Rights { user: Some(Arc::new(User { name: name.into(), admin })), system, ..Rights::full() }));
 }
 
 /// The session of the kernel console has ended: nobody is logged in to the current process.
@@ -223,12 +250,66 @@ pub fn set_system() { scheduler::set_current_rights(Arc::new(Rights::full())); }
 /// The user of the current process; None: the system itself.
 pub fn user() -> Option<Arc<User>> { scheduler::current_rights().user.clone() }
 
-/// May the current process change the system?
-pub fn admin() -> bool { scheduler::current_rights().admin() }
+/// May the current process change the system without asking?
+pub fn changes_system() -> bool { scheduler::current_rights().changes_system() }
 
-/// Check of the file system (vfs/mod.rs): may the user of the current process do this?
+/// Check of the file system (vfs/mod.rs): may the user of the current process do this? A change
+/// of the system asks for an administrator ([`elevate`]).
 pub fn allowed(path: &str, write: bool) -> bool {
-    !LIMITED_USERS.load(Ordering::Relaxed) || scheduler::current_rights().user_may(&clean(path), write)
+    if !LIMITED_USERS.load(Ordering::Relaxed) { return true; }
+    let path = clean(path);
+    let r = scheduler::current_rights();
+    r.user_may(&path, write) || r.approvable(&path) && elevate(&path_sentence(&path, write))
+}
+
+fn path_sentence(path: &str, write: bool) -> String {
+    if write { format!("change {}", path) } else { format!("read {}", path) }
+}
+
+/// Run one command of a shell: what an administrator approves while it runs ends with it.
+pub fn command_scope<T>(f: impl FnOnce() -> T) -> T {
+    let old = scheduler::current_rights();
+    if old.user.is_none() || old.scope { return f(); }
+    scheduler::set_current_rights(Arc::new(Rights { scope: true, ..(*old).clone() }));
+    let r = f();
+    let now = scheduler::current_rights();
+    // A login or a logout in the command (`su`, `logout`) stays.
+    if now.user == old.user { scheduler::set_current_rights(old) } else {
+        scheduler::set_current_rights(Arc::new(Rights { scope: false, system: false, ..(*now).clone() }));
+    }
+    r
+}
+
+/// A change of the system: ask for an administrator unless the current command has one already.
+/// The shells and the desktop themselves never get the right, only a command they run inside
+/// [`command_scope`] or a program they start. The decision goes to the journal.
+pub fn elevate(what: &str) -> bool {
+    let r = scheduler::current_rights();
+    if r.changes_system() { return true; }
+    if r.full && !r.scope { return false; }
+    // A command of a shell or of the desktop runs in the session itself and has no program of
+    // its own: the journal calls it `session`.
+    let session = r.full || r.prog.is_empty();
+    let key = if session { "session" } else { r.prog.as_str() };
+    let shown = if session { String::from("This command") } else { title(key) };
+    let by = if scheduler::current_pid() == 0 {
+        // The kernel console asks at its own keyboard: nobody else would show the question.
+        crate::userspace::plum::account::approve_at_console(&shown, what)
+    } else {
+        ask_system(&shown, what)
+    };
+    let ok = by.is_some();
+    let asker = r.user.as_ref().map_or("", |u| u.name.as_str());
+    note(key, &match &by {
+        Some(n) if !n.is_empty() => format!("change the system: {} (session of {}, approved by {})", what, asker, n),
+        _ => format!("change the system: {} (session of {})", what, asker),
+    }, ok);
+    if ok {
+        let mut n = (*r).clone();
+        n.system = true;
+        scheduler::set_current_rights(Arc::new(n));
+    }
+    ok
 }
 
 /// Do something in the name of the system for a user who may not do it: check a password, write
@@ -241,9 +322,20 @@ pub fn as_system<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
-/// Commands of the kernel that change the system without going through the file system.
+/// Commands of the kernel that change the system without going through the file system: they
+/// ask for an administrator ([`elevate`]).
 pub fn command_allowed(name: &str, args: &[&str]) -> bool {
-    if admin() { return true; }
+    if changes_system() || reads_only(name, args) { return true; }
+    let mut what = String::from(name);
+    for a in args.iter().take(8) {
+        what.push(' ');
+        what.push_str(a);
+    }
+    elevate(&format!("run {}", what))
+}
+
+/// The command, with these arguments, leaves the system as it is.
+fn reads_only(name: &str, args: &[&str]) -> bool {
     let first = args.first().copied().unwrap_or("");
     match name {
         "mkfs" | "fsck" | "umount" | "unmount" | "install" | "dump_disk" | "netconsole" | "ntpdate" => false,
@@ -287,7 +379,7 @@ pub fn for_program(path: &str, argv: &[&str], envp: &[&str]) -> Arc<Rights> {
     let cwd = env("PWD").unwrap_or("/");
     let name = path.rsplit('/').next().unwrap_or("");
 
-    let mut r = Rights { prog: key_of(&path), user: parent.user.clone(), ..Rights::default() };
+    let mut r = Rights { prog: key_of(&path), user: parent.user.clone(), system: parent.system, ..Rights::default() };
     r.grant(path.clone(), false, false);
     for p in COMMON { r.grant(p.into(), false, true); }
     r.grant(format!("/tmp/{}", name), true, true);
@@ -359,8 +451,8 @@ impl Want {
             Want::Net => r.full || r.net,
             Want::Host(h) => r.host(h),
             Want::Processes => r.full || r.processes,
-            Want::Read(p) => r.may(p, false),
-            Want::Write(p) => r.may(p, true),
+            Want::Read(p) => r.prog_may(p, false),
+            Want::Write(p) => r.prog_may(p, true),
         }
     }
 }
@@ -372,10 +464,10 @@ fn require(want: Want) -> bool {
     let mut ok = want.held(&r);
     if !ok {
         let line = want.line();
-        // What the user may not do, or no program ever, is not asked.
+        // What no program ever may do, or the user not even with an administrator, is not asked.
         let guarded = match &want {
-            Want::Read(p) => closed(p, false) || !r.user_may(p, false),
-            Want::Write(p) => closed(p, true) || !r.user_may(p, true),
+            Want::Read(p) => closed(p, false) || !r.user_may(p, false) && !r.approvable(p),
+            Want::Write(p) => closed(p, true) || !r.user_may(p, true) && !r.approvable(p),
             _ => false,
         };
         if !guarded && !r.denied.iter().any(|d| *d == line) {
@@ -448,9 +540,11 @@ pub fn processes(pid: u32) -> bool {
     started_by(pid, scheduler::current_pid()) || own_process(pid) && require(Want::Processes)
 }
 
-/// Does the process belong to the user of the current one (or may they touch every process)?
+/// Does the process belong to the user of the current one? A process of somebody else, or of the
+/// system, needs an administrator.
 pub fn own_process(pid: u32) -> bool {
-    admin() || scheduler::rights_of(pid).is_some_and(|r| r.user == user())
+    changes_system() || scheduler::rights_of(pid).is_some_and(|r| r.user.is_some() && r.user == user())
+        || elevate(&format!("control process {} of another user or of the system", pid))
 }
 
 /// Did `ancestor` start `pid`, or one of those that led to it? What the kernel's own console
@@ -469,22 +563,33 @@ fn started_by(pid: u32, ancestor: u32) -> bool {
 /// reports that, and programs that look for a file in several places cause no questions.
 pub fn read(path: &str) -> bool {
     let r = scheduler::current_rights();
-    if r.full { return r.user_may(path, false); }
-    !r.may(path, false) && !crate::fs::exists(path) || require(Want::Read(path.into()))
+    if !r.full {
+        if !r.may(path, false) && !crate::fs::exists(path) { return true; }
+        if !require(Want::Read(path.into())) { return false; }
+    }
+    user_ok(path, false)
 }
 
 /// Create, change, remove or rename.
 pub fn write(path: &str) -> bool {
     let r = scheduler::current_rights();
-    if r.full { return r.user_may(path, true); }
-    // A new file in /tmp belongs to the program that makes it.
-    if !r.may(path, true) && below(path, "/tmp") && !crate::fs::exists(path) {
-        let mut n = (*r).clone();
-        n.grant(path.into(), true, true);
-        scheduler::set_current_rights(Arc::new(n));
-        return true;
+    if !r.full {
+        // A new file in /tmp belongs to the program that makes it.
+        if !r.prog_may(path, true) && below(path, "/tmp") && !crate::fs::exists(path) {
+            let mut n = (*r).clone();
+            n.grant(path.into(), true, true);
+            scheduler::set_current_rights(Arc::new(n));
+            return true;
+        }
+        if !require(Want::Write(path.into())) { return false; }
     }
-    require(Want::Write(path.into()))
+    user_ok(path, true)
+}
+
+/// The user part of [`read`] and [`write`], after the program part.
+fn user_ok(path: &str, write: bool) -> bool {
+    let r = scheduler::current_rights();
+    r.user_may(path, write) || r.approvable(path) && elevate(&path_sentence(path, write))
 }
 
 /// Start a program. Installed programs and those of the system may be started by everyone: the
@@ -517,6 +622,11 @@ struct Question {
     /// The process that shows the question (+1); 0 = nobody took it yet.
     shown_by: u32,
     answer: Option<Answer>,
+    /// A change of the system: only an administrator answers yes ([`answer_system`]). The user of
+    /// the session that asks, so the dialog can offer that name.
+    system: Option<String>,
+    /// Who approved it.
+    approved_by: String,
 }
 
 struct State {
@@ -524,12 +634,14 @@ struct State {
     next_id: u32,
     /// Tick at which somebody last looked for questions.
     looked: u64,
+    /// The same for the system dialog: the owner of the screen, or the kernel console.
+    looked_system: u64,
     log: VecDeque<Event>,
 }
 
 const RANK_RIGHTS: u8 = 8;
 static STATE: IrqSpinLock<State> = IrqSpinLock::new("RIGHTS", RANK_RIGHTS,
-    State { question: None, next_id: 1, looked: 0, log: VecDeque::new() });
+    State { question: None, next_id: 1, looked: 0, looked_system: 0, log: VecDeque::new() });
 
 /// Somebody who can ask looks for questions many times a second; after this many ticks of
 /// silence there is nobody.
@@ -540,15 +652,42 @@ fn ticks() -> u64 { crate::arch::x86_64::idt::timer_ticks() }
 
 /// Put the question to the user and wait for the answer.
 fn ask(prog: &str, want: &Want) -> Answer {
+    let (a, _, shown) = put(prog, want.sentence(), None);
+    if !shown { refused_silently(prog, want); }
+    a
+}
+
+/// Ask for an administrator: Some(who approved; empty on the live system), None: no.
+fn ask_system(prog: &str, what: &str) -> Option<String> {
+    let who = user().map_or(String::new(), |u| u.name.clone());
+    match put(prog, what.into(), Some(who)) {
+        (Answer::No, _, shown) => {
+            if !shown {
+                crate::userspace::plum::io::notice(&format!(
+                    "{} was not allowed to change the system ({}): no system dialog to ask in\n", title(prog), what));
+            }
+            None
+        }
+        (_, by, _) => Some(by),
+    }
+}
+
+/// One question at a time: wait for the turn, then for the answer. (answer, approved by, was it
+/// shown to anybody).
+fn put(prog: &str, sentence: String, system: Option<String>) -> (Answer, String, bool) {
     let me = scheduler::current_pid();
     let start = ticks();
+    let is_system = system.is_some();
+    let mut sentence = Some(sentence);
+    let mut system = Some(system);
     let id = loop {
         {
             let mut s = STATE.lock();
             if s.question.is_none() {
                 let id = s.next_id;
                 s.next_id = s.next_id.wrapping_add(1).max(1);
-                s.question = Some(Question { id, pid: me, since: ticks(), prog: prog.into(), sentence: want.sentence(), shown_by: 0, answer: None });
+                s.question = Some(Question { id, pid: me, since: ticks(), prog: prog.into(), sentence: sentence.take().unwrap_or_default(),
+                    shown_by: 0, answer: None, system: system.take().flatten(), approved_by: String::new() });
                 break id;
             }
         }
@@ -558,26 +697,25 @@ fn ask(prog: &str, want: &Want) -> Answer {
         scheduler::park(ticks() + 2);
         let shown_by = {
             let mut s = STATE.lock();
-            let looked = s.looked;
-            let Some(q) = s.question.as_mut().filter(|q| q.id == id) else { return Answer::No };
+            let looked = if is_system { s.looked_system } else { s.looked };
+            let Some(q) = s.question.as_mut().filter(|q| q.id == id) else { return (Answer::No, String::new(), true) };
             if let Some(a) = q.answer {
                 let done = s.question.take();
                 drop(s);
-                drop(done);
-                return a;
+                let by = done.map_or(String::new(), |q| q.approved_by);
+                return (a, by, true);
             }
             if q.shown_by == 0 && ticks().saturating_sub(looked.max(start)) > NOBODY_TICKS {
                 let gone = s.question.take();
                 drop(s);
                 drop(gone);
-                refused_silently(prog, want);
-                return Answer::No;
+                return (Answer::No, String::new(), false);
             }
             q.shown_by
         };
         if shown_by > 1 && !scheduler::task_alive(shown_by - 1) {
             withdraw(id);
-            return Answer::No;
+            return (Answer::No, String::new(), true);
         }
     }
 }
@@ -595,22 +733,68 @@ fn refused_silently(prog: &str, want: &Want) {
         "{} was not allowed to {}  (rights allow {} {})\n", title(prog), want.sentence(), title(prog), want.line()));
 }
 
-/// The next question nobody shows yet: (id, program, what it wants to do). The caller shows it
-/// and must answer. A `shell` takes the questions of the programs it started (and of those they
-/// started); the desktop takes what no shell has taken for a moment.
-pub fn take_question(shell: bool) -> Option<(u32, String, String)> {
+/// Who looks for questions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Taker {
+    /// A shell: the questions of the programs it started (and of those they started).
+    Shell,
+    /// The desktop: what no shell has taken for a moment.
+    Desktop,
+    /// The console server: only the system dialog.
+    Console,
+}
+
+/// A question as the one who shows it sees it.
+pub struct Shown {
+    pub id: u32,
+    pub prog: String,
+    /// Completes "... wants to".
+    pub what: String,
+    pub system: Option<Approval>,
+}
+
+/// How a change of the system is approved.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Approval {
+    /// Name and password of an administrator; the user of the session that asks.
+    Password(String),
+    /// Yes or no (the live system).
+    Confirm,
+}
+
+/// Shows the system dialog: the owner of the screen, or the kernel console when nobody owns it.
+fn system_dialog(pid: u32) -> bool {
+    let owner = crate::arch::x86_64::framebuffer::screen_owner();
+    owner == pid && pid != 0 || owner == 0 && pid == 0
+}
+
+/// The next question nobody shows yet. The caller shows it and must answer. A change of the
+/// system is shown only in the system dialog ([`system_dialog`]), whoever asks for it.
+pub fn take_question(taker: Taker) -> Option<Shown> {
     let me = scheduler::current_pid();
-    let (asker, since) = {
+    let dialog = system_dialog(me);
+    let (asker, since, system) = {
         let mut s = STATE.lock();
-        s.looked = ticks();
+        if taker != Taker::Console { s.looked = ticks(); }
+        if dialog { s.looked_system = ticks(); }
         let q = s.question.as_ref().filter(|q| q.shown_by == 0)?;
-        (q.pid, q.since)
+        (q.pid, q.since, q.system.is_some())
     };
-    if !if shell { started_by(asker, me) } else { ticks().saturating_sub(since) >= SHELL_FIRST_TICKS } { return None; }
+    let mine = if system { dialog } else {
+        match taker {
+            Taker::Shell => started_by(asker, me),
+            Taker::Desktop => ticks().saturating_sub(since) >= SHELL_FIRST_TICKS,
+            Taker::Console => false,
+        }
+    };
+    if !mine { return None; }
     let mut s = STATE.lock();
     let q = s.question.as_mut().filter(|q| q.shown_by == 0)?;
     q.shown_by = me + 1;
-    Some((q.id, title(&q.prog), q.sentence.clone()))
+    let system = q.system.as_ref().map(|u| {
+        if crate::userspace::plum::account::live() { Approval::Confirm } else { Approval::Password(u.clone()) }
+    });
+    Some(Shown { id: q.id, prog: title(&q.prog), what: q.sentence.clone(), system })
 }
 
 /// Is the question still waiting (the program may have been ended)?
@@ -618,14 +802,61 @@ pub fn question_open(id: u32) -> bool {
     STATE.lock().question.as_ref().map_or(false, |q| q.id == id)
 }
 
+/// Answer a question. A change of the system takes a yes only on the live system; elsewhere
+/// [`answer_system`] with a password.
 pub fn answer(id: u32, a: Answer) -> bool {
+    let live = crate::userspace::plum::account::live();
     let mut s = STATE.lock();
     match s.question.as_mut() {
         Some(q) if q.id == id => {
+            if q.system.is_some() && a != Answer::No {
+                // Without a password a yes counts as no: a dialog that does not know the system
+                // question leaves no command waiting for ever.
+                q.answer = Some(if live { Answer::Once } else { Answer::No });
+                return live;
+            }
             q.answer = Some(a);
             true
         }
         _ => false,
+    }
+}
+
+/// The kernel console checked the password itself (plum/account.rs, `approve_at_console`).
+pub fn answer_system_at_console(id: u32, by: &str) -> bool {
+    if scheduler::current_pid() != 0 { return false; }
+    let mut s = STATE.lock();
+    match s.question.as_mut() {
+        Some(q) if q.id == id && q.system.is_some() && q.shown_by == 1 => {
+            q.answer = Some(Answer::Once);
+            q.approved_by = by.into();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Approve the change of the system that question `id` asks for: `name` must be an
+/// administrator and `password` theirs. Only the one who shows the question may answer it.
+/// A wrong password leaves the question open for another try.
+pub fn answer_system(id: u32, name: &str, password: &str) -> Result<(), &'static str> {
+    let me = scheduler::current_pid();
+    let ok = {
+        let s = STATE.lock();
+        s.question.as_ref().is_some_and(|q| q.id == id && q.system.is_some() && q.shown_by == me + 1)
+    };
+    if !ok { return Err("there is no such question"); }
+    if !crate::userspace::plum::account::approves(name, password) {
+        return Err("wrong name or password of an administrator");
+    }
+    let mut s = STATE.lock();
+    match s.question.as_mut() {
+        Some(q) if q.id == id => {
+            q.answer = Some(Answer::Once);
+            q.approved_by = name.into();
+            Ok(())
+        }
+        _ => Err("the question has gone"),
     }
 }
 

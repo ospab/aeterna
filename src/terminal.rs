@@ -810,12 +810,15 @@ fn execute_command(line: &str) {
         framebuffer::pager_begin(pager_hook);
     }
 
-    let direct = !needs_shell(line) && is_console_command(command);
-    if direct {
-        dispatch_console(command, args);
-    } else {
-        ospab_os::plum::run_line(line);
-    }
+    // What an administrator approves for this line ends with it (core/rights.rs).
+    ospab_os::core::rights::command_scope(|| {
+        let direct = !needs_shell(line) && is_console_command(command);
+        if direct {
+            dispatch_console(command, args);
+        } else {
+            ospab_os::plum::run_line(line);
+        }
+    });
 
     if paged {
         framebuffer::pager_end();
@@ -836,7 +839,7 @@ fn dispatch_console(command: &str, args: &str) -> bool {
     use ospab_os::core::rights;
     let words: Vec<&str> = args.split_whitespace().collect();
     if !rights::command_allowed(command, &words) {
-        ospab_os::plum::io::err(&alloc::format!("{}: only an administrator may do this\n", command));
+        ospab_os::plum::io::err(&alloc::format!("{}: this changes the system and was not approved by an administrator\n", command));
         return true;
     }
     match command {

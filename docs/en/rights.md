@@ -42,6 +42,11 @@ that has the whole screen), the answer is no, and the shell prints how to allow 
 A program may see without a question whether a path exists and whether it is a directory. It does
 not see the size of a closed file (it is 0), and it cannot list a closed directory.
 
+What the user may not do either (change `/etc`, write to `/usr`) needs two answers: this question
+for the program, then the password of an administrator for the change of the system
+([Users and login](accounts.md), "Changes of the system"). The approval lasts until the program
+ends. The homes of other users are not asked for: they stay closed.
+
 ## The command `rights`
 
 ```
@@ -90,8 +95,15 @@ A package cannot put files into `/bin`, `/sbin`, `/usr/sbin`, `/usr/lib/sh` and 
 ## The journal
 
 The kernel remembers the last 256 different events: which program used what with a right, and what
-was refused. `rights log` shows them. Files named in the command are in the list too. The journal is
-in memory and is empty after a restart.
+was refused. `rights log` shows them. Files named in the command are in the list too. Changes of
+the system are there as well, with the session that asked and the administrator who approved:
+
+```
+[    48s] allowed session: change the system: run hostname box (session of bob, approved by anna)
+```
+
+`session` is a command of a shell or of the desktop. The journal is in memory and is empty after a
+restart.
 
 ## What this does not cover
 

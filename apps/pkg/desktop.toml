@@ -1,5 +1,5 @@
 name = "desktop"
-version = "0.4.1"
+version = "0.4.2"
 description = "The desk: windows on a plane without an end, with terminal, files, editor and settings"
 arch = "x86_64"
 depends = []

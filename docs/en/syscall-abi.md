@@ -264,10 +264,14 @@ kill the foreground set, returns how many (server only); 5 end of input for the 
 runs (server; the kernel keeps its console off); 9 number of pids in the foreground set. "Server"
 means the Framebuf or System capability.
 
-`rights` operations: 0 take a question (a, b = buffer for "program\nwhat it wants to do"; c = 1 for
-a shell: only programs the caller started; c = 0: what no shell has taken) → number of the
-question, 0 if there is none; 1 answer (a = number, b = 0 no, 1 this time, 2 always); 2 is the
-question with number a still open. Opening, changing and listing files, starting programs,
+`rights` operations: 0 take a question (a, b = buffer for "program\nwhat it wants to do", for a
+change of the system a third line "password <user of the session>" or "confirm" on a live system;
+c = 1 for a shell: only programs the caller started; c = 2 for the console server; c = 0: what no
+shell has taken. Changes of the system go only to the owner of the screen) → number of the
+question, 0 if there is none; 1 answer (a = number, b = 0 no, 1 this time, 2 always; a change of
+the system takes only "no", and "this time" on a live system); 2 is the question with number a
+still open; 3 approve a change of the system (a = number, b, c = "name\0password" of an
+administrator) → 0, or PermissionDenied for a wrong name or password, the question stays open. Opening, changing and listing files, starting programs,
 signals, `connect`, `listen`, `sendto` and `resolve` check the rights of the program. They can wait
 for the answer of the user. A refusal is PermissionDenied (-2).
 

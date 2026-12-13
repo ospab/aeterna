@@ -4,9 +4,10 @@ Copyright (c) 2026 ospab
 
 plum/account — users, passwords, the console login (docs/en/accounts.md).
 
-There is no root. An administrator may change the system, another user only their own files
-(core/rights.rs, `User`). A login makes the calling process the session of the user; what it
-starts inherits that.
+There is no root. A session has the rights of its user, administrators included: their own files
+(core/rights.rs, `User`). A change of the system needs the password of an administrator for that
+one command (`rights::elevate`, `approves`). A login makes the calling process the session of the
+user; what it starts inherits that.
 
 /etc/passwd, one account per line, readable by everybody:
 
@@ -266,7 +267,8 @@ fn save(list: &[Account]) -> Result<(), &'static str> {
     if ok { Ok(()) } else { Err("the accounts could not be written to /etc") }
 }
 
-fn live() -> bool {
+/// The live system or the installer: changes of the system are confirmed with yes or no.
+pub fn live() -> bool {
     matches!(crate::arch::x86_64::boot::cmdline_get("mode"), "live" | "installer")
 }
 
@@ -319,6 +321,45 @@ pub fn check(name: &str, password: &str) -> bool {
 
 pub fn has_no_password(name: &str) -> bool { find(name).is_some_and(|a| a.hash.is_empty()) }
 
+/// May `name` with this password approve a change of the system? An administrator only.
+pub fn approves(name: &str, password: &str) -> bool {
+    let ok = check(name, password);
+    if ok && find(name).is_some_and(|a| a.admin) { return true; }
+    // The right password of somebody who is not an administrator costs as long as a wrong one.
+    if ok { pause(100); }
+    false
+}
+
+/// The names of the administrators.
+pub fn admins() -> Vec<String> { users().into_iter().filter(|a| a.admin).map(|a| a.name).collect() }
+
+/// The system dialog of the kernel console (core/rights.rs, `elevate`): `prog` wants to change
+/// the system. Some(who approved; empty on the live system), None: no.
+pub fn approve_at_console(prog: &str, what: &str) -> Option<String> {
+    let me = current_user();
+    out(&format!("\n{} wants to change the system: {}.\n", prog, what));
+    if live() {
+        out("Allow it? [y/N] ");
+        let a = read_line(false);
+        return matches!(a.trim(), "y" | "Y" | "yes").then(String::new);
+    }
+    let mine = admins().contains(&me);
+    for _ in 0..3 {
+        let name = if mine { me.clone() } else {
+            out("Administrator (empty: cancel): ");
+            let n = String::from(read_line(false).trim());
+            if n.is_empty() { return None; }
+            n
+        };
+        out(&format!("Password of {} (empty: cancel): ", name));
+        let p = read_line(true);
+        if p.is_empty() && !has_no_password(&name) { return None; }
+        if approves(&name, &p) { return Some(name); }
+        wrong("Wrong name or password of an administrator.");
+    }
+    None
+}
+
 fn pause(ticks: u64) {
     let end = crate::arch::x86_64::idt::timer_ticks() + ticks;
     while crate::arch::x86_64::idt::timer_ticks() < end { scheduler::sys_yield(); }
@@ -337,7 +378,8 @@ fn open_session(a: &Account) {
     rights::as_system(|| for d in [a.home.clone(), format!("{}/.config", a.home)] {
         if !crate::fs::exists(&d) { crate::fs::mkdir(&d); }
     });
-    rights::become_user(&a.name, a.admin);
+    // In Recovery physical access stands in for the password: nothing is asked.
+    rights::become_user(&a.name, a.admin, recovery());
 }
 
 /// The account a start without questions uses: `live`, or the one of `autologin`.
@@ -363,24 +405,32 @@ fn confirmed(password: &str) -> Result<(), &'static str> {
     if check(&current_user(), password) { Ok(()) } else { Err("wrong password") }
 }
 
-/// Set a password. One's own needs the old one, that of somebody else the administrator's.
+/// Not approved by an administrator (core/rights.rs, `elevate`).
+const NOT_APPROVED: &str = "this changes the system and was not approved by an administrator";
+
+/// Set a password. One's own needs the old one (`confirm`), that of somebody else an
+/// administrator who approves it.
 pub fn set_password(name: &str, confirm: &str, new: &str) -> Result<(), &'static str> {
-    if name != current_user() && !rights::admin() { return Err("only an administrator may do this"); }
     let mut list = users();
     if !list.iter().any(|a| a.name == name) { list.push(find(name).ok_or("no such user")?); }
-    confirmed(confirm)?;
+    if name == current_user() {
+        confirmed(confirm)?;
+    } else if !rights::elevate(&format!("set the password of {}", name)) {
+        return Err(NOT_APPROVED);
+    }
     for a in list.iter_mut().filter(|a| a.name == name) { a.hash = make_hash_field(new); }
     save(&list)
 }
 
-pub fn add(name: &str, admin: bool, confirm: &str, password: &str) -> Result<(), &'static str> {
-    if !rights::admin() { return Err("only an administrator may do this"); }
+/// Add an account. An administrator approves it; `_confirm` is no longer used.
+pub fn add(name: &str, admin: bool, _confirm: &str, password: &str) -> Result<(), &'static str> {
     if !valid_name(name) { return Err("a name has up to 32 characters a-z 0-9 _ - and begins with a letter; root does not exist here"); }
     if find(name).is_some() { return Err("the user exists already"); }
-    confirmed(confirm)?;
     let mut list = users();
     // On a disk that ran without accounts the first one must be able to manage it.
     if list.is_empty() && !live() && !admin { return Err("the first user has to be an administrator (useradd -a)"); }
+    let kind = if admin { "administrator" } else { "user" };
+    if !rights::elevate(&format!("add the {} {}", kind, name)) { return Err(NOT_APPROVED); }
     let uid = list.iter().map(|a| a.uid + 1).max().unwrap_or(0).max(FIRST_UID);
     let a = Account { name: name.into(), hash: make_hash_field(password), uid, home: format!("/home/{}", name), shell: SHELL_PATH.into(), admin };
     let home = a.home.clone();
@@ -415,15 +465,15 @@ pub fn recovery_add_admin(name: &str, password: &str) -> Result<(), &'static str
     Ok(())
 }
 
-/// Remove the account. The home directory stays.
-pub fn delete(name: &str, confirm: &str) -> Result<(), &'static str> {
-    if !rights::admin() { return Err("only an administrator may do this"); }
+/// Remove the account. The home directory stays. An administrator approves it; `_confirm` is no
+/// longer used.
+pub fn delete(name: &str, _confirm: &str) -> Result<(), &'static str> {
     let mut list = users();
     if !list.iter().any(|a| a.name == name) { return Err("no such user"); }
     if name == current_user() { return Err("this is the user of this session"); }
     list.retain(|a| a.name != name);
     if !list.is_empty() && !live() && !list.iter().any(|a| a.admin) { return Err("this is the last administrator"); }
-    confirmed(confirm)?;
+    if !rights::elevate(&format!("remove the user {}", name)) { return Err(NOT_APPROVED); }
     save(&list)
 }
 
@@ -544,8 +594,9 @@ pub fn console_command(name: &str, args: &str) {
         (_, [n]) if !n.starts_with('-') => n,
         _ => return wrong("usage: passwd [user]  |  useradd [-a] <user>   (-a: an administrator)  |  userdel <user>"),
     };
+    // One's own password needs the old one; anything else an administrator approves.
     let mut confirm = String::new();
-    if !has_no_password(&me) {
+    if name == "passwd" && target == me && !has_no_password(&me) {
         out(&format!("Your password ({}): ", me));
         confirm = read_line(true);
     }

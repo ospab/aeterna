@@ -76,7 +76,8 @@ pub fn kcmd(req_ptr: u64, req_len: u64) -> i64 {
     while BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         scheduler::sys_yield();
     }
-    let (status, text) = run_locked(&cwd, &strings);
+    // An administrator approves a change of the system for this one command.
+    let (status, text) = crate::core::rights::command_scope(|| run_locked(&cwd, &strings));
     BUSY.store(false, Ordering::Release);
 
     let n = text.len().min(out_cap);

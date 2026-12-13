@@ -104,7 +104,9 @@ pub fn command(name: &str, args: &[String]) -> i32 {
             return 2;
         }
     };
-    let own = if me.has_password {
+    // One's own password needs the old one. Anything else asks for an administrator in the
+    // system dialog while the call waits.
+    let own = if name == "passwd" && who == me.name && me.has_password {
         let Some(p) = line(&format!("Your password ({}): ", me.name), true) else { return 130 };
         p
     } else { String::new() };

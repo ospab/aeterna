@@ -29,7 +29,15 @@ N is the build number minus 192 ([Building](docs/en/building.md)).
   [Boot](docs/en/boot.md), "Troubleshooting".
 - Installer: the account page says that a program gets only the rights it is given and that a
   forgotten password is reset in Recovery.
-- `surf` 0.4.1, `desktop` 0.4.1.
+- Administrators ([docs](docs/en/accounts.md), "Changes of the system"): an administrator is a
+  person who approves a change of the system, not a session with more rights. Every session has
+  the rights of a user. A command that changes the system (`/etc`, `/usr`, packages, disks, time,
+  network, accounts, processes of others) asks for the password of an administrator in a system
+  dialog: the kernel console, the console server or a form on the desktop. Only that command gets
+  the right, until it ends. The homes of other users stay closed to administrators too. The live
+  system asks yes or no. `rights log` shows each decision with the session and the administrator.
+  System call 410 has a new operation 3 for the dialog.
+- `surf` 0.4.1, `desktop` 0.4.2.
 - Desktop: a filled window covers the whole screen above the bottom bar. It left a margin on every
   side.
 - Surf: CSS selectors for descendants (`a b`) and children (`a > b`). Tables take the `width` of the

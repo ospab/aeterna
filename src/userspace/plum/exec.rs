@@ -682,9 +682,18 @@ fn run_elf(name: &str, path: &str, image: &[u8], args: &[String]) -> i32 {
 /// Not while a program has the screen or the keyboard: the desktop asks then.
 fn rights_question() {
     use crate::arch::x86_64::{framebuffer, idt, keyboard};
-    use crate::core::rights::{self, Answer};
+    use crate::core::rights::{self, Answer, Approval};
     if framebuffer::screen_owner() != 0 || keyboard::raw_owner() != 0 { return; }
-    let Some((id, prog, what)) = rights::take_question(true) else { return };
+    let Some(q) = rights::take_question(rights::Taker::Shell) else { return };
+    let (id, prog, what) = (q.id, q.prog, q.what);
+    if let Some(Approval::Password(_)) = q.system {
+        // The system dialog of the kernel console.
+        match super::account::approve_at_console(&prog, &what) {
+            Some(by) => { let _ = rights::answer_system_at_console(id, &by); }
+            None => { rights::answer(id, Answer::No); }
+        }
+        return;
+    }
     io::echo(&alloc::format!("\n{} wants to {}.  [o] this time  [a] always  [n] no: ", prog, what));
     // What was typed for the program before the question appeared is not an answer.
     let shown = idt::timer_ticks();

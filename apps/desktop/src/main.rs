@@ -52,6 +52,7 @@ fn own_conf() -> String { format!("{}/.config/desktop.conf", user::home()) }
 const TO_CONSOLE: i32 = 3;
 const LOGIN_BUTTONS: [&str; 3] = ["Console", "Restart", "Power off"];
 const LOCK_BUTTONS: [&str; 2] = ["Restart", "Power off"];
+const SYSTEM_BUTTONS: [&str; 1] = ["Cancel"];
 
 // ─── Requests from the windows ───────────────────────────────────────────────────────────────
 
@@ -298,11 +299,41 @@ impl Desk {
         self.session.desktop.open_gate("Locked", alloc::vec![me.name.clone()], &LOCK_BUTTONS, &mut self.session.bus);
     }
 
+    /// A command waits for an administrator: the form asks for one of them.
+    fn system_question(&self) -> Option<&rights::Question> {
+        self.question.as_ref().filter(|q| matches!(q.system, Some(rights::Approval::Password(_))))
+    }
+
+    /// The system dialog: who of the administrators approves the change, with their password.
+    fn open_system_form(&mut self, user: &str) {
+        let mut admins: Vec<String> = account::users().into_iter().filter(|u| u.1).map(|u| u.0).collect();
+        if let Some(i) = admins.iter().position(|a| a == user) {
+            let me = admins.remove(i);
+            admins.insert(0, me);
+        }
+        self.session.desktop.open_gate("Change of the system", admins, &SYSTEM_BUTTONS, &mut self.session.bus);
+        if let Some(q) = &self.question {
+            let note = format!("{} wants to {}", q.program, q.what);
+            self.session.desktop.gate_note(&note);
+        }
+    }
+
     /// A password was entered at the form.
     fn enter(&mut self) {
         let (name, password) = self.session.desktop.gate_answer();
         self.session.desktop.gate_note("One moment");
         self.frame(); // the check takes a while
+        if let Some(q) = self.system_question() {
+            let (id, note) = (q.id, format!("Wrong name or password. {} wants to {}", q.program, q.what));
+            match rights::approve(id, &name, &password) {
+                Ok(()) => {
+                    self.session.desktop.close_gate();
+                    self.question = None;
+                }
+                Err(()) => self.session.desktop.gate_note(&note),
+            }
+            return;
+        }
         let locked = user::me().is_some();
         match if locked { account::unlock(&password) } else { account::login(&name, &password) } {
             Ok(()) => {
@@ -321,6 +352,13 @@ impl Desk {
 
     /// A button of the form.
     fn form_button(&mut self, n: usize) {
+        if let Some(id) = self.system_question().map(|q| q.id) {
+            // Cancel.
+            rights::answer(id, rights::Answer::No);
+            self.session.desktop.close_gate();
+            self.question = None;
+            return;
+        }
         let list: &[&str] = if user::me().is_some() { &LOCK_BUTTONS } else { &LOGIN_BUTTONS };
         match list.get(n) {
             Some(&"Console") => self.end = Some(TO_CONSOLE),
@@ -333,6 +371,15 @@ impl Desk {
     /// Programs that want something their start did not give them (docs/en/rights.md). One
     /// question at a time, and not over a prompt the user is typing in.
     fn rights(&mut self) {
+        if let Some(id) = self.system_question().map(|q| q.id) {
+            // The command was ended meanwhile.
+            if !rights::is_open(id) {
+                self.session.desktop.close_gate();
+                self.question = None;
+            }
+            return;
+        }
+        if self.session.desktop.gate_open() { return; }
         let desk = &mut self.session.desktop;
         if let Some(q) = &self.question {
             if !rights::is_open(q.id) {
@@ -347,8 +394,12 @@ impl Desk {
             }
             return;
         }
-        self.question = rights::take(false);
+        self.question = rights::take(rights::Taker::Desktop);
         self.question_shown = false;
+        if let Some(rights::Approval::Password(user)) = self.question.as_ref().and_then(|q| q.system.clone()) {
+            self.open_system_form(&user);
+            self.question_shown = true;
+        }
     }
 
     /// The clock of the corner block, read with a background command.
@@ -492,7 +543,7 @@ fn main(_args: liboos::Args) -> i32 {
         let now = screen::clock_ns();
         if now >= next_frame {
             jobs().pump();
-            if !wait { d.rights(); }
+            d.rights();
             d.status();
             animating = d.frame();
             next_frame = if animating && d.vsync {

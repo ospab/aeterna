@@ -14,9 +14,12 @@
 //! | 1 | | all users, one per line: name, `admin` or `user` |
 //! | 2 | name, password | the caller becomes the session of this user |
 //! | 3 | password | is it the password of the user of this session? Also unlocks |
-//! | 4 | name, own password, new password | set a password |
-//! | 5 | name, `admin` or `user`, own password, password | add a user |
-//! | 6 | name, own password | remove a user |
+//! | 4 | name, own password, new password | set a password (the own one needs the old password) |
+//! | 5 | name, `admin` or `user`, own password (unused), password | add a user |
+//! | 6 | name, own password (unused) | remove a user |
+//!
+//! Operations 4 to 6 on somebody else ask for an administrator in the system dialog
+//! (core/rights.rs, `elevate`); the call waits for the answer.
 //! | 7 | | lock: a shell that gets the console asks for the password |
 //! | 8 | | log in without a password where the settings allow it |
 
@@ -56,9 +59,9 @@ pub fn account(op: u64, req: u64, req_len: u64, out: u64, out_cap: u64) -> i64 {
             if ok { acc::set_locked(false); }
             done(ok, "Wrong password")
         }
-        (4, [name, own, new]) => acc::set_password(name, own, new).map(|_| String::new()).map_err(String::from),
-        (5, [name, class, own, new]) => acc::add(name, *class == "admin", own, new).map(|_| String::new()).map_err(String::from),
-        (6, [name, own]) => acc::delete(name, own).map(|_| String::new()).map_err(String::from),
+        (4, [name, own, new]) => rights::command_scope(|| acc::set_password(name, own, new)).map(|_| String::new()).map_err(String::from),
+        (5, [name, class, own, new]) => rights::command_scope(|| acc::add(name, *class == "admin", own, new)).map(|_| String::new()).map_err(String::from),
+        (6, [name, own]) => rights::command_scope(|| acc::delete(name, own)).map(|_| String::new()).map_err(String::from),
         (7, _) => { acc::set_locked(true); Ok(String::new()) }
         (8, _) => done(acc::login_automatic(), "A login is needed"),
         _ => return E::InvalidArgument as i64,
