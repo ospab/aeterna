@@ -243,8 +243,8 @@ fn page_account(cfg: &mut Config) -> Nav {
             None
         },
         &|c, _cur, row| {
-            t(2, row, tr("There is no root user and no permission model yet: every program runs with"), FG_DIM);
-            t(2, row + 1, tr("full rights. The account names you and can protect the login with a password."), FG_DIM);
+            t(2, row, tr("There is no root user. A program gets only the rights you give it. A forgotten"), FG_DIM);
+            t(2, row + 1, tr("password is reset in Recovery, an entry of the boot menu."), FG_DIM);
             if c.pass.len == 0 && !c.autologin { t(2, row + 3, tr("No password: the login prompt accepts an empty password."), FG_WARN); }
         })
 }

@@ -11,6 +11,7 @@ translation and can lag behind.
 - [Disks](disks.md): partitions, `mkfs`, `mount`, FAT32 and AeternaFS.
 - [Packages](packages.md): `tomato`, the signed repository, writing and packaging programs.
 - [Users and login](accounts.md): administrators and users, passwords, login and lock.
+- [Recovery](recovery.md): a forgotten password, a broken update, a disk check.
 - [Rights](rights.md): what a program may use, questions, the journal.
 - [Networking and OSTP](networking.md): addresses, `curl`, DNS, time, the OSTP client.
 - [Desktop and GUI applications](gui.md): the desktop session and its keys; writing a GUI

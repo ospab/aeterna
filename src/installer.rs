@@ -1995,7 +1995,7 @@ impl Globals {
     }
 }
 
-const STD_ENTRIES: [&str; 10] = ["ospab", "desktop", "debug", "previous", "memtest", "firmware", "reboot", "poweroff", "live", "installer"];
+const STD_ENTRIES: [&str; 11] = ["ospab", "desktop", "debug", "recovery", "previous", "memtest", "firmware", "reboot", "poweroff", "live", "installer"];
 
 /// Entry sections of an old config that this installer does not generate itself.
 fn extra_sections(old: &str) -> String {
@@ -2031,6 +2031,8 @@ fn build_cfg(alongside: bool, g: &Globals, previous: bool, extra: &str) -> Strin
     entry("ospab", "ospab.os", kernel, "");
     entry("desktop", "ospab.os Desktop", kernel, "session=desktop");
     entry("debug", "ospab.os (debug)", kernel, "debug=1 selftest=ipc persist=ro");
+    // The loader also chooses it after two boots that did not reach the console.
+    entry("recovery", "ospab.os Recovery", kernel, "mode=recovery");
     if previous { entry("previous", "ospab.os (previous)", old_kernel, ""); }
     s.push_str("[entry memtest]\ntitle = Memory test\ntype = memtest\ncmdline = passes=1\n\n");
     s.push_str("[entry firmware]\ntitle = Firmware settings\ntype = firmware\n\n");

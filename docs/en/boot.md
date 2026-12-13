@@ -263,6 +263,7 @@ The `win` entry above shows on UEFI only.
 | ospab.os | (empty) | default, first |
 | ospab.os Desktop | `session=desktop` | desktop session, logout returns to the console |
 | ospab.os (debug) | `debug=1 selftest=ipc persist=ro` | detail log on screen and serial; IPC self-tests; the saved filesystem layer is read but never written |
+| ospab.os Recovery | `mode=recovery` | [Recovery](recovery.md). Chosen by itself after two boots that did not reach the console. Never remembered as the last choice |
 | Memory test | `passes=1` | see below |
 | Firmware settings | | UEFI only: sets `OsIndications` BOOT_TO_FW_UI and resets; says so if the firmware lacks it |
 | Reboot | | firmware ResetSystem (UEFI) or the methods above (BIOS) |
@@ -292,7 +293,7 @@ the old one on the ESP and arms a boot counter. Files, in the directory of `ospa
 | `BOOTX64.OLD` / `OSPABLDR.OLD` | the previous loader, for manual recovery |
 
 `ospab.cfg` gets an entry "ospab.os (previous)" (`kernel = .../KERNEL.OLD`). You can always pick it
-in the menu.
+in the menu. An installation older than Recovery also gets the entry "ospab.os Recovery".
 
 ### Boot counter and automatic rollback
 
@@ -308,6 +309,7 @@ kernel=/boot/KERNEL
 old=/boot/KERNEL.OLD
 version=1.1.0.191
 previous=1.1.0.190
+boots=0
 ```
 
 Both loaders do the same (`boot/common/update.rs`), UEFI through SimpleFileSystem, BIOS through
@@ -324,6 +326,18 @@ INT 13h:
    countdown boots the previous kernel. The kernel prints a warning line `System update` too.
 4. `failed=1` stays until the next `tomato upgrade` writes a new state. A new update does not
    overwrite `KERNEL.OLD` while the state is `pending` or `failed`.
+
+`boots` counts failed boots of any kind, also without an update:
+
+1. Every start of an `ospab` entry adds 1 to `boots` before the jump, except entries with
+   `mode=recovery`, `mode=live` or `mode=installer`.
+2. When the console is ready, the kernel writes `boots=0`. On the first good boot of an
+   installation without `UPDATE.ST` it creates the file.
+3. With `boots>=2` (and no update on trial) the loader selects the entry with `mode=recovery`,
+   shows the menu with "ospab.os did not reach its console in the last 2 boots. Recovery is
+   selected." and the countdown boots it. Recovery sets `boots=0`.
+4. An automatic rollback sets `boots=0` as well: the previous kernel gets two tries before
+   Recovery.
 
 Rules and limits:
 
@@ -421,15 +435,15 @@ command line, CR0, CR4, EFER, the PAT, the framebuffer address and pitch, and th
 type that covers the framebuffer. In the kernel, `debug=1` copies the serial detail lines to
 the screen once the kernel console is up.
 
-The live menu has two fallback entries for machines that hang early. "safe" passes
-`serial=off smp=off`: the kernel does not touch COM1 and runs on one CPU. "safe + interrupts
-off at exit" also passes `loader.exit=cli`: the UEFI loader disables interrupts before
-ExitBootServices. The UEFI loader itself accesses COM1 only with `serial = yes` in the config.
+For a machine that hangs early, press `e` on an entry and add parameters. `serial=off smp=off`:
+the kernel does not touch COM1 and runs on one CPU. `loader.exit=cli`: the UEFI loader disables
+interrupts before ExitBootServices. The UEFI loader itself accesses COM1 only with `serial = yes`
+in the config.
 
 The UEFI loader allocates all its memory as the standard LoaderData type and records the
 kernel and module ranges itself; the boot memory map marks them kernel-and-modules. Some
 firmware hangs in ExitBootServices when a loader uses OS-defined memory types (0x80000000 and
-up). `loader.memtypes=ospab` restores the old behaviour (menu entry "debug, old memory types").
+up). `loader.memtypes=ospab` restores the old behaviour.
 
 ## Status and limits
 

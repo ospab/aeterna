@@ -54,6 +54,11 @@ logout               end the session
 A name has up to 32 characters: `a-z`, `0-9`, `_` and `-`. It begins with a letter. On a disk
 without accounts the first one has to be an administrator. The last administrator cannot be removed.
 
+## Forgotten password
+
+Start "ospab.os Recovery" from the boot menu ([Recovery](recovery.md)). It sets a new password for
+any user without the old one, and adds an administrator when none can log in.
+
 ## Files
 
 | File | Contents |

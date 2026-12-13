@@ -400,6 +400,13 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
         crate::installer::run();
         // Leaving the installer drops to the normal console.
         framebuffer::clear(COLOR_BG);
+    } else if boot_mode == "recovery" {
+        // The menu runs before the console stack: it must work when the rest does not.
+        boot_log!(Status::Ok, "Recovery", "starting");
+        klog::boot("Entering recovery");
+        ospab_os::recovery::run();
+        // "Console": the plain kernel console, logged in as `live`.
+        framebuffer::clear(COLOR_BG);
     } else {
         // The console stack is written first so the process self-test can run /bin/sh.
         ring3_console = install_console_stack();

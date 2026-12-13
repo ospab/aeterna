@@ -662,6 +662,7 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     // previous kernel, see common/update.rs.
     let mut notice = String::new();
     let mut force_menu = false;
+    let mut recovery = false;
     let mut upd_state: Option<update::State> = None;
     let upd_path = update::state_path(&source);
     if source.starts_with('/') {
@@ -677,7 +678,8 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
                 println!("{}", n);
                 notice = n;
             }
-            force_menu = out.state.failed;
+            force_menu = out.state.failed || out.recovery;
+            recovery = out.recovery;
             upd_state = Some(out.state);
         }
     }
@@ -685,9 +687,9 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     let pal = menu::Palette::new(cfg.theme);
     let mut tm = term::UefiTerm::new();
 
-    // Preselect: remembered entry, else the configured default.
+    // Preselect: remembered entry, else the configured default (Recovery after failed boots).
     let mut selected = cfg.default.min(cfg.entries.len() - 1);
-    if cfg.remember_last {
+    if cfg.remember_last && !recovery {
         let remembered = ops::last_choice()
             .and_then(|id| cfg.entries.iter().position(|e| e.id == id && matches!(e.typ, EntryType::Ospab | EntryType::EfiChainload)));
         if let Some(i) = remembered {
@@ -714,11 +716,13 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
         let entry = &cfg.entries[index];
         match entry.typ {
             EntryType::Ospab => {
-                if cfg.remember_last {
+                // Recovery is never remembered: the next boot is a normal one again.
+                if cfg.remember_last && !entry.cmdline.split_whitespace().any(|w| w == "mode=recovery") {
                     ops::save_choice(&entry.id);
                 }
-                // Trial boot of an updated kernel: one try is used up before the jump.
-                if let Some(next) = upd_state.as_ref().and_then(|s| update::trial_boot(s, &entry.kernel, &mut cmdline)) {
+                // Trial boot of an updated kernel uses one try; a normal boot is counted, so that
+                // Recovery is chosen after boots that never reach the console.
+                if let Some(next) = upd_state.as_ref().and_then(|s| update::before_boot(s, &entry.kernel, &mut cmdline)) {
                     if let Some(b) = update::encode(&next) {
                         if !vol.write_in_place(&upd_path, &b) {
                             println!("update state: cannot write {}", upd_path);

@@ -17,9 +17,18 @@ N is the build number minus 192 ([Building](docs/en/building.md)).
   `hello-gui`.
 - The kernel log of a fault in a program names the instruction, the stack pointer and the error
   code.
+- Recovery ([docs](docs/en/recovery.md)): a boot menu entry of an installed system. It resets a
+  password, adds an administrator, boots the previous kernel, checks the disk and opens a console.
+  The loader selects it by itself after two starts that did not reach the console (`boots=` in
+  `UPDATE.ST`). An older installation gets the entry with the next update.
 
 ### Changed
 
+- Boot menu of the ISO: the "safe mode" entries are gone. One entry for problems is left:
+  "ospab.os (debug)". The ways to boot without the serial port or SMP are written in
+  [Boot](docs/en/boot.md), "Troubleshooting".
+- Installer: the account page says that a program gets only the rights it is given and that a
+  forgotten password is reset in Recovery.
 - `surf` 0.4.1, `desktop` 0.4.1.
 - Desktop: a filled window covers the whole screen above the bottom bar. It left a margin on every
   side.

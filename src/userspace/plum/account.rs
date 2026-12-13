@@ -270,12 +270,17 @@ fn live() -> bool {
     matches!(crate::arch::x86_64::boot::cmdline_get("mode"), "live" | "installer")
 }
 
-/// The account called `name`. `live` exists without an entry on the live system and on a disk
-/// without accounts.
+/// Recovery (`mode=recovery`): whoever sits at the machine works as `live`, without a password.
+pub fn recovery() -> bool {
+    crate::arch::x86_64::boot::cmdline_get("mode") == "recovery"
+}
+
+/// The account called `name`. `live` exists without an entry on the live system, in Recovery and
+/// on a disk without accounts.
 fn find(name: &str) -> Option<Account> {
     let list = users();
     if let Some(a) = list.iter().find(|a| a.name == name) { return Some(a.clone()); }
-    (name == LIVE_USER && (live() || list.is_empty())).then(|| Account {
+    (name == LIVE_USER && (live() || recovery() || list.is_empty())).then(|| Account {
         name: LIVE_USER.into(), hash: String::new(), uid: FIRST_UID - 1, home: format!("/home/{}", LIVE_USER),
         shell: SHELL_PATH.into(), admin: true,
     })
@@ -338,7 +343,7 @@ fn open_session(a: &Account) {
 /// The account a start without questions uses: `live`, or the one of `autologin`.
 fn automatic() -> Option<Account> {
     let list = users();
-    if live() || list.is_empty() { return find(LIVE_USER); }
+    if live() || recovery() || list.is_empty() { return find(LIVE_USER); }
     let (auto, name) = login_conf();
     if !auto { return None; }
     list.iter().find(|a| Some(&a.name) == name.as_ref()).or(list.first()).cloned()
@@ -380,6 +385,31 @@ pub fn add(name: &str, admin: bool, confirm: &str, password: &str) -> Result<(),
     let a = Account { name: name.into(), hash: make_hash_field(password), uid, home: format!("/home/{}", name), shell: SHELL_PATH.into(), admin };
     let home = a.home.clone();
     list.push(a);
+    save(&list)?;
+    rights::as_system(|| crate::fs::exists(&home) || crate::fs::mkdir(&home));
+    Ok(())
+}
+
+// ─── Recovery: physical access stands in for the password ───────────────────
+
+/// Recovery only: a new password for an existing account, without the old one.
+pub fn recovery_set_password(name: &str, new: &str) -> Result<(), &'static str> {
+    if !recovery() { return Err("only in Recovery"); }
+    let mut list = users();
+    let a = list.iter_mut().find(|a| a.name == name).ok_or("no such user")?;
+    a.hash = make_hash_field(new);
+    save(&list)
+}
+
+/// Recovery only: a new administrator, for a system whose administrators cannot log in.
+pub fn recovery_add_admin(name: &str, password: &str) -> Result<(), &'static str> {
+    if !recovery() { return Err("only in Recovery"); }
+    if !valid_name(name) { return Err("a name has up to 32 characters a-z 0-9 _ - and begins with a letter; root does not exist here"); }
+    let mut list = users();
+    if list.iter().any(|a| a.name == name) { return Err("the user exists already"); }
+    let uid = list.iter().map(|a| a.uid + 1).max().unwrap_or(0).max(FIRST_UID);
+    let home = format!("/home/{}", name);
+    list.push(Account { name: name.into(), hash: make_hash_field(password), uid, home: home.clone(), shell: SHELL_PATH.into(), admin: true });
     save(&list)?;
     rights::as_system(|| crate::fs::exists(&home) || crate::fs::mkdir(&home));
     Ok(())
@@ -435,10 +465,10 @@ pub fn user_environment() {
 
 // ─── Console login ───────────────────────────────────────────────────────────
 
-fn out(s: &str) { framebuffer::draw_string(s, io::FG, io::BG); }
+pub(crate) fn out(s: &str) { framebuffer::draw_string(s, io::FG, io::BG); }
 
 /// Read a line from the keyboard with echo (`mask == None`) or `*` per character.
-fn read_line(mask: bool) -> String {
+pub(crate) fn read_line(mask: bool) -> String {
     let mut s = String::new();
     let cw = framebuffer::cell_w();
     loop {
@@ -469,7 +499,7 @@ fn read_line(mask: bool) -> String {
     }
 }
 
-fn wrong(msg: &str) { framebuffer::draw_string(&format!("{}\n", msg), io::FG_ERR, io::BG); }
+pub(crate) fn wrong(msg: &str) { framebuffer::draw_string(&format!("{}\n", msg), io::FG_ERR, io::BG); }
 
 /// Decide who uses the kernel console: log in without a question where that is set up (the live
 /// system, autologin), or ask for a name and a password until they match.
