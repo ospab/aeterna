@@ -99,10 +99,12 @@ fn read_file_data(fat: &Fat, ov: &Ov, hit: &DirHit) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn free_chain(fat: &Fat, ov: &mut Ov, first: u32) -> Result<usize, String> {
-    let chain = fat.chain(ov, first)?;
-    for &c in &chain { fat.set(ov, c, 0)?; }
-    Ok(chain.len())
+fn checked_chain(fat: &Fat, ov: &Ov, h: &DirHit) -> Result<Vec<u32>, String> {
+    let chain = fat.chain(ov, h.cluster)?;
+    if h.is_dir || h.size == 0 || chain.len() != (h.size as usize).div_ceil(fat.spc as usize * 512) {
+        return Err(String::from("Invalid ESP file chain. Check the disk before upgrading."));
+    }
+    Ok(chain)
 }
 
 /// Point a directory entry at new data.
@@ -122,6 +124,8 @@ struct UpPlan {
     wh: Where,
     files: Vec<FileJob>,       // new loader, kernel, ospab.cfg
     old_kernel: (u32, u32),    // first cluster and size of the kernel that becomes KERNEL.OLD
+    backup: Vec<u32>,
+    retire: Vec<u32>,
     replaced_old: bool,        // an older KERNEL.OLD existed and is dropped
     kept_entries: Vec<String>,
     old_cfg_found: bool,
@@ -171,13 +175,21 @@ fn build(inst: &Install, img: &Images) -> Result<UpPlan, String> {
     let cfg_text: &'static [u8] = alloc::boxed::Box::leak(build_cfg(wh.alongside, &globals, true, &extra).into_boxed_str()).as_bytes();
     let kept_entries: Vec<String> = extra.lines().filter_map(|l| l.trim().strip_prefix("[entry ").and_then(|r| r.strip_suffix(']')).map(String::from)).collect();
 
-    // An older KERNEL.OLD goes away (its clusters are freed and its entry is reused)
+    // Keep every live chain allocated until the replacement entries are durable.
+    let backup = checked_chain(&fat, &ov, &k_hit)?;
+    let mut retire = checked_chain(&fat, &ov, &l_hit)?;
+    retire.extend(checked_chain(&fat, &ov, &c_hit)?);
     let mut replaced_old = false;
     if let Some(loc) = dir_loc(&fat, &ov, wh.kernel_dir, NAME_OLD)? {
-        let h = fat.dir_find(&ov, wh.kernel_dir, NAME_OLD)?.unwrap();
-        if h.cluster >= 2 { free_chain(&fat, &mut ov, h.cluster)?; }
+        let h = fat.dir_find(&ov, wh.kernel_dir, NAME_OLD)?.ok_or("Missing backup entry")?;
+        retire.extend(checked_chain(&fat, &ov, &h)?);
         ov.edit(loc.0, "dir-edit")?[loc.1] = 0xE5;
         replaced_old = true;
+    }
+
+    retire.sort_unstable();
+    if retire.windows(2).any(|p| p[0] == p[1]) || backup.iter().any(|c| retire.binary_search(c).is_ok()) {
+        return Err(String::from("Cross-linked ESP files. Check the disk before upgrading."));
     }
 
     // New files into free clusters
@@ -201,10 +213,8 @@ fn build(inst: &Install, img: &Images) -> Result<UpPlan, String> {
     fat.dir_add(&mut ov, wh.kernel_dir, &mk_entry(NAME_KRN, 0x20, 0, files[1].clusters[0], img.kernel.len() as u32))?;
     let cloc = dir_loc(&fat, &ov, wh.kernel_dir, NAME_CFG)?.ok_or_else(|| String::from("ospab.cfg entry not found."))?;
     retarget(&mut ov, cloc, files[2].clusters[0], cfg_text.len() as u32)?;
-    if c_hit.cluster >= 2 { free_chain(&fat, &mut ov, c_hit.cluster)?; }
     let lloc = dir_loc(&fat, &ov, wh.loader_dir, wh.loader_name)?.ok_or_else(|| String::from("Loader entry not found."))?;
     retarget(&mut ov, lloc, files[0].clusters[0], img.efi.len() as u32)?;
-    if l_hit.cluster >= 2 { free_chain(&fat, &mut ov, l_hit.cluster)?; }
 
     // FSInfo counters are stale now: mark them unknown so the next OS recounts.
     if let Some(l) = fat.fsinfo_lba {
@@ -221,7 +231,7 @@ fn build(inst: &Install, img: &Images) -> Result<UpPlan, String> {
     let allowed = alloc::vec![(esp.start, esp.end + 1)];
     Ok(UpPlan {
         esp, fat, ov, wh, files, old_kernel: (k_hit.cluster, k_hit.size), replaced_old, kept_entries,
-        old_cfg_found: old_cfg.is_some(), allowed, total,
+        old_cfg_found: old_cfg.is_some(), allowed, total, backup, retire,
     })
 }
 
@@ -412,6 +422,15 @@ fn execute(inst: &Install, mut plan: UpPlan, img: &Images) {
 
     let mut w = Writer { disk: d.index, allowed: &plan.allowed, total: plan.total, done: 0, last_pm: u64::MAX, errors: 0 };
 
+    // Reject a stale plan before touching file data.
+    let disk = Ov::new(d.index);
+    if plan.fat.chain(&disk, plan.old_kernel.0).as_ref() != Ok(&plan.backup)
+        || plan.files.iter().any(|f| f.clusters.iter().any(|&c| plan.fat.get(&disk, c) != Ok(0))
+            || plan.fat.chain(&plan.ov, f.clusters[0]).as_ref() != Ok(&f.clusters)) {
+        failed(0, "ESP allocation changed or the planned FAT is invalid");
+        return;
+    }
+
     // 1 — file data into free clusters
     up_step(1, St::Running, "");
     for f in &plan.files {
@@ -430,7 +449,15 @@ fn execute(inst: &Install, mut plan: UpPlan, img: &Images) {
     let mut flushed = false;
     while i < order.len() {
         let (rank, lba) = order[i];
-        if rank == 2 && !flushed { disk_flush(d.index); flushed = true; }
+        if rank == 2 && !flushed {
+            disk_flush(d.index);
+            if plan.files.iter().any(|f| plan.fat.chain(&disk, f.clusters[0]).as_ref() != Ok(&f.clusters))
+                || plan.fat.chain(&disk, plan.old_kernel.0).as_ref() != Ok(&plan.backup) {
+                failed(2, "FAT verification failed before directory switch");
+                return;
+            }
+            flushed = true;
+        }
         let mut j = i + 1;
         while j < order.len() && order[j].0 == rank && order[j].1 == order[j - 1].1 + 1 && (j - i) < BATCH { j += 1; }
         let mut buf = Vec::with_capacity((j - i) * 512);
@@ -464,7 +491,7 @@ fn execute(inst: &Install, mut plan: UpPlan, img: &Images) {
     }
     let old = plan.fat.lookup(&rd, &path_of(NAME_OLD, false)).ok().flatten();
     push("KERNEL.OLD (previous kernel)", old.map_or(false, |h| h.cluster == plan.old_kernel.0 && h.size == plan.old_kernel.1
-        && plan.fat.chain(&rd, h.cluster).map_or(false, |c| !c.is_empty())));
+        && plan.fat.chain(&rd, h.cluster).as_ref() == Ok(&plan.backup)));
     let mut sig = [0u8; 512];
     push("ESP boot sector intact", disk_read(d.index, plan.esp.start, 1, &mut sig) && sig[510] == 0x55 && sig[511] == 0xAA);
     let mut same = true;
@@ -475,6 +502,18 @@ fn execute(inst: &Install, mut plan: UpPlan, img: &Images) {
     push("AETERNA data and GPT untouched", same);
     let menu_ok = plan.files[2].data.windows(8).any(|x| x == b"previous");
     push("Menu entry \"previous\"", menu_ok);
+    // Re-read the committed FAT. A failed verification leaves the old chains
+    // allocated, so a failed switch cannot free a still-referenced loader.
+    if checks.iter().all(|c| c.ok) && w.errors == 0 {
+        let mut cleanup = Ov::new(d.index);
+        let mut ok = plan.retire.iter().all(|&c| plan.fat.set(&mut cleanup, c, 0).is_ok());
+        if ok {
+            ok = cleanup.map.iter().all(|(&lba, (sector, _))| w.write(lba, sector));
+            disk_flush(d.index);
+            ok &= cleanup.map.iter().all(|(&lba, (sector, _))| rd.read(lba).as_ref() == Ok(sector));
+        }
+        checks.push(Check { label: "Retired FAT chains", ok });
+    }
     let all_ok = checks.iter().all(|c| c.ok) && w.errors == 0;
     if all_ok { up_step(3, St::Ok, &format!("{} checks passed", checks.len())); }
     else { up_step(3, St::Fail, "some checks failed"); }
