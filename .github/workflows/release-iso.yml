@@ -1,0 +1,63 @@
+name: Release ISO
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  iso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      ISO_PACKAGES: desktop ostp surf sysmon testbox tomato-gui c-examples lua drv-e1000 drv-rtl8139 tcc calc drift
+    steps:
+      - name: Validate release tag
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Prepare build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm xorriso dosfstools mtools nasm
+          rustup toolchain install nightly --profile minimal --component rust-src
+          chmod +x scripts/oos-cc
+      - name: Build native packages
+        run: |
+          bash scripts/build-libc.sh
+          bash apps/c-examples/build.sh
+          bash ports/port.sh build lua tcc
+          bash apps/build.sh
+          git restore --worktree scripts/oos-cc
+      - name: Assemble and verify release image
+        run: |
+          mkdir -p release
+          name="ospab-os-$RELEASE_TAG.iso"
+          export ISO_PATH="$PWD/release/$name" OSPAB_BUILD="${RELEASE_TAG#v}"
+          bash build.sh
+          xorriso -indev "$ISO_PATH" -report_el_torito plain > "$RUNNER_TEMP/boot.txt"
+          grep -q BIOS "$RUNNER_TEMP/boot.txt"
+          grep -q UEFI "$RUNNER_TEMP/boot.txt"
+          xorriso -osirrox on -indev "$ISO_PATH" -extract /packages "$RUNNER_TEMP/packages"
+          i=0
+          for pkg in $ISO_PACKAGES; do
+            i=$((i+1))
+            cmp "$RUNNER_TEMP/packages/p$i.tmt" apps/dist/"$pkg"-[0-9]*.tmt
+          done
+          cd release
+          sha256sum "$name" > "$name.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ospab-os-${{ env.RELEASE_TAG }}
+          path: release/
+          if-no-files-found: error
