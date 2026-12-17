@@ -2,6 +2,12 @@ name: Release ISO
 on:
   push:
     tags: ['v[0-9]*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -11,11 +17,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       ISO_PACKAGES: desktop ostp surf sysmon testbox tomato-gui c-examples lua drv-e1000 drv-rtl8139 tcc calc drift
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Validate release tag
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]'
+      - name: Check out release sources
+        run: |
+          git init
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --depth=1 --no-recurse-submodules origin "refs/tags/$RELEASE_TAG"
+          git checkout --detach FETCH_HEAD
       - name: Prepare build tools
         run: |
           sudo apt-get update
@@ -31,10 +43,9 @@ jobs:
           git restore --worktree scripts/oos-cc
       - name: Assemble and verify release image
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]
           mkdir -p release
-          name="ospab-os-$GITHUB_REF_NAME.iso"
-          export ISO_PATH="$PWD/release/$name" OSPAB_BUILD="${GITHUB_REF_NAME#v}"
+          name="ospab-os-$RELEASE_TAG.iso"
+          export ISO_PATH="$PWD/release/$name" OSPAB_BUILD="${RELEASE_TAG#v}"
           bash build.sh
           xorriso -indev "$ISO_PATH" -report_el_torito plain > "$RUNNER_TEMP/boot.txt"
           grep -q BIOS "$RUNNER_TEMP/boot.txt"
@@ -49,6 +60,6 @@ jobs:
           sha256sum "$name" > "$name.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: ospab-os-${{ github.ref_name }}
+          name: ospab-os-${{ env.RELEASE_TAG }}
           path: release/
           if-no-files-found: error
