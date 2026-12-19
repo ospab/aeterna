@@ -21,17 +21,17 @@ Versions are the ones in `apps/pkg/`. This list does not say what is uploaded to
 
 | Package | Version | Contents |
 |---|---|---|
-| `desktop` | 0.4.1 | the desktop and its applications ([GUI](gui.md)) |
-| `surf` | 0.4.1 | web browser ([Surf](surf.md)) |
-| `sysmon` | 0.2.0 | system monitor ([sysmon](sysmon.md)) |
-| `tomato-gui` | 0.2.0 | package list and installer, the Packages window of the desktop |
-| `ostp` | 0.2.0 | OSTP client and proxy ([Networking](networking.md)) |
-| `testbox` | 0.2.0 | tests and benchmark ([Testing](dev/testing.md)) |
-| `drv-e1000`, `drv-rtl8139` | 0.1.0 | ring-3 network drivers ([Drivers](dev/drivers.md)) |
+| `desktop` | 0.4.3 | the desktop and its applications ([GUI](gui.md)) |
+| `surf` | 0.4.2 | web browser ([Surf](surf.md)) |
+| `sysmon` | 0.2.1 | system monitor ([sysmon](sysmon.md)) |
+| `tomato-gui` | 0.2.1 | package list and installer, the Packages window of the desktop |
+| `ostp` | 0.2.1 | OSTP client and proxy ([Networking](networking.md)) |
+| `testbox` | 0.2.1 | tests and benchmark ([Testing](dev/testing.md)) |
+| `drv-e1000`, `drv-rtl8139` | 0.1.1 | ring-3 network drivers ([Drivers](dev/drivers.md)) |
 | `lua` | 5.4.7-1 | Lua interpreter, built from a recipe ([Port recipes](dev/ports.md)) |
-| `c-examples` | 0.1.0 | C example programs ([C programs](dev/c-programs.md)) |
-| `olang` | 0.1.0 | the `ol` interpreter ([olang](olang.md)) |
-| `drift` | 0.2.0 | game ([drift](drift.md)) |
+| `c-examples` | 0.2.1 | C example programs ([C programs](dev/c-programs.md)) |
+| `olang` | 0.1.1 | the `ol` interpreter ([olang](olang.md)) |
+| `drift` | 0.2.2 | game ([drift](drift.md)) |
 | `beeb` | 0.1.2 | BBC Micro emulator ([beeb](beeb.md)) |
 | `gfxtest`, `tone` | 0.1.0 | screen and sound tests |
 | `hello-tmt`, `cowsay`, `calc`, `hello-gui` | 0.1.0 | sample programs; `ospab-apps` 0.1.0 installs the first three |
