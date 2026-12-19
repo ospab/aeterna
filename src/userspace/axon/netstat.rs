@@ -36,7 +36,7 @@ pub fn run(_args: &str) {
     use crate::net;
 
     if !net::is_up() {
-        err("netstat: no NIC up\n");
+        err("netstat: no NIC initialized\n");
         return;
     }
 
@@ -47,7 +47,7 @@ pub fn run(_args: &str) {
     let nic = net::nic_name();
 
     // ── Interface table ────────────────────────────────────────────────
-    hl("  Interface    MAC                  IP              Status    RX        TX\n");
+    hl("  Interface    MAC                  IP              Link    RX        TX\n");
     dim("  -------------------------------------------------------------------------\n");
 
     puts("  ");
@@ -61,8 +61,13 @@ pub fn run(_args: &str) {
     puts(&ip_s);
     for _ in 0..(16usize.saturating_sub(ip_s.len())) { puts(" "); }
 
-    ok("Up");
-    puts("      ");
+    if net::link_up() {
+        ok("Up");
+        puts("      ");
+    } else {
+        crate::userspace::plum::io::out_c("Down", FG_ERR);
+        puts("    ");
+    }
     let rx_s = format!("{}", rx);
     puts(&rx_s);
     for _ in 0..(10usize.saturating_sub(rx_s.len())) { puts(" "); }
@@ -76,18 +81,33 @@ pub fn run(_args: &str) {
 
     let mut cache = [([0u8; 4], [0u8; 6]); 16];
     let n = net::arp::cache_entries(&mut cache);
-    if n == 0 {
-        let gw = unsafe { net::GATEWAY_IP };
-        let gw_mac = unsafe { net::GATEWAY_MAC };
-        puts(&format!("  {}.{}.{}.{}  ", gw[0], gw[1], gw[2], gw[3]));
-        draw_mac(&gw_mac, FG_DIM);
-        puts("  (gateway, fallback)\n");
+    let entries = &cache[..n];
+    if entries.is_empty() {
+        dim("  (no fresh entries)\n");
+    }
+    for (cip, cmac) in entries {
+        puts(&format!("  {}.{}.{}.{}  ", cip[0], cip[1], cip[2], cip[3]));
+        draw_mac(cmac, FG_DIM);
+        puts("\n");
+    }
+
+    let gw = unsafe { net::GATEWAY_IP };
+    if gw == [0; 4] {
+        dim("Default gateway: not configured\n");
+        return;
+    }
+    puts(&format!("Default gateway: {}.{}.{}.{}  ", gw[0], gw[1], gw[2], gw[3]));
+    let is_resolved = |mac: &[u8; 6]| *mac != [0; 6] && *mac != [0xFF; 6];
+    if let Some((_, mac)) = entries.iter().find(|(ip, mac)| *ip == gw && is_resolved(mac)) {
+        draw_mac(mac, FG_DIM);
+        puts("  (ARP cache)\n");
     } else {
-        for i in 0..n {
-            let (cip, cmac) = cache[i];
-            puts(&format!("  {}.{}.{}.{}  ", cip[0], cip[1], cip[2], cip[3]));
-            draw_mac(&cmac, FG_DIM);
-            puts("\n");
+        let last = unsafe { net::GATEWAY_MAC };
+        if is_resolved(&last) {
+            draw_mac(&last, FG_DIM);
+            dim("  (last known; no fresh ARP entry)\n");
+        } else {
+            dim("(ARP unresolved)\n");
         }
     }
 }
