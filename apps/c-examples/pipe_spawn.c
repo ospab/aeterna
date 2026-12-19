@@ -5,10 +5,12 @@
  * and its standard output the write end of another one: the program writes a text, closes
  * the pipe, reads the text back and takes the exit code. The second time c-cat is asked for
  * a file that does not exist and must exit with 1. There is no fork: a child is started with
- * posix_spawn and gets only the descriptors the file actions give it. */
+ * posix_spawn and gets only the descriptors the file actions give it.
+ * `c-pipe --self-pipe` checks nonblocking wake readiness, saturation, drain and EOF. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,8 +41,90 @@ static int start(pid_t *pid, int in_fd, int out_fd, char *const argv[])
     return e;
 }
 
-int main(void)
+/* The Wayland stop watcher needs an actual readable wake, not eventfd counters. */
+static int would_block(void)
 {
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+}
+
+static int pipe_flags(int fd)
+{
+    int fd_flags = fcntl(fd, F_GETFD);
+    int status_flags = fcntl(fd, F_GETFL);
+    return fd_flags >= 0 && (fd_flags & FD_CLOEXEC) &&
+           status_flags >= 0 && (status_flags & O_NONBLOCK);
+}
+
+static int self_pipe(void)
+{
+    int p[2];
+    struct pollfd read_end;
+    unsigned char bytes[1024] = {0};
+    const unsigned char wake = 0x5a;
+    unsigned char received;
+    size_t written = 0, drained = 0;
+    const char *check;
+    ssize_t n;
+
+    if (pipe2(p, O_NONBLOCK | O_CLOEXEC)) return fail("self-pipe: pipe2");
+    read_end = (struct pollfd){ .fd = p[0], .events = POLLIN };
+
+    check = "self-pipe: nonblocking and close-on-exec on both ends";
+    if (!pipe_flags(p[0]) || !pipe_flags(p[1])) goto bad;
+    check = "self-pipe: empty while the writer remains open";
+    if (poll(&read_end, 1, 0) != 0 ||
+        read(p[0], &received, 1) != -1 || !would_block()) goto bad;
+
+    check = "self-pipe: one byte makes the watcher ready";
+    if (write(p[1], &wake, 1) != 1 || poll(&read_end, 1, 0) != 1 ||
+        !(read_end.revents & POLLIN) ||
+        read(p[0], &received, 1) != 1 || received != wake) goto bad;
+
+    /* The target pipe holds 16 KiB. Stop after at most 64 KiB of writes. */
+    check = "self-pipe: a saturated watcher already has a pending wake";
+    for (int i = 0; i < 64; i++) {
+        n = write(p[1], bytes, sizeof bytes);
+        if (n == -1 && would_block()) break;
+        if (n <= 0) goto bad;
+        written += (size_t)n;
+    }
+    if (written == 0 || write(p[1], &wake, 1) != -1 || !would_block() ||
+        poll(&read_end, 1, 0) != 1 || !(read_end.revents & POLLIN)) goto bad;
+
+    check = "self-pipe: drain clears readiness and re-arms the watcher";
+    for (int i = 0; i < 64 && drained < written; i++) {
+        n = read(p[0], bytes, sizeof bytes);
+        if (n <= 0) goto bad;
+        drained += (size_t)n;
+    }
+    if (drained != written || read(p[0], &received, 1) != -1 || !would_block() ||
+        poll(&read_end, 1, 0) != 0) goto bad;
+
+    check = "self-pipe: pending byte survives close and then reads EOF";
+    if (write(p[1], &wake, 1) != 1) goto bad;
+    close(p[1]);
+    p[1] = -1;
+    if (poll(&read_end, 1, 0) != 1 ||
+        (read_end.revents & (POLLIN | POLLHUP)) != (POLLIN | POLLHUP) ||
+        read(p[0], &received, 1) != 1 || received != wake ||
+        read(p[0], &received, 1) != 0) goto bad;
+    close(p[0]);
+    puts("c-pipe: self-pipe wake, saturation, drain and EOF: ok");
+    return 0;
+
+bad:
+    {
+        int saved = errno;
+        close(p[0]);
+        if (p[1] >= 0) close(p[1]);
+        errno = saved;
+        return fail(check);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "--self-pipe")) return self_pipe();
     const char text[] = "line one\nline two\nline three\n";
     char back[128];
     int to_child[2], from_child[2], status, e;
