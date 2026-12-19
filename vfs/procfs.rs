@@ -104,6 +104,8 @@ impl ProcFsInstance {
     }
 
     /// `cpu <busy> <idle>` in 100 Hz timer ticks summed over all CPUs, `ticks <total>`,
+    /// `scheduler_ticks <total>` in raw scheduler timer interrupts across all CPUs (same
+    /// units as the per-task counters in /proc/processes, not wall-clock ticks),
     /// `processes <n>`, then one `cpuN <busy> <idle> <switches> <ipis> <tlb_flushes>` line per
     /// online CPU (busy/idle in 100 Hz ticks of that CPU). Idle = ticks spent in the idle
     /// task of the CPU (on CPU 0 the boot task that runs the console); busy = every other task.
@@ -111,12 +113,13 @@ impl ProcFsInstance {
         use core::sync::atomic::Ordering::Relaxed;
         let (busy, idle) = crate::core::scheduler::cpu_ticks_total();
         let mut s = format!(
-            "cpu {} {}\nticks {}\nhz {}\nprocesses {}\ncpus {}\n",
+            "cpu {} {}\nticks {}\nhz {}\nprocesses {}\ncpus {}\nscheduler_ticks {}\n",
             busy / 10, idle / 10,
             crate::arch::x86_64::idt::timer_ticks(),
             TIMER_HZ,
             crate::core::scheduler::task_count(),
-            crate::arch::x86_64::percpu::online_count()
+            crate::arch::x86_64::percpu::online_count(),
+            busy.saturating_add(idle)
         );
         for n in 0..crate::arch::x86_64::percpu::MAX_CPUS {
             let p = crate::arch::x86_64::percpu::cpu(n);

@@ -1,198 +1,104 @@
 /*
- * ps — process status from /sys/status
- *
- * Standalone logical unit.  Does NOT call scheduler APIs directly.
- * Instead it reads /sys/status from VFS and parses the output \u2014
- * exactly like a real userspace binary would via /proc.
- *
- * Usage: ps
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Copyright (c) 2026 ospab
  */
 
-extern crate alloc;
+//! Process listing from a single live procfs snapshot.
 
-const FG: u32     = 0x00FFFFFF;
-const FG_OK: u32  = 0x0000FF00;
-const FG_ERR: u32 = 0x00FF4444;
-const FG_DIM: u32 = 0x00AAAAAA;
-const FG_HL: u32  = 0x00FFCC00;
-const BG: u32     = 0x00000000;
+use alloc::string::String;
+use core::fmt::Write;
 
-fn puts(s: &str)  { crate::userspace::plum::io::out_c(s, FG); }
-fn hl(s: &str)    { crate::userspace::plum::io::out_c(s, FG_HL); }
-fn dim(s: &str)   { crate::userspace::plum::io::out_c(s, FG_DIM); }
+use crate::userspace::plum::io;
 
-fn state_color(state: &str, s: &str) {
-    let color = if state.starts_with("running") {
-        FG_OK
-    } else if state.starts_with("dead") {
-        FG_ERR
-    } else {
-        FG_DIM
-    };
-    crate::userspace::plum::io::out_c(s, color);
-}
+const HEADER: &str = "PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME";
+const USAGE: &str = "usage: ps [aux]\n";
 
-/// Refresh /sys/status by reading the live task table and writing it to VFS.
-/// This is the in-kernel equivalent of what a real /proc subsystem would do.
-fn write_sys_status() {
-    use crate::core::scheduler::{get_tasks, TaskSnapshot, TaskState, Priority, name_from_snapshot};
-    use alloc::vec::Vec;
-
-    let mut snap = [TaskSnapshot {
-        pid: 0, priority: Priority::Idle, state: TaskState::Dead,
-        cr3: 0, cpu_ticks: 0, memory_bytes: 0, name: [0; 24], name_len: 0,
-    }; 64];
-    let n = get_tasks(&mut snap);
-
-    let mut out: Vec<u8> = Vec::with_capacity(n * 48 + 64);
-    for &b in b"PID   TICKS      STATE    NAME\n" { out.push(b); }
-    for &b in b"---   -----      -----    ----\n" { out.push(b); }
-
-    for s in snap.iter().take(n) {
-        // PID
-        let pid_s = dec_u64(s.pid as u64);
-        push_str(&mut out, &pid_s);
-        pad(&mut out, pid_s.len(), 6);
-
-        // Ticks
-        let tick_s = dec_u64(s.cpu_ticks);
-        push_str(&mut out, &tick_s);
-        pad(&mut out, tick_s.len(), 11);
-
-        // State (9 chars fixed)
-        let state: &[u8] = match s.state {
-            TaskState::Running => b"Running  ",
-            TaskState::Ready   => b"Ready    ",
-            TaskState::Waiting => b"Waiting  ",
-            TaskState::Dead    => b"Dead     ",
-        };
-        for &b in state { out.push(b); }
-
-        // Name
-        let name = name_from_snapshot(s);
-        for b in name.bytes() { out.push(b); }
-        out.push(b'\n');
+fn listing(snapshot: &[u8], extended: bool) -> Option<String> {
+    let mut lines = core::str::from_utf8(snapshot).ok()?.lines();
+    if lines.next()? != HEADER {
+        return None;
     }
 
-    crate::fs::write_file("/sys/status", &out);
-}
-
-fn dec_u64(mut n: u64) -> alloc::string::String {
-    if n == 0 { return alloc::string::String::from("0"); }
-    let mut buf = [0u8; 20];
-    let mut i = 0usize;
-    while n > 0 { buf[i] = b'0' + (n % 10) as u8; n /= 10; i += 1; }
-    buf[..i].reverse();
-    alloc::string::String::from(core::str::from_utf8(&buf[..i]).unwrap_or("?"))
-}
-
-fn push_str(v: &mut alloc::vec::Vec<u8>, s: &str) {
-    for b in s.bytes() { v.push(b); }
-}
-
-fn pad(v: &mut alloc::vec::Vec<u8>, cur: usize, target: usize) {
-    for _ in cur..target { v.push(b' '); }
-}
-
-/// Entry point: refreshes /sys/status via scheduler APIs, then reads and
-/// displays it \u2014 exactly like a real userspace binary reading /proc/ps.
-pub fn run(args: &str) {
-    // `ps aux` (or -a/-e/-x/-f) is the same listing with PRIO and MEM added.
-    let aux = args.split_whitespace().any(|a| {
-        let a = a.trim_start_matches('-');
-        !a.is_empty() && a.chars().all(|c| "auxef".contains(c))
-    });
-    let extra: alloc::vec::Vec<(u32, &'static str, u64)> = if aux {
-        use crate::core::scheduler::{get_tasks, TaskSnapshot, TaskState, Priority};
-        let mut snap = [TaskSnapshot {
-            pid: 0, priority: Priority::Idle, state: TaskState::Dead,
-            cr3: 0, cpu_ticks: 0, memory_bytes: 0, name: [0; 24], name_len: 0,
-        }; 64];
-        let n = get_tasks(&mut snap);
-        snap.iter().take(n).map(|s| (s.pid as u32, match s.priority {
-            Priority::Idle => "idle", Priority::Normal => "normal", Priority::System => "system",
-            Priority::RealTime => "rt", Priority::Compute => "compute",
-        }, s.memory_bytes as u64)).collect()
+    let mut out = String::new();
+    if extended {
+        writeln!(out, "{:>5} {:>12} {:<8} {:<6} {:>15}  NAME",
+            "PID", "CPU_TICKS", "STATE", "PRIO", "CHARGED_KiB").ok()?;
     } else {
-        alloc::vec::Vec::new()
-    };
-    // Step 1: refresh /sys/status \u2014 write current task snapshot to VFS.
-    // In true userspace this would be a kernel syscall; here it's an in-kernel
-    // call to the same function used by the boot sequence.
-    write_sys_status();
+        writeln!(out, "{:>5} {:>12} {:<8} NAME", "PID", "CPU_TICKS", "STATE").ok()?;
+    }
+    for line in lines {
+        let mut fields = line.splitn(7, ' ');
+        let pid: u32 = fields.next()?.parse().ok()?;
+        let state = fields.next()?;
+        let prio = fields.next()?;
+        let _: u32 = fields.next()?.parse().ok()?;
+        let cpu_ticks: u64 = fields.next()?.parse().ok()?;
+        let mem_kib: u64 = fields.next()?.parse().ok()?;
+        let name = fields.next()?;
+        if state.is_empty() || prio.is_empty() || name.is_empty() {
+            return None;
+        }
+        if extended {
+            writeln!(out, "{pid:>5} {cpu_ticks:>12} {state:<8} {prio:<6} {mem_kib:>15}  {name}").ok()?;
+        } else {
+            writeln!(out, "{pid:>5} {cpu_ticks:>12} {state:<8} {name}").ok()?;
+        }
+    }
+    Some(out)
+}
 
-    // Step 2: read /sys/status from VFS and parse it.
-    let data = match crate::fs::read_file("/sys/status") {
-        Some(d) => d,
+/// Print a live process snapshot. `aux` adds priority and charged memory.
+pub fn run(args: &[String]) {
+    let extended = match args {
+        [] => false,
+        [arg] if arg == "aux" => true,
+        [arg] if arg == "-h" || arg == "--help" => {
+            io::out(USAGE);
+            io::out("aux  include priority and memory charged by the kernel (KiB)\n");
+            return;
+        }
+        _ => {
+            io::err("ps: unsupported arguments\n");
+            io::err(USAGE);
+            io::set_status(2);
+            return;
+        }
+    };
+
+    let Some(snapshot) = crate::fs::read_file("/proc/processes") else {
+        io::err("ps: cannot read /proc/processes\n");
+        io::set_status(1);
+        return;
+    };
+    match listing(&snapshot, extended) {
+        Some(text) => io::out(&text),
         None => {
-            crate::userspace::plum::io::err("ps: /sys/status not found\n");
-            return;
+            io::err("ps: invalid /proc/processes snapshot\n");
+            io::set_status(1);
         }
-    };
-
-    let text = match core::str::from_utf8(&data) {
-        Ok(t) => t,
-        Err(_) => {
-            crate::userspace::plum::io::err("ps: /sys/status is not valid UTF-8\n");
-            return;
-        }
-    };
-
-    // Column header (our own formatting, nicer than raw file)
-    if aux {
-        hl("  PID   TICKS      STATE    PRIO     MEM(KiB)  NAME\n");
-    } else {
-        hl("  PID   TICKS      STATE    NAME\n");
     }
-    dim("  --------------------------------\n");
+}
 
-    // Skip the two header lines from /sys/status, parse data lines
-    let mut line_num = 0usize;
-    for line in text.lines() {
-        line_num += 1;
-        if line_num <= 2 { continue; } // skip PID header + dash line
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
 
-        // Format is: PID(6) TICKS(11) STATE(9) NAME
-        // Fields are fixed-width padded with spaces.
-        let pid   = line.get(0..6).map(|s| s.trim()).unwrap_or("-");
-        let ticks = line.get(6..17).map(|s| s.trim()).unwrap_or("-");
-        let state = line.get(17..26).map(|s| s.trim()).unwrap_or("-");
-        let name  = line.get(26..).map(|s| s.trim()).unwrap_or("?");
-
-        // PID
-        puts("  ");
-        puts(pid);
-        for _ in pid.len()..6 { puts(" "); }
-
-        // Ticks
-        puts(ticks);
-        for _ in ticks.len()..11 { puts(" "); }
-
-        // State (coloured)
-        state_color(state, state);
-        for _ in state.len()..9 { puts(" "); }
-
-        if aux {
-            let pidn: u32 = pid.parse().unwrap_or(u32::MAX);
-            let (prio, mem) = extra.iter().find(|e| e.0 == pidn).map(|e| (e.1, e.2)).unwrap_or(("-", 0));
-            puts(prio);
-            for _ in prio.len()..9 { puts(" "); }
-            let m = alloc::format!("{}", mem / 1024);
-            puts(&m);
-            for _ in m.len()..10 { puts(" "); }
-        }
-
-        // Name
-        hl(name.trim());
-        puts("\n");
+    #[test]
+    fn reports_one_snapshot_without_truncating_large_fields_or_names() {
+        let snapshot = format!("{HEADER}\n1234567 running norm 1 18446744073709551615 12345678 thread with spaces\n");
+        let text = listing(snapshot.as_bytes(), true).unwrap();
+        assert!(text.contains("CHARGED_KiB"));
+        assert!(text.contains("18446744073709551615"));
+        assert!(text.contains("12345678"));
+        assert!(text.contains("thread with spaces"));
+        assert!(!listing(snapshot.as_bytes(), false).unwrap().contains("12345678 "));
     }
 
-    if line_num <= 2 {
-        dim("  (no tasks)\n");
-    } else if line_num == 3 {
-        // Only the boot thread is alive: everything still runs inside it.
-        dim("\n  PID 0 is the kernel itself: the shell, coreutils, drivers and the network\n");
-        dim("  stack all run in it (ring 0). Separate processes appear only for ring-3\n");
-        dim("  programs; the boot self-tests run and exit before the console starts.\n");
+    #[test]
+    fn rejects_missing_or_invalid_counters() {
+        assert!(listing(b"", true).is_none());
+        let snapshot = format!("{HEADER}\n4 waiting norm 1 180 unknown test\n");
+        assert!(listing(snapshot.as_bytes(), true).is_none());
     }
 }

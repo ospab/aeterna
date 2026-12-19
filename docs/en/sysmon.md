@@ -2,7 +2,8 @@
 
 `sysmon` shows CPU load, memory, processes, network and disk traffic. It comes in two versions
 from one package: a full-screen text version and a desktop application (System Monitor).
-Both read the same `/proc` files once per second. No value is estimated or made up.
+Both read the same `/proc` files once per second. Missing measurements are shown as
+`n/a`; zero means a measured zero.
 
 ## Text version
 
@@ -31,7 +32,7 @@ Network (rx/tx graphs and totals), Disks (read/write graphs and per-disk counter
 
 | File | Content |
 | --- | --- |
-| `/proc/stat` | `cpu <busy> <idle>` timer ticks (100 Hz), `ticks`, `hz`, `processes` |
+| `/proc/stat` | Busy and idle counters, uptime ticks and rate, process count, and `scheduler_ticks` summed across CPUs |
 | `/proc/processes` | pid, state, priority, threads, CPU ticks, memory (KiB), name |
 | `/proc/meminfo` | physical memory and kernel heap |
 | `/proc/net/dev` | bytes and packets of the active network interface, link state |
@@ -39,8 +40,9 @@ Network (rx/tx graphs and totals), Disks (read/write graphs and per-disk counter
 | `/proc/cpuinfo`, `/proc/interrupts` | CPU model and frequency, interrupt counters |
 
 CPU load is the share of timer ticks spent outside the boot/idle task (kernel task 0).
-Per-process CPU is the change of its tick count between two samples divided by the elapsed
-ticks. Rates are counter differences divided by elapsed time. Every task counts as one thread.
+Per-process CPU divides the change in task ticks by the change in all-CPU scheduler ticks.
+It is a share of the whole machine: one saturated core out of two is about 50%. Rates divide
+counter changes by monotonic elapsed time. Every task counts as one thread.
 Memory per process is what the kernel charged to the task. Disk counters count requests that
 pass through the kernel block layer (`drivers::read` and `drivers::write`). Drivers that run in
 ring 3 are not counted.

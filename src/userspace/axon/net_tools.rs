@@ -769,28 +769,13 @@ fn print_http_bytes(data: &[u8], color: u32) {
     }
 }
 
-pub fn cmd_curl(args: &str) {
+/// Run AETERNA's built-in HTTP client with shell-expanded arguments.
+pub fn cmd_curl(args: &[alloc::string::String]) {
     use alloc::string::String;
     use alloc::vec::Vec;
+    use crate::userspace::plum::io::{err, set_status};
 
-    let args = args.trim();
-    if args.is_empty() {
-        err("curl: missing URL\n");
-        dim("Usage: curl [-IiLvs] [-o file] [-H hdr] [-X method] [-d data] <URL>\n");
-        dim("  -o / --output    write the body to a file (up to 512 KiB)\n");
-        dim("  -I / --head      HEAD request: print headers only\n");
-        dim("  -i / --include   Include response headers in output\n");
-        dim("  -v / --verbose   Verbose (show request + response)\n");
-        dim("  -L / --location  Follow redirects\n");
-        dim("  -H hdr           Add custom request header\n");
-        dim("  -X method        Override HTTP method\n");
-        dim("  -d data          POST data\n");
-        return;
-    }
-
-    if !crate::userspace::net::is_up() { err("curl: network is down\n"); return; }
-
-    // ── Parse flags ───────────────────────────────────────────────────────────
+    set_status(2);
     let mut head_only   = false; // -I / --head
     let mut inc_hdrs    = false; // -i / --include
     let mut verbose     = false; // -v / --verbose
@@ -799,27 +784,78 @@ pub fn cmd_curl(args: &str) {
     let mut method_ovrd = "";
     let mut post_data   = "";
     let mut out_file    = "";
-    let mut url_raw     = "";
+    let mut url_raw     = None;
     let mut extra: Vec<&str> = Vec::new();
-    {
-        let mut it = args.split_ascii_whitespace();
-        while let Some(tok) = it.next() {
+    let mut options = true;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(tok) = it.next() {
+        if options {
             match tok {
-                "-I" | "--head"      => head_only   = true,
-                "-i" | "--include"   => inc_hdrs    = true,
-                "-v" | "--verbose"   => verbose     = true,
-                "-s" | "--silent"    => silent      = true,
-                "-L" | "--location"  => follow      = true,
-                "-H" | "--header"    => { extra.push(it.next().unwrap_or("")); }
-                "-X" | "--request"   => { method_ovrd = it.next().unwrap_or(""); }
-                "-d" | "--data"      => { post_data  = it.next().unwrap_or(""); }
-                "-o" | "--output"    => { out_file = it.next().unwrap_or(""); }
-                _ if !tok.starts_with('-') => url_raw = tok,
+                "--" => { options = false; continue; }
+                "-h" | "--help" => {
+                    puts("Usage: curl [-IiLvs] [-o file] [-H header] [-X method] [-d data] <URL>\n");
+                    puts("AETERNA HTTP/1.x builtin, not upstream curl. Use one URL.\n");
+                    set_status(0);
+                    return;
+                }
+                "-V" | "--version" => {
+                    puts("curl (AETERNA builtin; HTTP/1.x subset)\n");
+                    set_status(0);
+                    return;
+                }
+                "--head" => { head_only = true; continue; }
+                "--include" => { inc_hdrs = true; continue; }
+                "--verbose" => { verbose = true; continue; }
+                "--silent" => { silent = true; continue; }
+                "--location" => { follow = true; continue; }
+                "-H" | "--header" | "-X" | "--request" | "-d" | "--data" | "-o" | "--output" => {
+                    let Some(value) = it.next() else {
+                        err(&format!("curl: {} requires a value\n", tok));
+                        return;
+                    };
+                    match tok {
+                        "-H" | "--header" if value.contains(':') && !value.contains('\r') && !value.contains('\n') => extra.push(value),
+                        "-X" | "--request" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_uppercase()) => method_ovrd = value,
+                        "-d" | "--data" if !value.is_empty() && !value.starts_with('@') => post_data = value,
+                        "-o" | "--output" if !value.is_empty() && value != "-" => out_file = value,
+                        _ => { err(&format!("curl: unsupported value for {}\n", tok)); return; }
+                    }
+                    continue;
+                }
+                _ if tok.starts_with('-') => {
+                    let flags = &tok.as_bytes()[1..];
+                    if flags.is_empty() || !flags.iter().all(|b| b"IiLvs".contains(b)) {
+                        err(&format!("curl: unsupported option {}\n", tok));
+                        return;
+                    }
+                    head_only |= flags.contains(&b'I');
+                    inc_hdrs |= flags.contains(&b'i');
+                    verbose |= flags.contains(&b'v');
+                    silent |= flags.contains(&b's');
+                    follow |= flags.contains(&b'L');
+                    continue;
+                }
                 _ => {}
             }
         }
+        if url_raw.replace(tok).is_some() {
+            err("curl: only one URL is supported\n");
+            return;
+        }
     }
-    if url_raw.is_empty() { err("curl: missing URL\n"); return; }
+    let Some(url_raw) = url_raw.filter(|s| !s.is_empty()) else {
+        err("curl: missing URL; see curl --help\n");
+        return;
+    };
+    if (!out_file.is_empty() && (head_only || inc_hdrs))
+        || (head_only && (!post_data.is_empty() || (!method_ovrd.is_empty() && method_ovrd != "HEAD")))
+    {
+        err("curl: unsupported combination of output and request options\n");
+        return;
+    }
+    if let Err(e) = parse_url(url_raw) { err(&format!("curl: {}\n", e)); return; }
+    set_status(1);
+    if !crate::userspace::net::is_up() { err("curl: network is down\n"); return; }
 
     let http_method = if !method_ovrd.is_empty() { method_ovrd }
         else if head_only { "HEAD" }
@@ -831,25 +867,9 @@ pub fn cmd_curl(args: &str) {
     'redir: for _depth in 0..=10usize {
 
         // ── Parse URL into owned components ────────────────────────────────
-        let (use_tls, host, port, path): (bool, String, u16, String) = {
-            let s: &str = &cur_url;
-            let (tls, rest) = if s.starts_with("https://") {
-                (true,  &s[8..])
-            } else if s.starts_with("http://") {
-                (false, &s[7..])
-            } else {
-                (false, s)
-            };
-            let dflt = if tls { 443u16 } else { 80u16 };
-            let (hp, p) = match rest.find('/') {
-                Some(i) => (&rest[..i], &rest[i..]),
-                None    => (rest, "/"),
-            };
-            let (h, po) = match hp.rfind(':') {
-                Some(c) => (&hp[..c], hp[c+1..].parse::<u16>().unwrap_or(dflt)),
-                None    => (hp, dflt),
-            };
-            (tls, String::from(h), po, String::from(p))
+        let (use_tls, host, port, path) = match parse_url(&cur_url) {
+            Ok(parts) => parts,
+            Err(e) => { err(&format!("curl: {}\n", e)); return; }
         };
 
         // ── Connect (directly, or through the system proxy) ──────────────────
@@ -870,7 +890,7 @@ pub fn cmd_curl(args: &str) {
         req.push_str(http_method); req.push(' ');
         req.push_str(&path); req.push_str(" HTTP/1.1\r\n");
         req.push_str("Host: "); req.push_str(&host); req.push_str("\r\n");
-        req.push_str("User-Agent: curl/8.0.0 (æterna)\r\n");
+        req.push_str("User-Agent: AETERNA-curl\r\n");
         req.push_str("Accept: */*\r\n");
         req.push_str("Connection: close\r\n");
         for h in &extra {
@@ -912,14 +932,16 @@ pub fn cmd_curl(args: &str) {
                         Ok(n)  => acc.extend_from_slice(&buf[..n]),
                         Err(e) => {
                             if !silent { err("curl: "); err(e); err(" (response may be incomplete)\n"); }
-                            break;
+                            tls.close();
+                            return;
                         }
                     }
-                    if http_response_complete(&acc, head_only) { break; }
                     if acc.len() > MAX_RESPONSE {
                         if !silent { err("curl: response truncated at 512 KiB\n"); }
-                        break;
+                        tls.close();
+                        return;
                     }
+                    if http_response_complete(&acc, head_only) { break; }
                 }
                 tls.close();
                 break 'conn acc;
@@ -942,14 +964,16 @@ pub fn cmd_curl(args: &str) {
                         Ok(n) => acc.extend_from_slice(&buf[..n]),
                         Err(e) => {
                             if !silent { err("curl: recv: "); err(e.as_str()); err(" (response may be incomplete)\n"); }
-                            break;
+                            crate::userspace::net::tcp::tcp_close(conn);
+                            return;
                         }
                     }
-                    if http_response_complete(&acc, head_only) { break; }
                     if acc.len() > MAX_RESPONSE {
                         if !silent { err("curl: response truncated at 512 KiB\n"); }
-                        break;
+                        crate::userspace::net::tcp::tcp_close(conn);
+                        return;
                     }
+                    if http_response_complete(&acc, head_only) { break; }
                 }
                 crate::userspace::net::tcp::tcp_close(conn);
                 break 'conn acc;
@@ -964,7 +988,7 @@ pub fn cmd_curl(args: &str) {
         // ── Split headers / body at the first \r\n\r\n ───────────────────────
         let sep_pos = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
             Some(i) => i,
-            None    => { print_http_bytes(&raw, FG); return; }
+            None    => { if !silent { err("curl: incomplete response headers\n"); } return; }
         };
         let hdr_bytes = &raw[..sep_pos];
         let body_raw  = &raw[sep_pos + 4..];
@@ -974,6 +998,7 @@ pub fn cmd_curl(args: &str) {
         let mut status_code: u16 = 0;
         let mut status_text      = "";
         let mut is_chunked       = false;
+        let mut content_length   = false;
         let mut redirect_url: Option<String> = None;
 
         for (idx, raw_line) in hdr_str.split('\n').enumerate() {
@@ -992,12 +1017,26 @@ pub fn cmd_curl(args: &str) {
                     && val.eq_ignore_ascii_case("chunked")
                 {
                     is_chunked = true;
+                } else if key.eq_ignore_ascii_case("content-length") {
+                    if val.parse::<usize>().is_err() {
+                        if !silent { err("curl: invalid response length\n"); }
+                        return;
+                    }
+                    content_length = true;
                 } else if key.eq_ignore_ascii_case("location") {
                     redirect_url = Some(String::from(val));
                 }
             }
         }
 
+        if !status_text.starts_with("HTTP/1.") || !(100..=599).contains(&status_code) {
+            if !silent { err("curl: invalid HTTP status\n"); }
+            return;
+        }
+        if (is_chunked || content_length) && !http_response_complete(&raw, head_only) {
+            if !silent { err("curl: incomplete response body\n"); }
+            return;
+        }
         if verbose {
             for raw_line in hdr_str.split('\n') {
                 let line = raw_line.trim_end_matches('\r');
@@ -1042,10 +1081,11 @@ pub fn cmd_curl(args: &str) {
             let path = crate::userspace::plum::resolve_path(out_file);
             if crate::fs::write_file(&path, &body) {
                 if !silent { ok(&format!("curl: saved {} bytes to {} (HTTP {})\n", body.len(), path, status_code)); }
+                set_status(0);
             } else {
                 err(&format!("curl: cannot write {}\n", path));
             }
-            break 'redir;
+            return;
         } else if inc_hdrs {
             // -i: headers + body
             print_http_bytes(hdr_bytes, FG_DIM);
@@ -1060,8 +1100,10 @@ pub fn cmd_curl(args: &str) {
         }
 
         if !silent { puts("\n"); }
-        break 'redir;
+        set_status(0);
+        return;
     }
+    if !silent { err("curl: too many redirects\n"); }
 }
 
 // ─── System proxy (/etc/proxy.conf) ─────────────────────────────────────────

@@ -114,9 +114,15 @@ after another. Not yet in either: job control (`fg`), here-documents, arrays.
 
 One command per job; variants are options. There is no `ifconfig` (use `ip a`), no `ver`
 (use `version`), no `about` (use `version -a`) and no `meminfo` (use `free` or
-`cat /proc/meminfo`). `ps aux` is `ps` with priority and memory columns. `poweroff` and `halt`
+`cat /proc/meminfo`). `ps` takes no arguments or the single argument `aux`. The latter
+includes priority and memory charged by the kernel, not Linux RSS. Other forms are not
+implemented. `poweroff` and `halt`
 work as spellings of `shutdown` but are not listed. Tests and benchmarks are not shell
 commands: they are in the `testbox` package ([Testing](dev/testing.md)).
+
+The built-in `curl` is a small AETERNA HTTP/1.x client, not the upstream curl program.
+Run `curl --help` for the supported options. It takes one URL, rejects unknown options,
+and reports incomplete or failed transfers as errors. GNU Wget is not included.
 
 `kill [-SIGNAL] <pid>` refuses pid 1. pid 0 is allowed: it is the boot and idle task, which
 also runs the console, so killing it stops the console. `seed status` shows the state of the

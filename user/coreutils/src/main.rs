@@ -213,7 +213,12 @@ fn bridge(name: &str, args: &[String]) -> i32 {
     argv.extend(args.iter().map(|s| s.as_str()));
     match liboos::tty::kcmd(&pwd(), &argv, 256 * 1024) {
         Ok((st, text)) => {
-            puts(&text);
+            // ps writes only diagnostics on failure. kcmd's transport combines both streams.
+            if name == "ps" && st != 0 {
+                eprint(&text);
+            } else {
+                puts(&text);
+            }
             st
         }
         Err(e) => {

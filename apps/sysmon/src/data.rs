@@ -8,9 +8,6 @@ use alloc::vec::Vec;
 
 /// Samples kept for the graphs (one per second).
 pub const HISTORY: usize = 60;
-/// Kernel timer rate in ticks per second (see `hz` in /proc/stat).
-const DEFAULT_HZ: u64 = 100;
-
 #[derive(Clone, Default)]
 pub struct Proc {
     pub pid: u32,
@@ -20,8 +17,8 @@ pub struct Proc {
     pub cpu_ticks: u64,
     pub mem_kb: u64,
     pub name: String,
-    /// CPU use since the previous sample, in tenths of a percent.
-    pub cpu_pm: u32,
+    /// Share of all observed scheduler ticks since the previous sample, in tenths of a percent.
+    pub cpu_pm: Option<u32>,
 }
 
 #[derive(Clone, Default)]
@@ -33,8 +30,8 @@ pub struct Disk {
     pub sectors_written: u64,
     pub size_mb: u64,
     /// Bytes per second since the previous sample.
-    pub read_bps: u64,
-    pub write_bps: u64,
+    pub read_bps: Option<u64>,
+    pub write_bps: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -45,8 +42,8 @@ pub struct Net {
     pub rx_packets: u64,
     pub tx_bytes: u64,
     pub tx_packets: u64,
-    pub rx_bps: u64,
-    pub tx_bps: u64,
+    pub rx_bps: Option<u64>,
+    pub tx_bps: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,29 +56,27 @@ pub enum Sort {
 #[derive(Clone, Default)]
 struct Raw {
     ms: u64,
-    busy: u64,
-    idle: u64,
-    ticks: u64,
-    net_rx: u64,
-    net_tx: u64,
-    disk_r: u64,
-    disk_w: u64,
+    busy_idle: Option<(u64, u64)>,
+    scheduler_ticks: Option<u64>,
 }
 
 #[derive(Default)]
 pub struct Monitor {
     pub cpu_model: String,
-    pub cpu_mhz: u64,
-    pub mem_total_kb: u64,
-    pub mem_used_kb: u64,
-    pub heap_used_kb: u64,
-    pub heap_total_kb: u64,
-    pub uptime_s: u64,
+    pub cpu_mhz: Option<u64>,
+    /// Allocated and total physical memory (KiB).
+    pub mem_kb: Option<(u64, u64)>,
+    /// Used and total kernel heap (KiB).
+    pub heap_kb: Option<(u64, u64)>,
+    pub uptime_s: Option<u64>,
     /// Whole-CPU load in tenths of a percent.
-    pub cpu_pm: u32,
+    pub cpu_pm: Option<u32>,
     pub procs: Vec<Proc>,
+    pub procs_available: bool,
     pub net: Option<Net>,
+    pub net_available: bool,
     pub disks: Vec<Disk>,
+    pub disks_available: bool,
     pub cpu_hist: Vec<u32>,
     pub mem_hist: Vec<u32>,
     pub rx_hist: Vec<u64>,
@@ -91,8 +86,6 @@ pub struct Monitor {
     /// Number of samples taken.
     pub samples: u64,
     prev: Option<Raw>,
-    prev_pid_ticks: Vec<(u32, u64)>,
-    prev_disk: Vec<(String, u64, u64)>,
 }
 
 fn push_hist<T>(h: &mut Vec<T>, v: T) {
@@ -102,8 +95,61 @@ fn push_hist<T>(h: &mut Vec<T>, v: T) {
     h.push(v);
 }
 
-fn num(s: Option<&str>) -> u64 {
-    s.and_then(|v| v.parse().ok()).unwrap_or(0)
+fn num(s: Option<&str>) -> Option<u64> {
+    s?.parse().ok()
+}
+
+fn ratio(part: u64, total: u64) -> Option<u32> {
+    (total > 0 && part <= total).then(|| (u128::from(part) * 1000 / u128::from(total)) as u32)
+}
+
+fn rate(old: u64, new: u64, units: u64, elapsed_ms: u64) -> Option<u64> {
+    if elapsed_ms == 0 { return None; }
+    let delta = u128::from(new.checked_sub(old)?);
+    u64::try_from(delta * u128::from(units) * 1000 / u128::from(elapsed_ms)).ok()
+}
+
+fn process(line: &str) -> Option<Proc> {
+    let mut f = line.splitn(7, ' ');
+    Some(Proc {
+        pid: f.next()?.parse().ok()?,
+        state: String::from(f.next()?),
+        prio: String::from(f.next()?),
+        threads: f.next()?.parse().ok()?,
+        cpu_ticks: num(f.next())?,
+        mem_kb: num(f.next())?,
+        name: String::from(f.next()?.trim()),
+        cpu_pm: None,
+    })
+}
+
+fn interface(line: &str) -> Option<Net> {
+    let (name, rest) = line.split_once(':')?;
+    let mut p = rest.split_whitespace();
+    Some(Net {
+        iface: String::from(name.trim()),
+        rx_bytes: num(p.next())?,
+        rx_packets: num(p.next())?,
+        tx_bytes: num(p.next())?,
+        tx_packets: num(p.next())?,
+        link_up: match p.next()? { "up" => true, "down" => false, _ => return None },
+        rx_bps: None,
+        tx_bps: None,
+    })
+}
+
+fn disk(line: &str) -> Option<Disk> {
+    let mut p = line.split_whitespace();
+    Some(Disk {
+        name: String::from(p.next()?),
+        reads: num(p.next())?,
+        sectors_read: num(p.next())?,
+        writes: num(p.next())?,
+        sectors_written: num(p.next())?,
+        size_mb: num(p.next())?,
+        read_bps: None,
+        write_bps: None,
+    })
 }
 
 impl Monitor {
@@ -111,12 +157,14 @@ impl Monitor {
         Monitor::default()
     }
 
-    /// Read all /proc files through `read` and update rates and histories. `now_ms` is a
-    /// monotonic clock. Calling it again within 200 ms of the last sample only re-reads
-    /// the instantaneous values.
+    /// Read /proc and update rates and histories. Skip samples less than 200 ms apart.
     pub fn update(&mut self, now_ms: u64, read: &mut dyn FnMut(&str) -> Option<Vec<u8>>) {
+        let dt_ms = self.prev.as_ref().map_or(0, |p| now_ms.saturating_sub(p.ms));
+        if self.prev.is_some() && dt_ms < 200 {
+            return;
+        }
         let mut raw = Raw { ms: now_ms, ..Raw::default() };
-        let mut text = |p: &str| read(p).map(|b| String::from_utf8_lossy(&b).into_owned());
+        let mut text = |p: &str| read(p).and_then(|b| String::from_utf8(b).ok());
 
         if self.cpu_model.is_empty() {
             if let Some(t) = text("/proc/cpuinfo") {
@@ -131,155 +179,132 @@ impl Monitor {
                 }
             }
         }
-        let mut hz = DEFAULT_HZ;
+        let mut ticks = None;
+        let mut hz = None;
         if let Some(t) = text("/proc/stat") {
             for l in t.lines() {
                 let mut p = l.split_whitespace();
                 match p.next() {
                     Some("cpu") => {
-                        raw.busy = num(p.next());
-                        raw.idle = num(p.next());
+                        raw.busy_idle = num(p.next()).zip(num(p.next()));
                     }
-                    Some("ticks") => raw.ticks = num(p.next()),
-                    Some("hz") => hz = num(p.next()).max(1),
+                    Some("ticks") => ticks = num(p.next()),
+                    Some("hz") => hz = num(p.next()).filter(|&hz| hz > 0),
+                    Some("scheduler_ticks") => raw.scheduler_ticks = num(p.next()),
                     _ => {}
                 }
             }
         }
-        self.uptime_s = raw.ticks / hz;
+        self.uptime_s = ticks.zip(hz).map(|(ticks, hz)| ticks / hz);
+        let (mut mem_total, mut mem_used, mut heap_total, mut heap_used) = (None, None, None, None);
         if let Some(t) = text("/proc/meminfo") {
             for l in t.lines() {
                 let mut p = l.split_whitespace();
                 let k = p.next().unwrap_or("");
                 let v = num(p.next());
                 match k {
-                    "MemTotal:" => self.mem_total_kb = v,
-                    "MemUsed:" => self.mem_used_kb = v,
-                    "HeapTotal:" => self.heap_total_kb = v,
-                    "HeapUsed:" => self.heap_used_kb = v,
+                    "MemTotal:" => mem_total = v,
+                    "MemUsed:" => mem_used = v,
+                    "HeapTotal:" => heap_total = v,
+                    "HeapUsed:" => heap_used = v,
                     _ => {}
                 }
             }
         }
 
-        let dticks = self.prev.as_ref().map_or(0, |p| raw.ticks.saturating_sub(p.ticks));
-        let dt_ms = self.prev.as_ref().map_or(0, |p| now_ms.saturating_sub(p.ms));
+        self.mem_kb = mem_used.zip(mem_total);
+        self.heap_kb = heap_used.zip(heap_total);
+        let prev = self.prev.as_ref();
+        let dticks = raw.scheduler_ticks
+            .zip(prev.and_then(|p| p.scheduler_ticks))
+            .and_then(|(now, old)| now.checked_sub(old));
+        self.cpu_pm = raw.busy_idle.zip(prev.and_then(|p| p.busy_idle))
+            .and_then(|((b, i), (old_b, old_i))| {
+                let db = b.checked_sub(old_b)?;
+                let di = i.checked_sub(old_i)?;
+                ratio(db, db.checked_add(di)?)
+            });
 
         // Processes.
-        let old_ticks = core::mem::take(&mut self.prev_pid_ticks);
-        self.procs.clear();
-        if let Some(t) = text("/proc/processes") {
-            for l in t.lines().skip(1) {
-                let f: Vec<&str> = l.splitn(7, ' ').collect();
-                if f.len() < 7 {
-                    continue;
-                }
-                let mut p = Proc {
-                    pid: num(Some(f[0])) as u32,
-                    state: String::from(f[1]),
-                    prio: String::from(f[2]),
-                    threads: num(Some(f[3])) as u32,
-                    cpu_ticks: num(Some(f[4])),
-                    mem_kb: num(Some(f[5])),
-                    name: String::from(f[6].trim()),
-                    cpu_pm: 0,
-                };
-                if dticks > 0 {
-                    if let Some(&(_, o)) = old_ticks.iter().find(|(pid, _)| *pid == p.pid) {
-                        p.cpu_pm = (p.cpu_ticks.saturating_sub(o) * 1000 / dticks).min(1000) as u32;
-                    }
-                }
-                self.prev_pid_ticks.push((p.pid, p.cpu_ticks));
-                self.procs.push(p);
-            }
+        let processes = text("/proc/processes").and_then(|t| {
+            let mut rows = t.lines();
+            if rows.next()? != "PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME" { return None; }
+            rows.map(process).collect::<Option<Vec<_>>>()
+        });
+        self.procs_available = processes.is_some();
+        let mut procs = processes.unwrap_or_default();
+        for p in &mut procs {
+            p.cpu_pm = dticks.and_then(|total| {
+                let old = self.procs.iter().find(|old| old.pid == p.pid)?;
+                ratio(p.cpu_ticks.checked_sub(old.cpu_ticks)?, total)
+            });
         }
+        self.procs = procs;
 
         // Network.
-        self.net = None;
-        if let Some(t) = text("/proc/net/dev") {
-            for l in t.lines() {
-                if l.starts_with('#') {
-                    continue;
-                }
-                if let Some((name, rest)) = l.split_once(':') {
-                    let mut p = rest.split_whitespace();
-                    let n = Net {
-                        iface: String::from(name.trim()),
-                        rx_bytes: num(p.next()),
-                        rx_packets: num(p.next()),
-                        tx_bytes: num(p.next()),
-                        tx_packets: num(p.next()),
-                        link_up: p.next() == Some("up"),
-                        rx_bps: 0,
-                        tx_bps: 0,
-                    };
-                    raw.net_rx = n.rx_bytes;
-                    raw.net_tx = n.tx_bytes;
-                    self.net = Some(n);
-                    break;
-                }
+        let network = text("/proc/net/dev").and_then(|t| {
+            let mut rows = t.lines();
+            if !rows.next()?.starts_with("# iface:") { return None; }
+            match rows.next() {
+                Some(line) => interface(line).map(Some),
+                None => Some(None),
+            }
+        });
+        self.net_available = network.is_some();
+        let mut net = network.flatten();
+        if let (Some(n), Some(old)) = (&mut net, &self.net) {
+            if n.iface == old.iface {
+                n.rx_bps = rate(old.rx_bytes, n.rx_bytes, 1, dt_ms);
+                n.tx_bps = rate(old.tx_bytes, n.tx_bytes, 1, dt_ms);
+            } else {
+                self.rx_hist.clear();
+                self.tx_hist.clear();
             }
         }
+        self.net = net;
 
         // Disks.
-        let old_disk = core::mem::take(&mut self.prev_disk);
-        self.disks.clear();
-        if let Some(t) = text("/proc/diskstats") {
-            for l in t.lines() {
-                if l.starts_with('#') {
-                    continue;
-                }
-                let mut p = l.split_whitespace();
-                let Some(name) = p.next() else { continue };
-                let mut d = Disk { name: String::from(name), ..Disk::default() };
-                d.reads = num(p.next());
-                d.sectors_read = num(p.next());
-                d.writes = num(p.next());
-                d.sectors_written = num(p.next());
-                d.size_mb = num(p.next());
-                if dt_ms > 0 {
-                    if let Some((_, r, w)) = old_disk.iter().find(|(n, _, _)| *n == d.name) {
-                        d.read_bps = d.sectors_read.saturating_sub(*r) * 512 * 1000 / dt_ms;
-                        d.write_bps = d.sectors_written.saturating_sub(*w) * 512 * 1000 / dt_ms;
-                    }
-                }
-                self.prev_disk.push((d.name.clone(), d.sectors_read, d.sectors_written));
-                raw.disk_r += d.sectors_read * 512;
-                raw.disk_w += d.sectors_written * 512;
-                self.disks.push(d);
+        let disks = text("/proc/diskstats").and_then(|t| {
+            let mut rows = t.lines();
+            if !rows.next()?.starts_with("# name") { return None; }
+            rows.map(disk).collect::<Option<Vec<_>>>()
+        });
+        self.disks_available = disks.is_some();
+        let mut disks = disks.unwrap_or_default();
+        for d in &mut disks {
+            if let Some(old) = self.disks.iter().find(|old| old.name == d.name) {
+                d.read_bps = rate(old.sectors_read, d.sectors_read, 512, dt_ms);
+                d.write_bps = rate(old.sectors_written, d.sectors_written, 512, dt_ms);
             }
         }
+        self.disks = disks;
 
-        // Rates and histories need a previous sample at least 200 ms older.
-        if let Some(prev) = &self.prev {
-            if dt_ms >= 200 {
-                let db = raw.busy.saturating_sub(prev.busy);
-                let di = raw.idle.saturating_sub(prev.idle);
-                self.cpu_pm = if db + di > 0 { (db * 1000 / (db + di)) as u32 } else { 0 };
-                let rx = raw.net_rx.saturating_sub(prev.net_rx) * 1000 / dt_ms;
-                let tx = raw.net_tx.saturating_sub(prev.net_tx) * 1000 / dt_ms;
-                if let Some(n) = &mut self.net {
-                    n.rx_bps = rx;
-                    n.tx_bps = tx;
-                }
-                push_hist(&mut self.cpu_hist, self.cpu_pm);
-                let mp = self.mem_pct_pm();
-                push_hist(&mut self.mem_hist, mp);
-                push_hist(&mut self.rx_hist, rx);
-                push_hist(&mut self.tx_hist, tx);
-                push_hist(&mut self.disk_r_hist, raw.disk_r.saturating_sub(prev.disk_r) * 1000 / dt_ms);
-                push_hist(&mut self.disk_w_hist, raw.disk_w.saturating_sub(prev.disk_w) * 1000 / dt_ms);
-            } else {
-                return; // keep the older baseline so the next delta is long enough
-            }
+        if let Some(pm) = self.cpu_pm { push_hist(&mut self.cpu_hist, pm); }
+        if let Some(pm) = self.mem_pct_pm() { push_hist(&mut self.mem_hist, pm); }
+        if let Some(n) = &self.net {
+            if let Some(rx) = n.rx_bps { push_hist(&mut self.rx_hist, rx); }
+            if let Some(tx) = n.tx_bps { push_hist(&mut self.tx_hist, tx); }
         }
+        let (r, w) = self.disk_rates();
+        if let Some(r) = r { push_hist(&mut self.disk_r_hist, r); }
+        if let Some(w) = w { push_hist(&mut self.disk_w_hist, w); }
         self.prev = Some(raw);
         self.samples += 1;
     }
 
     /// Memory use in tenths of a percent.
-    pub fn mem_pct_pm(&self) -> u32 {
-        if self.mem_total_kb == 0 { 0 } else { (self.mem_used_kb * 1000 / self.mem_total_kb) as u32 }
+    pub fn mem_pct_pm(&self) -> Option<u32> {
+        let (used, total) = self.mem_kb?;
+        ratio(used, total)
+    }
+
+    /// Sum current disk rates only when every listed disk has a current sample.
+    pub fn disk_rates(&self) -> (Option<u64>, Option<u64>) {
+        if !self.disks_available || self.disks.is_empty() { return (None, None); }
+        (
+            self.disks.iter().try_fold(0u64, |sum, d| sum.checked_add(d.read_bps?)),
+            self.disks.iter().try_fold(0u64, |sum, d| sum.checked_add(d.write_bps?)),
+        )
     }
 
     pub fn sort(&mut self, by: Sort) {
@@ -305,11 +330,34 @@ pub fn fmt_bytes(b: u64) -> String {
     }
 }
 
-/// Uptime as "1d 02:03:04" / "02:03:04".
-pub fn fmt_uptime(s: u64) -> String {
+/// Uptime as "1d 02:03:04" / "02:03:04", or "n/a".
+pub fn fmt_uptime(s: Option<u64>) -> String {
     use alloc::format;
+    let Some(s) = s else { return String::from("n/a") };
     let (d, h, m, sec) = (s / 86400, s / 3600 % 24, s / 60 % 60, s % 60);
     if d > 0 { format!("{}d {:02}:{:02}:{:02}", d, h, m, sec) } else { format!("{:02}:{:02}:{:02}", h, m, sec) }
+}
+
+/// Format an optional measurement in tenths of a percent.
+pub fn fmt_pct(pm: Option<u32>) -> String {
+    pm.map_or_else(|| String::from("n/a"), |p| alloc::format!("{}.{}%", p / 10, p % 10))
+}
+
+/// Format a sampled byte rate, or "n/a" when there is no comparable sample.
+pub fn fmt_rate(bps: Option<u64>) -> String {
+    bps.map_or_else(|| String::from("n/a"), |b| alloc::format!("{}/s", fmt_bytes(b)))
+}
+
+/// Format a used/total pair in the requested units, or "n/a".
+pub fn fmt_usage(pair: Option<(u64, u64)>, unit_kib: u64, unit: &str) -> String {
+    pair.map_or_else(|| String::from("n/a"), |(used, total)| {
+        alloc::format!("{}/{} {}", used / unit_kib, total / unit_kib, unit)
+    })
+}
+
+/// Format the calibrated TSC reference speed, not the current CPU core clock.
+pub fn fmt_tsc(mhz: Option<u64>) -> String {
+    mhz.map_or_else(|| String::from("TSC unavailable"), |m| alloc::format!("TSC {} MHz", m))
 }
 
 /// Send `sig` to ring-3 process `pid` (syscall 300, the kernel's `kill` path). 0 = done.
@@ -328,5 +376,69 @@ pub fn kill(pid: u32, sig: u32) -> i64 {
     {
         let _ = (pid, sig);
         -1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+
+    fn sample(m: &mut Monitor, now_ms: u64, ticks: u64, scheduler: u64, pid_ticks: u64, rx: u64, disk_sectors: u64) {
+        m.update(now_ms, &mut |path| {
+            let s = match path {
+                "/proc/stat" => format!("cpu {} {}\nticks {ticks}\nhz 100\nscheduler_ticks {scheduler}\n", ticks / 2, ticks / 2),
+                "/proc/processes" => format!("PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME\n5 ready norm 1 {pid_ticks} 42 name with spaces\n"),
+                "/proc/net/dev" => format!("# iface: rx_bytes rx_packets tx_bytes tx_packets link\neth0: {rx} 1 0 0 up\n"),
+                "/proc/diskstats" => format!("# name reads sectors_read writes sectors_written size_mb\nsda 2 {disk_sectors} 0 0 32\n"),
+                _ => return None,
+            };
+            Some(s.into_bytes())
+        });
+    }
+
+    #[test]
+    fn first_sample_has_no_rates_and_second_uses_monotonic_time_and_scheduler_units() {
+        let mut m = Monitor::new();
+        sample(&mut m, 30_000, 3000, 60_000, 2_000, 100, 8);
+        assert_eq!(m.procs[0].cpu_pm, None);
+        assert_eq!(m.net.as_ref().unwrap().rx_bps, None);
+        assert!(m.cpu_hist.is_empty());
+        sample(&mut m, 31_000, 3100, 62_000, 2_500, 300, 10);
+        assert_eq!(m.cpu_pm, Some(500));
+        assert_eq!(m.procs[0].cpu_pm, Some(250));
+        assert_eq!(m.procs[0].mem_kb, 42);
+        assert_eq!(m.procs[0].name, "name with spaces");
+        assert_eq!(m.net.as_ref().unwrap().rx_bps, Some(200));
+        assert_eq!(m.disk_rates(), (Some(1024), Some(0)));
+        assert_eq!(m.uptime_s, Some(31));
+    }
+
+    #[test]
+    fn resets_are_unknown_and_short_sample_keeps_matching_baselines() {
+        let mut m = Monitor::new();
+        sample(&mut m, 1000, 100, 1000, 500, 500, 20);
+        sample(&mut m, 1100, 110, 1100, 550, 550, 20);
+        sample(&mut m, 2000, 200, 2000, 600, 400, 10);
+        assert_eq!(m.procs[0].cpu_pm, Some(100));
+        assert_eq!(m.net.as_ref().unwrap().rx_bps, None);
+        assert_eq!(m.disks[0].read_bps, None);
+    }
+
+    #[test]
+    fn absent_or_malformed_proc_files_are_not_zero_readings() {
+        let mut m = Monitor::new();
+        sample(&mut m, 3000, 300, 3000, 100, 20, 2);
+        m.update(4000, &mut |path| {
+            (path == "/proc/processes").then(|| b"PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME\nnope\n".to_vec())
+        });
+        assert!(m.procs.is_empty());
+        assert!(!m.procs_available);
+        assert!(!m.net_available);
+        assert!(!m.disks_available);
+        assert_eq!(m.cpu_pm, None);
+        assert_eq!(m.uptime_s, None);
+        assert_eq!(m.mem_pct_pm(), None);
+        assert_eq!(fmt_pct(m.cpu_pm), "n/a");
     }
 }
