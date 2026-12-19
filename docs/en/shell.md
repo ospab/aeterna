@@ -22,6 +22,9 @@ on the terminal of the console server `consoled`, where every command is a proce
 - Builtins: `cd pwd echo export unset set shift exit return break continue local let source .
   eval alias unalias type which command exec history jobs wait kill read test [ help clear`.
   Everything else is a program found in `$PATH` (default `/bin:/usr/bin:/sbin`).
+- `help` shows a short topic index. `help TOPIC` describes the local `cd`, `ls`, `ps`, `free`,
+  `netstat`, `wc` or `curl` without running it. Unknown topics and extra arguments go to
+  stderr and exit 2. `kcmd help` still shows the kernel shell's command list.
 - Keys (raw mode, edited by `sh`): Tab completes commands and paths (press twice to list),
   Up/Down history, Left/Right/Home/End/Delete, Ctrl+A/E/U/K/W/L, Ctrl+D at an empty prompt
   ends the shell (consoled starts a new one), Ctrl+C cancels the line or kills the foreground

@@ -31,6 +31,7 @@ mod account;
 mod edit;
 mod exec;
 mod expand;
+mod help;
 
 mod plum;
 

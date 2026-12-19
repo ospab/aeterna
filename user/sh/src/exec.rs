@@ -1142,13 +1142,7 @@ fn run_builtin(name: &str, args: &[String]) -> Option<i32> {
             out("\x1b[2J\x1b[H");
             0
         }
-        "help" => {
-            out("sh: Bourne-style shell. Builtins: cd pwd echo export unset set shift exit return break continue\n\
-                 local let source . eval alias unalias type which command exec history jobs wait kill read test [\n\
-                 Commands are programs in /bin (ls cat grep ...); kernel commands run through `kcmd <name>`.\n\
-                 Keys: Tab completes, Up/Down history, Ctrl+A/E/U/K/W/L line editing, Ctrl+C interrupts.\n");
-            0
-        }
+        "help" => crate::help::run(args, out, err),
         _ => return None,
     })
 }

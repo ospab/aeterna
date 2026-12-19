@@ -21,6 +21,9 @@
 - Встроенные: `cd pwd echo export unset set shift exit return break continue local let source .
   eval alias unalias type which command exec history jobs wait kill read test [ help clear`.
   Всё остальное - программы из `$PATH` (по умолчанию `/bin:/usr/bin:/sbin`).
+- `help` показывает краткий список тем. `help ТЕМА` описывает местные команды `cd`, `ls`, `ps`,
+  `free`, `netstat`, `wc` или `curl`, не запуская их. Неизвестная тема или лишний аргумент
+  дают сообщение в stderr и код 2. `kcmd help` по-прежнему выводит список команд оболочки ядра.
 - Клавиши (сырой режим, редактирует `sh`): Tab дополняет команды и пути (дважды - список),
   вверх/вниз - история, Left/Right/Home/End/Delete, Ctrl+A/E/U/K/W/L, Ctrl+D на пустой строке
   завершает оболочку (`consoled` запустит новую), Ctrl+C отменяет строку или убивает процессы
