@@ -130,6 +130,19 @@ selected entry for one boot. Other parameters: `selftest=mem|sched|all` and `ses
 Speed: `-accel tcg,tb-size=256` is accurate and slow. `-accel whpx` (Windows) or `-accel kvm`
 (Linux) are fast. A game that is smooth in VMware may be slow in TCG.
 
+## Ring 3 console with one and two CPUs
+
+Boot the same ISO in QEMU once with `-smp 1` and once with `-smp 2`. Use a visible display,
+`-nic none`, no disk and a separate `-serial file:<log>` for each run. In the boot menu, select
+the Live entry and use `e` to add `shell=ring3 selftest=sched persist=ro` for that boot.
+
+In each serial log, check that the `sync` and `sched stress` checks pass and that the kernel
+reports `[CONSOLE] ring-3 console is up`. `Console: ready` alone does not count: it is printed
+before the ring 3 console starts. The run fails if the kernel falls back to its own console.
+In the guest shell, type `echo ring3-seed-ok | cat` and check for `ring3-seed-ok` on its own
+output line. Save the serial log and a screenshot of the output for each run. Repeat the
+console check in VMware Workstation and record its result separately.
+
 ## The smoke test
 
 `scripts/smoke-test.ps1` (PowerShell 7) boots an ISO headless in QEMU, waits for the line
