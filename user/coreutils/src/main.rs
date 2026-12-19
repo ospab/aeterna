@@ -9,7 +9,7 @@
 //! its text; this program writes it to stdout.
 //!
 //! Native: ls cat echo mkdir rmdir rm cp mv touch stat head tail wc sort uniq cut tr grep
-//! egrep tee xargs seq printf yes sleep true false env pwd basename dirname rev nl ps free.
+//! egrep tee xargs seq printf yes sleep true false env pwd basename dirname rev nl ps free uptime.
 //! The interface view of netstat is native; the full view still uses the bridge.
 //!
 //! Relative paths are resolved against $PWD (the shell exports it; the kernel has no
@@ -30,6 +30,7 @@ mod netstat_format;
 mod ps;
 mod ps_format;
 mod text;
+mod uptime;
 
 #[path = "../../../src/userspace/axon/regex.rs"]
 #[allow(dead_code)]
@@ -197,7 +198,7 @@ pub fn find_in_path(name: &str) -> Option<String> {
 const BRIDGED: &[&str] = &[
     "du", "df", "tree", "find", "xxd", "diff", "awk", "kill", "clip", "display", "ping",
     "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "parted", "mkfs", "fsck", "snap",
-    "mount", "umount", "unmount", "help", "version", "uname", "whoami", "hostname", "date", "lsmem", "uptime", "dmesg",
+    "mount", "umount", "unmount", "help", "version", "uname", "whoami", "hostname", "date", "lsmem", "dmesg",
     "ntpdate", "soundtest", "vol", "mute", "sync", "dump_disk", "changelog", "reboot", "shutdown", "poweroff",
     "halt", "tomato", "seed", "rights", "trace",
 ];
@@ -207,7 +208,7 @@ const SCREEN_ONLY: &[&str] = &["grape", "doom", "top", "install", "tutor"];
 pub const NATIVE: &[&str] = &[
     "ls", "cat", "echo", "mkdir", "rmdir", "rm", "cp", "mv", "touch", "stat", "head", "tail", "wc", "sort",
     "uniq", "cut", "tr", "grep", "egrep", "tee", "xargs", "seq", "printf", "yes", "sleep", "true", "false",
-    "env", "pwd", "basename", "dirname", "rev", "nl", "ps", "free", "netstat",
+    "env", "pwd", "basename", "dirname", "rev", "nl", "ps", "free", "uptime", "netstat",
 ];
 
 fn bridge(name: &str, args: &[String]) -> i32 {
@@ -292,6 +293,7 @@ fn run_native(name: &str, a: &[String]) -> i32 {
         "stat" => files::stat(a),
         "ps" => ps::run(a),
         "free" => free::run(a),
+        "uptime" => uptime::run(a),
         "netstat" => netstat::run(a),
         "tee" => files::tee(a),
         "head" => text::head(a),

@@ -44,7 +44,7 @@
 |---|---|
 | файлы | `ls cat mkdir rmdir rm cp mv touch stat tee pwd basename dirname` |
 | текст | `echo printf head tail wc sort uniq cut tr rev nl grep egrep seq yes xargs env sleep true false` |
-| система | `ps free` |
+| система | `ps free uptime` |
 | сеть | `netstat -i` |
 
 Команды, которым нужны внутренности ядра, остаются в ядре, и к ним ведёт мост: `/bin/<имя>`
@@ -55,7 +55,7 @@
 | Через мост | |
 |---|---|
 | файлы | `du df tree find xxd diff awk` |
-| система | `kill help version uname whoami hostname date lsmem uptime dmesg sync changelog reboot shutdown` |
+| система | `kill help version uname whoami hostname date lsmem dmesg sync changelog reboot shutdown` |
 | диски, сеть | `lsblk fdisk parted mkfs mount umount fsck snap ip ping nslookup curl traceroute ntpdate netconsole lspci irqstat`, `netstat` без параметров |
 | приложения | `tomato seed clip display soundtest vol mute dump_disk` |
 
@@ -67,6 +67,11 @@
 физического аллокатора и кучу ядра в двоичных единицах. Куча уже входит в занятую
 физическую память; складывать строки не нужно. Если данные недоступны или некорректны,
 команда сообщает об ошибке.
+
+`uptime` читает один снимок `/proc/stat` напрямую из ring 3. Команда показывает
+время работы с момента загрузки с точностью до целых секунд, тики таймера и его
+частоту, а также число живых задач планировщика. Средняя нагрузка и число вошедших
+пользователей не выводятся.
 
 `df [-h]` показывает занятое и свободное место на смонтированных томах, которые сообщают эти
 данные. У виртуального корня (`ramfs+cow`) нет собственной ёмкости, поэтому его показатели
