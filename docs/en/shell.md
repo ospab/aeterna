@@ -42,7 +42,7 @@ every name and the program runs the command named by argv[0].
 |---|---|
 | files | `ls cat mkdir rmdir rm cp mv touch stat tee pwd basename dirname` |
 | text | `echo printf head tail wc sort uniq cut tr rev nl grep egrep seq yes xargs env sleep true false` |
-| system | `ps` |
+| system | `ps free` |
 | network | `netstat -i` |
 
 Commands that need kernel internals stay in the kernel and are reached through the bridge:
@@ -53,13 +53,17 @@ arrives when the command has finished.
 | Bridged | |
 |---|---|
 | files | `du df tree find xxd diff awk` |
-| system | `kill help version uname whoami hostname date free lsmem uptime dmesg sync changelog reboot shutdown` |
+| system | `kill help version uname whoami hostname date lsmem uptime dmesg sync changelog reboot shutdown` |
 | disks, network | `lsblk fdisk parted mkfs mount umount fsck snap ip ping nslookup curl traceroute ntpdate netconsole lspci irqstat`, `netstat` without options |
 | apps | `tomato seed clip display soundtest vol mute dump_disk` |
 
 `netstat -i` (or `--interfaces`) reads `/proc/net/dev` directly in ring 3. It shows the
 driver, link state and stack packet and byte counters. It does not show IP addresses, ARP
 or the gateway; plain `netstat` still gives that full view. See `netstat --help`.
+
+`free` reads one `/proc/meminfo` snapshot directly in ring 3. It reports physical allocator
+memory and the kernel heap in binary units. The heap already counts as used physical
+memory; do not add the two rows. Unavailable or invalid data is reported as an error.
 
 `df [-h]` reports filesystem usage for mounted volumes that provide it. The virtual root
 (`ramfs+cow`) has no capacity of its own, so its figures are marked unknown. If its files are
