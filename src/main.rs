@@ -381,9 +381,10 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
             boot_log!(Status::Ok, "Packages", "{} from the boot medium installed", ok);
         }
     }
+    boot_phase("Shell core");
     ospab_os::userspace::seed::init();
     ospab_os::plum::init();
-    boot_log!(Status::Ok, "Shell", "plum");
+    boot_log!(Status::Ok, "Shell core", "Plum initialized");
 
     // ══════════════════════════════════════════════
     // Phase 5: Installer or console (cmdline `mode=`)
@@ -409,13 +410,13 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
         framebuffer::clear(COLOR_BG);
     } else {
         // The console stack is written first so the process self-test can run /bin/sh.
+        boot_phase("Console files");
         ring3_console = install_console_stack();
+        boot_log!(Status::Info, "Console target", "{}", if ring3_console { "ring 3" } else { "Plum" });
         ring3_self_test();
         start_devmgr();
         seed_pid = start_seed();
-        boot_log!(Status::Ok, "Console", "ready");
-        framebuffer::draw_char('\n', COLOR_WHITE, COLOR_BG);
-        // System update: the console is up, so tell the loader this kernel started well.
+        // Keep the existing update checkpoint here; console startup is checked separately.
         if ospab_os::arch::x86_64::boot::cmdline_get("update_fallback") == "1" {
             boot_log!(Status::Warn, "System update", "the updated kernel failed to start; running the previous kernel");
         }
@@ -426,6 +427,7 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     if ring3_console {
         supervise_console(seed_pid);
     }
+    boot_phase("Plum console");
     klog::boot("Entering terminal");
     terminal::run();
 }
@@ -542,17 +544,22 @@ fn supervise_console(seed_pid: Option<u32>) {
         wait(30);
         framebuffer::clear(COLOR_BG);
         framebuffer::set_cursor_pos(0, 0);
-        boot_log!(Status::Warn, "Console", "ring-3 console failed ({}): kernel console", why);
+        boot_log!(Status::Warn, "Ring-3 console", "{}; falling back to Plum", why);
     };
     // Start-up: the shell must be running within 10 s.
     let start = timer_ticks();
+    let mut spinner = BootSpinner::start();
     while !tty::console_ready() {
-        if timer_ticks() - start > 1000 {
-            give_up("consoled did not start the shell");
+        let elapsed = timer_ticks() - start;
+        if elapsed > 1000 {
+            give_up("shell startup timed out after 10 s");
             return;
         }
+        spinner.tick(elapsed);
         wait(5);
     }
+    // consoled owns the screen and has spawned sh, but sh may still be logging in.
+    serial::write_str("[  OK  ] Ring-3 shell: process started\r\n");
     serial_line!("[CONSOLE] ring-3 console is up (consoled pid {})", tty::console_pid());
     // Running: if consoled dies, seed restarts it; give it a few seconds.
     loop {
@@ -580,6 +587,7 @@ fn supervise_console(seed_pid: Option<u32>) {
 /// claim them for ring-3 drivers (docs/en/dev/drivers.md). The same program is installed
 /// as /usr/bin/devctl. Boot with `devmgr=off` to skip it.
 fn start_devmgr() {
+    boot_phase("Device manager");
     #[cfg(user_devmgr)]
     {
         use ospab_os::core::object::{self, resource, rights};
@@ -587,6 +595,7 @@ fn start_devmgr() {
         static DEVMGR: &[u8] = include_bytes!(env!("OOS_USER_DEVMGR"));
         if ospab_os::arch::x86_64::boot::cmdline_get("devmgr") == "off" {
             serial_line!("[DEVMGR] disabled by devmgr=off");
+            boot_log!(Status::Info, "Device manager", "disabled by devmgr=off");
             return;
         }
         for d in ["/usr", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib/drivers", "/run"] {
@@ -598,29 +607,42 @@ fn start_devmgr() {
         ospab_os::fs::write_file("/usr/sbin/devmgr", DEVMGR);
         let res = match object::kernel_new_resource(resource::PCI) {
             Some(r) => r,
-            None => return,
+            None => {
+                boot_log!(Status::Warn, "Device manager", "could not allocate PCI resource");
+                return;
+            }
         };
         let caps = alloc::vec![Capability::Serial, Capability::FsRead, Capability::FsWrite, Capability::Spawn];
         match ospab_os::core::elf::spawn_with_handles(
             "devmgr", DEVMGR, &["devmgr"], caps,
             &[(res, rights::READ | rights::WRITE)],
         ) {
-            Ok(pid) => serial_line!("[DEVMGR] started, pid {}", pid),
-            Err(e) => serial_line!("[DEVMGR] cannot start: {}", e.as_str()),
+            Ok(pid) => {
+                serial_line!("[DEVMGR] started, pid {}", pid);
+                boot_log!(Status::Ok, "Device manager", "process started (pid {})", pid);
+            }
+            Err(e) => {
+                serial_line!("[DEVMGR] cannot start: {}", e.as_str());
+                boot_log!(Status::Warn, "Device manager", "could not start: {}", e.as_str());
+            }
         }
     }
+    #[cfg(not(user_devmgr))]
+    boot_log!(Status::Info, "Device manager", "not in the boot image");
 }
 
 /// Start seed (user/seed), the first service process: it reads /etc/seed.conf, starts the
 /// services listed there and restarts the ones marked `restart`. It adopts orphans. Started
 /// after the boot self-tests. Without seed in the image the system boots as before.
 fn start_seed() -> Option<u32> {
+    boot_phase("Seed");
     #[cfg(user_seed)]
     {
         use ospab_os::core::scheduler::Capability;
         static SEED: &[u8] = include_bytes!(env!("OOS_USER_SEED"));
         if ospab_os::arch::x86_64::boot::cmdline_get("seed") == "off" {
             serial_line!("[SEED] disabled by seed=off");
+            boot_log!(Status::Info, "Seed", "disabled by seed=off");
             return None;
         }
         for d in ["/usr", "/usr/sbin", "/etc"] {
@@ -645,13 +667,20 @@ fn start_seed() -> Option<u32> {
                 // It adopts the children of processes that exit.
                 ospab_os::core::proc::set_subreaper(pid);
                 serial_line!("[SEED] started, pid {}", pid);
+                boot_log!(Status::Ok, "Seed", "process started (pid {})", pid);
                 return Some(pid);
             }
-            Err(e) => serial_line!("[SEED] warning: cannot start seed: {}", e.as_str()),
+            Err(e) => {
+                serial_line!("[SEED] warning: cannot start seed: {}", e.as_str());
+                boot_log!(Status::Warn, "Seed", "could not start: {}", e.as_str());
+            }
         }
     }
     #[cfg(not(user_seed))]
-    serial_line!("[SEED] warning: seed is not in the boot image; booting without it");
+    {
+        serial_line!("[SEED] warning: seed is not in the boot image; booting without it");
+        boot_log!(Status::Warn, "Seed", "not in the boot image");
+    }
     None
 }
 
@@ -726,7 +755,7 @@ fn ring3_self_test() {
             .any(|g| g == group || g == "all")
     };
 
-    boot_step("Ring 3 self-test");
+    boot_phase("Ring 3 self-test");
     let frames_before = ospab_os::mm::physical::frames_free();
     let objects_before = ospab_os::core::object::live_objects();
     let mut passed = 0u32;
@@ -1120,6 +1149,62 @@ fn boot_step(subject: &str) {
     serial::write_str("[ .... ] ");
     serial::write_str(subject);
     serial::write_str("\r\n");
+}
+
+/// Make the next phase visible before work that may not return.
+fn boot_phase(subject: &str) {
+    boot_step(subject);
+    if framebuffer::is_initialized() && framebuffer::screen_owner() == 0 {
+        framebuffer::draw_string("[ ... ] ", COLOR_DIM, COLOR_BG);
+        framebuffer::draw_string(subject, COLOR_WHITE, COLOR_BG);
+        framebuffer::draw_char('\n', COLOR_WHITE, COLOR_BG);
+    }
+}
+
+/// Paint a single character only from the bounded console startup poll.
+/// A stopped kernel leaves the phase on screen instead of showing fake progress.
+struct BootSpinner {
+    origin: Option<(u64, u64)>,
+    scrolls: u64,
+    cell: (u64, u64),
+    frame: usize,
+}
+
+impl BootSpinner {
+    fn start() -> Self {
+        boot_step("Ring-3 shell: waiting for startup");
+        let cell = (framebuffer::cell_w(), framebuffer::cell_h());
+        let mut origin = None;
+        if framebuffer::is_initialized() && framebuffer::screen_owner() == 0 {
+            let (x, _) = framebuffer::cursor_pos();
+            framebuffer::draw_string("[ | ] Ring-3 shell: waiting for startup", COLOR_DIM, COLOR_BG);
+            framebuffer::draw_char('\n', COLOR_WHITE, COLOR_BG);
+            let (_, next_y) = framebuffer::cursor_pos();
+            if x == 0 {
+                // Use the row after the newline, accounting for a scroll at the bottom.
+                origin = next_y.checked_sub(cell.1).map(|y| (2 * cell.0, y));
+            }
+        }
+        Self { origin, scrolls: framebuffer::scroll_count(), cell, frame: 0 }
+    }
+
+    fn tick(&mut self, elapsed: u64) {
+        const FRAMES: [char; 4] = ['|', '/', '-', '\\'];
+        // The boot clock is 100 Hz. Do not redraw more than about eight times per second.
+        let frame = (elapsed / 12 % FRAMES.len() as u64) as usize;
+        if frame == self.frame {
+            return;
+        }
+        self.frame = frame;
+        if framebuffer::screen_owner() == 0
+            && framebuffer::scroll_count() == self.scrolls
+            && (framebuffer::cell_w(), framebuffer::cell_h()) == self.cell
+        {
+            if let Some((x, y)) = self.origin {
+                framebuffer::draw_char_at(x, y, FRAMES[frame], COLOR_DIM, COLOR_BG);
+            }
+        }
+    }
 }
 
 fn boot_line(st: Status, subject: &str, detail: &str) {

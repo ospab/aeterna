@@ -100,8 +100,9 @@ ISO грузится на машинах с BIOS и с UEFI, с CD и с USB-ф�
 
 ## Автотест
 
-`scripts/smoke-test.ps1` грузит ISO в QEMU без окна и ждёт `Console: ready`. Потом вводит команды,
-делает снимок экрана и проваливает тест при любом `[ FAIL ]`, панике или исключении:
+`scripts/smoke-test.ps1` грузит ISO в QEMU без окна и ждёт в последовательном журнале приглашения
+Plum либо запуска оболочки ring 3. Потом вводит команды, делает снимок экрана и проваливает тест
+при любом `[ FAIL ]`, панике или исключении. В ring 3 проверьте вывод команд на снимке:
 
 ```powershell
 & scripts\smoke-test.ps1 -Firmware uefi -Disk ide -Audio hda -Commands "uname -a","date -e" -Shutdown

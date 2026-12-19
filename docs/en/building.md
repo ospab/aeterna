@@ -99,8 +99,9 @@ Environment overrides:
 
 ## Smoke test
 
-`scripts/smoke-test.ps1` boots an ISO headless in QEMU and waits for `Console: ready`. Then it
-types commands, takes a screenshot, and fails on any `[ FAIL ]`, panic or exception:
+`scripts/smoke-test.ps1` boots an ISO headless in QEMU and waits for the Plum prompt marker or
+the ring-3 shell startup marker on serial. Then it types commands, takes a screenshot, and
+fails on any `[ FAIL ]`, panic or exception. For ring 3, check the screenshot for actual output:
 
 ```powershell
 & scripts\smoke-test.ps1 -Firmware uefi -Disk ide -Audio hda -Commands "uname -a","date -e" -Shutdown

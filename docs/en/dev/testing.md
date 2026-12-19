@@ -137,18 +137,19 @@ Boot the same ISO in QEMU once with `-smp 1` and once with `-smp 2`. Use a visib
 the Live entry and use `e` to add `shell=ring3 selftest=sched persist=ro` for that boot.
 
 In each serial log, check that the `sync` and `sched stress` checks pass and that the kernel
-reports `[CONSOLE] ring-3 console is up`. `Console: ready` alone does not count: it is printed
-before the ring 3 console starts. The run fails if the kernel falls back to its own console.
+reports `[CONSOLE] ring-3 console is up`. This confirms that the shell process started, not
+that the prompt accepts input. The run fails if the kernel falls back to its own console.
 In the guest shell, type `echo ring3-seed-ok | cat` and check for `ring3-seed-ok` on its own
 output line. Save the serial log and a screenshot of the output for each run. Repeat the
 console check in VMware Workstation and record its result separately.
 
 ## The smoke test
 
-`scripts/smoke-test.ps1` (PowerShell 7) boots an ISO headless in QEMU, waits for the line
-`[  OK  ] Console: ready` on the serial port, types commands by `sendkey` through the monitor,
-takes a screenshot, optionally types `shutdown`, and decides PASS or FAIL. It does not build the
-ISO. Exit code 0 means PASS.
+`scripts/smoke-test.ps1` (PowerShell 7) boots an ISO headless in QEMU and waits for
+`[TERM] prompt drawn, reading line` (Plum) or `[CONSOLE] ring-3 console is up` (ring 3) on
+the serial port. It types commands by `sendkey`, takes a screenshot, optionally types
+`shutdown`, and decides PASS or FAIL. In ring 3, check the screenshot for command output.
+The script does not build the ISO. Exit code 0 means PASS.
 
 ```powershell
 & scripts\smoke-test.ps1                                     # newest ISO, BIOS, no disk

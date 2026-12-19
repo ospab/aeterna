@@ -317,8 +317,8 @@ INT 13h:
 
 1. `pending=1`, `tries>0`: when an `ospab` entry that boots `kernel=` is started, `tries` is
    decreased and written back before the jump, and `update_try=1` is added to the kernel command line.
-2. The kernel reaches the point where the console is ready (the `Console: ready` line) and, because
-   of `update_try=1`, writes `pending=0 tries=0`. The update is confirmed.
+2. The kernel reaches its update checkpoint after launching seed, before console startup.
+   With `update_try=1`, it writes `pending=0 tries=0`. The update is confirmed.
 3. `pending=1`, `tries=0`: the kernel did not confirm in 2 boots. The loader writes
    `pending=0 failed=1`, replaces `kernel=` with `old=` in every entry (and in its modules), adds
    `update_fallback=1` to the command line and shows the menu with the reason, for example

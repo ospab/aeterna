@@ -55,8 +55,9 @@ Every boot step prints one status line, on the screen and on the serial port:
 [ FAIL ] ...
 ```
 
-`--` means optional hardware is absent, which is normal. The boot ends with
-`[  OK  ] Ring 3 self-test: N checks passed` and `[  OK  ] Console: ready`.
+`--` means optional hardware is absent, which is normal. The boot reports
+`[  OK  ] Ring 3 self-test: N checks passed` before starting the console. Wait for the prompt
+or login screen, not just for a shell startup message.
 
 ## First commands
 
