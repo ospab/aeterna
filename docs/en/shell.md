@@ -127,7 +127,8 @@ commands: they are in the `testbox` package ([Testing](dev/testing.md)).
 
 The built-in `curl` is a small AETERNA HTTP/1.x client, not the upstream curl program.
 Run `curl --help` for the supported options. It takes one URL, rejects unknown options,
-and reports incomplete or failed transfers as errors. GNU Wget is not included.
+and reports incomplete or failed transfers as errors. Upstream curl and GNU Wget are
+separate packages built from [port recipes](dev/ports.md), not shell built-ins.
 
 `kill [-SIGNAL] <pid>` refuses pid 1. pid 0 is allowed: it is the boot and idle task, which
 also runs the console, so killing it stops the console. `seed status` shows the state of the

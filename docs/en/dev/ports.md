@@ -28,6 +28,21 @@ there is not downloaded again. The program is compiled in `/tmp/oos-ports`.
 |---|---|---|
 | `lua` | 5.4.7 | MIT |
 | `tcc` | 0.9.27 | LGPL-2.1 |
+| `openssl` | 3.5.10 | Apache-2.0 |
+| `curl` | 8.24.0 | curl |
+| `wget` | 1.25.0 | GPL-3.0-or-later |
+
+Build the static OpenSSL SDK before the downloaders:
+
+```sh
+bash ports/port.sh build openssl curl wget
+```
+
+Use `/usr/bin/curl --version` to distinguish the port from AETERNA's built-in `curl`.
+The ports do not include a CA trust store. Supply a trusted CA with `curl --cacert FILE`
+or `wget --ca-certificate=FILE`, or install a system trust store. The default CA file for
+curl is `/usr/share/ca-certificates/ca-bundle.crt`; OpenSSL uses `/etc/ssl/cert.pem` for Wget.
+The current native builds have no IPv6 support. See [Wget port notes](../../../ports/wget/PORT-NOTES.md).
 
 ## Write a recipe
 

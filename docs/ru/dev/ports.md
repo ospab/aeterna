@@ -28,6 +28,22 @@ ports/port.sh build all
 |---|---|---|
 | `lua` | 5.4.7 | MIT |
 | `tcc` | 0.9.27 | LGPL-2.1 |
+| `openssl` | 3.5.10 | Apache-2.0 |
+| `curl` | 8.24.0 | curl |
+| `wget` | 1.25.0 | GPL-3.0-or-later |
+
+Сначала соберите статический SDK OpenSSL, затем программы загрузки:
+
+```sh
+bash ports/port.sh build openssl curl wget
+```
+
+`/usr/bin/curl --version` позволяет отличить порт от встроенного `curl` AETERNA.
+Хранилище доверенных сертификатов не входит в эти пакеты. Укажите доверенный CA через
+`curl --cacert ФАЙЛ` или `wget --ca-certificate=ФАЙЛ`, либо установите системное хранилище.
+Для curl путь по умолчанию — `/usr/share/ca-certificates/ca-bundle.crt`; Wget использует
+`/etc/ssl/cert.pem` через OpenSSL. В этих сборках нет IPv6.
+См. [заметки о порте Wget](../../../ports/wget/PORT-NOTES.md) (англ.).
 
 ## Написать рецепт
 
