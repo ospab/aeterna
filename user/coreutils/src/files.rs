@@ -25,6 +25,31 @@ pub fn opts(a: &[String]) -> (Vec<char>, Vec<String>) {
     (flags, rest)
 }
 
+// Mutating commands must validate every option before inspecting or writing any paths.
+fn mutation_opts(
+    cmd: &str,
+    args: &[String],
+    allowed: &str,
+) -> Result<(Vec<char>, Vec<String>), i32> {
+    let mut flags = Vec::new();
+    let mut operands = Vec::new();
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+        } else if let Some(cluster) = arg.strip_prefix('-').filter(|s| options && !s.is_empty()) {
+            if !cluster.chars().all(|c| allowed.contains(c)) {
+                eprint(&format!("{cmd}: unsupported option {arg:?}; use -- before dash-prefixed paths\n"));
+                return Err(2);
+            }
+            flags.extend(cluster.chars());
+        } else {
+            operands.push(arg.clone());
+        }
+    }
+    Ok((flags, operands))
+}
+
 fn base(p: &str) -> &str {
     p.trim_end_matches('/').rsplit('/').next().unwrap_or(p)
 }
@@ -237,7 +262,10 @@ fn remove_tree(p: &str) -> bool {
 }
 
 pub fn rm(a: &[String]) -> i32 {
-    let (flags, files) = opts(a);
+    let (flags, files) = match mutation_opts("rm", a, "rRf") {
+        Ok(parsed) => parsed,
+        Err(status) => return status,
+    };
     let rec = flags.contains(&'r') || flags.contains(&'R');
     let force = flags.contains(&'f');
     let mut st = 0;
@@ -301,7 +329,10 @@ fn target(src: &str, dst: &str) -> String {
 }
 
 pub fn cp(a: &[String]) -> i32 {
-    let (flags, ops) = opts(a);
+    let (flags, ops) = match mutation_opts("cp", a, "rR") {
+        Ok(parsed) => parsed,
+        Err(status) => return status,
+    };
     let rec = flags.contains(&'r') || flags.contains(&'R');
     if ops.len() < 2 {
         eprint("cp: missing file operand\n");
@@ -338,7 +369,10 @@ pub fn cp(a: &[String]) -> i32 {
 }
 
 pub fn mv(a: &[String]) -> i32 {
-    let (_f, ops) = opts(a);
+    let (_, ops) = match mutation_opts("mv", a, "") {
+        Ok(parsed) => parsed,
+        Err(status) => return status,
+    };
     if ops.len() < 2 {
         eprint("mv: missing file operand\n");
         return 1;
@@ -430,4 +464,41 @@ pub fn tee(a: &[String]) -> i32 {
     }
     let _ = read_fd;
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| String::from(*s)).collect()
+    }
+
+    #[test]
+    fn keeps_real_flags_and_literal_paths_after_double_dash() {
+        let (flags, operands) =
+            mutation_opts("rm", &args(&["-rf", "one", "-R", "--", "-1", "--", "-i"]), "rRf").unwrap();
+        assert_eq!(flags, ['r', 'f', 'R']);
+        assert_eq!(operands, ["one", "-1", "--", "-i"]);
+        let (flags, operands) = mutation_opts("cp", &args(&["-R", "-", "dst"]), "rR").unwrap();
+        assert_eq!(flags, ['R']);
+        assert_eq!(operands, ["-", "dst"]);
+        let (flags, operands) = mutation_opts("mv", &args(&["--", "-n", "-t"]), "").unwrap();
+        assert!(flags.is_empty());
+        assert_eq!(operands, ["-n", "-t"]);
+        assert_eq!(rm(&args(&["-f"])), 0);
+    }
+
+    #[test]
+    fn rejects_all_unsupported_flags_before_resolving_paths() {
+        for flags in ["-i", "-ri", "--interactive", "-n", "-1", "-💥"] {
+            assert_eq!(rm(&args(&["one", flags])), 2, "{flags}");
+        }
+        for flags in ["-n", "-Rin", "--no-clobber", "-f", "-1"] {
+            assert_eq!(cp(&args(&["one", "two", flags])), 2, "{flags}");
+        }
+        for flags in ["-n", "-i", "--no-clobber", "-f", "-1"] {
+            assert_eq!(mv(&args(&["one", "two", flags])), 2, "{flags}");
+        }
+    }
 }
