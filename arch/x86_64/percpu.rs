@@ -53,6 +53,8 @@ pub struct PerCpu {
     pub switches: AtomicU64,
     pub ipis: AtomicU64,
     pub tlb_flushes: AtomicU64,
+    /// Interrupt flags before the first currently held spinlock (core/sync.rs).
+    pub outer_irq_flags: AtomicU64,
 }
 
 impl PerCpu {
@@ -77,6 +79,7 @@ impl PerCpu {
             switches: AtomicU64::new(0),
             ipis: AtomicU64::new(0),
             tlb_flushes: AtomicU64::new(0),
+            outer_irq_flags: AtomicU64::new(0),
         }
     }
 }

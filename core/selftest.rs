@@ -33,6 +33,40 @@ fn serial(s: &str) {
     crate::arch::x86_64::serial::write_str(s);
 }
 
+// Neither drop order may enable IRQs while a guard remains. Also check the
+// handoff used across park(), without actually putting the test task to sleep.
+fn nested_irq_guards() -> bool {
+    let a = IrqSpinLock::new("TEST.a", sync::rank::DEV, ());
+    let b = IrqSpinLock::new("TEST.b", sync::rank::VMM, ());
+    let before = sync::irq_enabled();
+    let mut ok = true;
+    for outer_first in [false, true] {
+        let ga = a.lock();
+        let Some(gb) = b.try_lock() else { return false; };
+        if outer_first {
+            drop(ga);
+            ok &= !sync::irq_enabled();
+            drop(gb);
+        } else {
+            drop(gb);
+            ok &= !sync::irq_enabled();
+            drop(ga);
+        }
+        ok &= sync::irq_enabled() == before;
+    }
+
+    let ga = a.lock();
+    let gb = b.lock();
+    drop(ga);
+    let (lock, flags) = gb.unlock_keep_irq_off();
+    ok &= !sync::irq_enabled() && !sync::locks_held();
+    // Another acquisition can happen while the original flags are handed off.
+    drop(a.lock());
+    ok &= !sync::irq_enabled();
+    drop(lock.relock_with(flags));
+    ok && sync::irq_enabled() == before
+}
+
 /// Lock and OnceCell behavior that does not need other tasks.
 pub fn sync_basic() -> bool {
     let mut ok = true;
@@ -48,15 +82,8 @@ pub fn sync_basic() -> bool {
     if sync::irq_enabled() != before { ok = false; }
     if *L.lock() != 8 { ok = false; }
     if L.is_locked() { ok = false; }
-    // nested locks in rank order, released out of order
-    static A: IrqSpinLock<()> = IrqSpinLock::new("TEST.a", sync::rank::DEV, ());
-    static B: IrqSpinLock<()> = IrqSpinLock::new("TEST.b", sync::rank::VMM, ());
-    {
-        let ga = A.lock();
-        let gb = B.lock();
-        drop(ga);
-        drop(gb);
-    }
+    ok &= nested_irq_guards();
+    ok &= sync::without_interrupts(nested_irq_guards);
     if sync::irq_enabled() != before { ok = false; }
 
     static C: OnceCell<u32> = OnceCell::new();
@@ -126,8 +153,63 @@ extern "C" fn worker() -> ! {
     finish()
 }
 
+// Check ordinary open failures on disposable files while the table is full,
+// then verify that freeing a slot permits the next open to use that slot.
+fn fd_exhaustion() -> bool {
+    use crate::core::fd::MAX_FDS;
+    use crate::fs::{self, OPEN_READ, OPEN_WRITE};
+
+    let path = alloc::format!("/tmp/aeterna-fd-test-{}", scheduler::current_pid());
+    let missing = alloc::format!("{}.missing", path);
+    let original = b"keep";
+    if fs::exists(&path) || fs::exists(&missing) || !fs::write_file(&path, original) {
+        return false;
+    }
+
+    let mut fds = Vec::new();
+    for _ in 3..MAX_FDS {
+        let Some(fd) = fs::open_into_table(&path, OPEN_READ, 3, false) else { break; };
+        fds.push(fd);
+    }
+
+    let mut ok = fds.len() == MAX_FDS - 3;
+    for candidate in [&path, &missing] {
+        if let Some(fd) = fs::open_into_table(candidate, OPEN_WRITE, 3, false) {
+            ok = false;
+            fs::sys_close(fd);
+        }
+    }
+    ok &= fs::read_file(&path).as_deref() == Some(original.as_slice());
+    ok &= !fs::exists(&missing);
+
+    if let Some(fd) = fds.pop() {
+        ok &= fs::sys_close(fd) == 0;
+        if let Some(unexpected) = fs::open_into_table(&missing, OPEN_READ, 3, false) {
+            ok = false;
+            fs::sys_close(unexpected);
+        }
+        let reused = fs::open_into_table(&path, OPEN_READ, 3, true);
+        ok &= reused == Some(fd);
+        if let Some(reused) = reused {
+            ok &= scheduler::with_current_fds(|t| t.cloexec(reused)) == Some(true);
+            ok &= fs::sys_close(reused) == 0;
+        }
+    }
+    for fd in fds {
+        ok &= fs::sys_close(fd) == 0;
+    }
+    if fs::exists(&missing) {
+        fs::remove(&missing);
+    }
+    ok & fs::remove(&path)
+}
+
 /// Run the stress test. True when every check passed.
 pub fn sched_stress() -> bool {
+    let fd_ok = fd_exhaustion();
+    serial(if fd_ok { "[SELFTEST] fd exhaustion: pass\r\n" }
+        else { "[SELFTEST] fd exhaustion: FAIL\r\n" });
+
     DONE_WORKERS.store(0, Ordering::Relaxed);
     LEAVES.store(0, Ordering::Relaxed);
     ERRORS.store(0, Ordering::Relaxed);
@@ -202,7 +284,8 @@ pub fn sched_stress() -> bool {
     crate::arch::x86_64::init::serial_dec(heap_after.abs_diff(heap_before) as u64);
     serial("\r\n");
 
-    errors == 0
+    fd_ok
+        && errors == 0
         && done == WORKERS
         && leaves == WORKERS * ROUNDS
         && fd_checks == WORKERS

@@ -519,10 +519,13 @@ pub fn open_file(path: &str, flags: u64) -> Option<Arc<Ofd>> {
 /// Open a file and install it in the current task's table at the lowest free descriptor
 /// from `min`. None on error or when the table is full.
 pub fn open_into_table(path: &str, flags: u64, min: usize, cloexec: bool) -> Option<usize> {
+    // open_file can create or truncate a file. Check for space before that I/O.
+    // There is one thread per process, so only this caller can change its table.
+    let slot = with_current_fds(|t| t.lowest_free_from(min))?;
     let ofd = open_file(path, flags)?;
     // On failure the object comes back out of the closure inside the Option and is dropped
     // here, outside the lock.
-    let (fd, rejected) = with_current_fds(|t| match t.alloc_from(min, ofd.clone(), cloexec) {
+    let (fd, rejected) = with_current_fds(|t| match t.alloc_from(slot, ofd.clone(), cloexec) {
         Some(fd) => (Some(fd), None),
         None => (None, Some(ofd)),
     });

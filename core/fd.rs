@@ -242,20 +242,19 @@ impl FdTable {
         t
     }
 
+    /// Find a free slot at or above `min` without changing the table.
+    pub(crate) fn lowest_free_from(&self, min: usize) -> Option<usize> {
+        (min..MAX_FDS).find(|&fd| !self.is_open(fd))
+    }
+
     /// Install `ofd` in the lowest free slot at or above `min`. None when the table is full.
     pub fn alloc_from(&mut self, min: usize, ofd: Arc<Ofd>, cloexec: bool) -> Option<usize> {
-        let mut i = min;
-        while i < MAX_FDS {
-            if i >= self.slots.len() {
-                self.slots.resize_with(i + 1, || None);
-            }
-            if self.slots[i].is_none() {
-                self.slots[i] = Some(Entry { ofd, cloexec });
-                return Some(i);
-            }
-            i += 1;
+        let fd = self.lowest_free_from(min)?;
+        if fd >= self.slots.len() {
+            self.slots.resize_with(fd + 1, || None);
         }
-        None
+        self.slots[fd] = Some(Entry { ofd, cloexec });
+        Some(fd)
     }
 
     pub fn alloc(&mut self, ofd: Arc<Ofd>, cloexec: bool) -> Option<usize> {
