@@ -31,11 +31,12 @@ fn topic(args: &[String]) -> Result<&'static str, String> {
             "cd - returns to the previous directory (OLDPWD) and prints it.\n",
         ),
         "ls" => concat!(
-            "Usage: ls [-a] [-l] [-d] [--] [PATH ...]\n",
+            "Usage: ls [-a] [-l] [-d] [-1] [--] [PATH ...]\n",
             "List paths or directory contents. With no path, list the current directory.\n",
             "  -a  include names starting with a dot\n",
-            "  -l  show type and size; the mode string is not real permissions\n",
+            "  -l  show a directory marker and byte size; no permission bits\n",
             "  -d  list directory operands themselves instead of their contents\n",
+            "  -1  print one entry per line\n",
         ),
         "ps" => concat!(
             "Usage: ps [aux] [-A | -e | -p PID[,PID] | --pid PID[,PID]]\n",
@@ -118,8 +119,8 @@ mod tests {
     #[test]
     fn flags_describe_the_local_tools_not_upstream_versions() {
         assert!(get("cd").contains("OLDPWD"));
-        assert!(get("ls").contains("not real permissions"));
-        assert!(!get("ls").contains("-1"));
+        assert!(get("ls").contains("no permission bits"));
+        assert!(get("ls").contains("-1  print one entry per line"));
         assert!(get("ps").contains("--pid") && get("ps").contains("charged"));
         assert!(!get("ps").contains("-ef"));
         assert!(get("free").contains("/proc/meminfo"));

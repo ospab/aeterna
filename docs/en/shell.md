@@ -60,6 +60,9 @@ arrives when the command has finished.
 | disks, network | `lsblk fdisk parted mkfs mount umount fsck snap ip ping nslookup curl traceroute ntpdate netconsole lspci irqstat`, `netstat` without options |
 | apps | `tomato seed clip display soundtest vol mute dump_disk` |
 
+`ls -1` prints one entry per line even on a terminal. `ls -l` shows a directory marker,
+size in bytes and name. The file interface does not supply permission bits.
+
 `netstat -i` (or `--interfaces`) reads `/proc/net/dev` directly in ring 3. It shows the
 driver, link state and stack packet and byte counters. It does not show IP addresses, ARP
 or the gateway; plain `netstat` still gives that full view. See `netstat --help`.

@@ -59,6 +59,9 @@
 | диски, сеть | `lsblk fdisk parted mkfs mount umount fsck snap ip ping nslookup curl traceroute ntpdate netconsole lspci irqstat`, `netstat` без параметров |
 | приложения | `tomato seed clip display soundtest vol mute dump_disk` |
 
+`ls -1` выводит по одной записи на строку даже в терминале. `ls -l` показывает признак
+каталога, размер в байтах и имя. Файловый интерфейс не передаёт биты прав доступа.
+
 `netstat -i` (или `--interfaces`) читает `/proc/net/dev` напрямую из ring 3. Команда
 показывает драйвер, состояние линка и счётчики пакетов и байтов сетевого стека. Для IP-адреса,
 кэша ARP и шлюза по-прежнему используйте `netstat` без параметров. Справка: `netstat --help`.

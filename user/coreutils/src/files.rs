@@ -10,13 +10,19 @@ use crate::{abs, eprint, flush, put, puts, read_fd};
 
 /// Split options (`-la`) from operands. `--` ends options.
 pub fn opts(a: &[String]) -> (Vec<char>, Vec<String>) {
+    opts_with_ls_one(a, false)
+}
+
+fn opts_with_ls_one(a: &[String], ls_one: bool) -> (Vec<char>, Vec<String>) {
     let mut flags = Vec::new();
     let mut rest = Vec::new();
     let mut done = false;
     for x in a {
         if !done && x == "--" {
             done = true;
-        } else if !done && x.len() > 1 && x.starts_with('-') && !x[1..].starts_with(|c: char| c.is_ascii_digit()) {
+        } else if !done && x.len() > 1 && x.starts_with('-') &&
+            (!x[1..].starts_with(|c: char| c.is_ascii_digit())
+                || (ls_one && x[1..].chars().all(|c| matches!(c, '1' | 'a' | 'l' | 'd')))) {
             flags.extend(x[1..].chars());
         } else {
             rest.push(x.clone());
@@ -59,7 +65,7 @@ fn join(dir: &str, name: &str) -> String {
 }
 
 pub fn ls(a: &[String]) -> i32 {
-    let (flags, mut paths) = opts(a);
+    let (flags, mut paths) = opts_with_ls_one(a, true);
     let long = flags.contains(&'l');
     let all = flags.contains(&'a');
     let one = flags.contains(&'1');
@@ -116,7 +122,8 @@ fn show(ents: &[(String, bool, u64)], long: bool, one: bool, color: bool, tty: b
     };
     if long {
         for (n, d, s) in ents {
-            puts(&format!("{}rw-r--r-- {:>9} {}\n", if *d { 'd' } else { '-' }, s, paint(n, *d)));
+            // Liboos supplies the directory flag and size, not permission bits.
+            puts(&format!("{} {:>9} {}\n", if *d { 'd' } else { '-' }, s, paint(n, *d)));
         }
     } else if one || !tty {
         for (n, d, _) in ents {
@@ -137,6 +144,24 @@ fn show(ents: &[(String, bool, u64)], long: bool, one: bool, color: bool, tty: b
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ls_tests {
+    use super::*;
+
+    #[test]
+    fn one_is_a_listing_option_without_changing_other_commands_or_paths() {
+        let args = ["-1", "-1a", "-al1", "-123", "--", "-1"].map(String::from);
+        assert_eq!(opts_with_ls_one(&args, true), (
+            alloc::vec!['1', '1', 'a', 'a', 'l', '1'],
+            ["-123", "-1"].map(String::from).to_vec(),
+        ));
+        assert_eq!(opts(&args), (
+            alloc::vec!['a', 'l', '1'],
+            ["-1", "-1a", "-123", "-1"].map(String::from).to_vec(),
+        ));
     }
 }
 
