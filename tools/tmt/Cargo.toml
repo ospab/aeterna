@@ -12,6 +12,7 @@ description = "Host tool for ospab.os .tmt packages and the tmt.ospab.org reposi
 ed25519-dalek = "2"
 sha2 = "0.10"
 getrandom = "0.2"
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 
 [profile.release]
 opt-level = 2

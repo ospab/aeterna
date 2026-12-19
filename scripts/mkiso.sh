@@ -62,7 +62,7 @@ if [ -n "$PKG_LIST" ]; then
     done
     [ -x "$TMT_BIN" ] || { echo "Build the host tmt tool first: bash tools/tmt/build.sh" >&2; exit 1; }
     mkdir -p "$STAGE/root/packages"
-    "$TMT_BIN" bootset "$STAGE/root/packages/pkgset.tpa" "${PKGS[@]}"
+    "$TMT_BIN" bootset --zlib "$STAGE/root/packages/pkgset.tpa" "${PKGS[@]}"
     awk '
         { print }
         /^module = \/boot\/bios.img bios/ { print "module = /packages/pkgset.tpa pkgset" }

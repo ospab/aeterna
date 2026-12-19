@@ -9,6 +9,7 @@ edition = "2021"
 # Базовые структуры данных без стандартной библиотеки
 volatile = "0.6.1"
 spin = "0.10.0"
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 bitflags = "2.4"
 lazy_static = { version = "1.4", features = ["spin_no_std"] }
 linked_list_allocator = "0.10"

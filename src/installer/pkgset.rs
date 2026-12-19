@@ -8,6 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 const MAGIC: &[u8; 8] = b"AETPKG1\0";
+const ZLIB_MAGIC: &[u8; 8] = b"AETPKZ1\0";
 const HEADER: usize = MAGIC.len() + 4;
 
 pub(super) struct Member<'a> {
@@ -29,6 +30,37 @@ fn member(data: &[u8], minimum: usize) -> Option<(&[u8], &[u8])> {
         return None;
     }
     rest.split_at_checked(len)
+}
+
+/// An optional envelope: magic, expanded size as u64 LE, then one zlib stream.
+pub(super) fn compressed(bytes: &[u8]) -> Result<Option<(usize, &[u8])>, &'static str> {
+    let Some(wrapped) = bytes.strip_prefix(ZLIB_MAGIC) else { return Ok(None) };
+    let (size, payload) = wrapped.split_at_checked(8).ok_or("missing expanded archive size")?;
+    let declared = u64::from_le_bytes(size.try_into().map_err(|_| "invalid expanded archive size")?);
+    let size = usize::try_from(declared).map_err(|_| "expanded archive size does not fit memory")?;
+    if size < HEADER || size > isize::MAX as usize || payload.is_empty() {
+        return Err("invalid expanded archive size or empty zlib stream");
+    }
+    Ok(Some((size, payload)))
+}
+
+/// Decode into a buffer already bounded by the caller. Check both lengths;
+/// a valid stream followed by extra bytes must not be accepted.
+pub(super) fn inflate_zlib(payload: &[u8], out: &mut [u8]) -> Result<(), &'static str> {
+    use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
+    use miniz_oxide::inflate::TINFLStatus;
+
+    let mut state = DecompressorOxide::new();
+    let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER |
+        inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    let (status, consumed, produced) = decompress(&mut state, payload, out, 0, flags);
+    if status != TINFLStatus::Done {
+        return Err("invalid zlib stream or output exceeds declared size");
+    }
+    if consumed != payload.len() || produced != out.len() {
+        return Err("zlib stream length does not match archive envelope");
+    }
+    Ok(())
 }
 
 /// Validate framing without allocating. The input's length, not a hard-coded
@@ -149,5 +181,38 @@ mod tests {
         assert!(!tmt_payload_valid(&empty_file[..8]));
         assert!(!tmt_payload_valid(b"\x01\0\0\0\xff\0\0\0\0"));
         assert!(!tmt_payload_valid(b"\x01\0\0\0x\xff\xff\xff\xff"));
+    }
+
+    #[test]
+    fn zlib_envelope_and_original_archive_round_trip() {
+        let raw = archive(&[b"first@1", b"second@1"]);
+        let mut envelope = ZLIB_MAGIC.to_vec();
+        envelope.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        envelope.extend(miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
+        assert!(compressed(&raw).unwrap().is_none());
+        let (size, payload) = compressed(&envelope).unwrap().unwrap();
+        let mut out = alloc::vec![0; size];
+        inflate_zlib(payload, &mut out).unwrap();
+        assert_eq!(out, raw);
+        assert_eq!(parse(&out, 1, fake_tmt).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn zlib_rejects_bad_envelopes_truncation_trailers_and_size_mismatches() {
+        let raw = archive(&[b"example@1"]);
+        let good = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+        let mut out = alloc::vec![0; raw.len()];
+        assert!(compressed(ZLIB_MAGIC).is_err());
+        let mut envelope = ZLIB_MAGIC.to_vec();
+        envelope.extend_from_slice(&u64::MAX.to_le_bytes());
+        envelope.push(1);
+        assert!(compressed(&envelope).is_err());
+        assert!(inflate_zlib(&good[..good.len() - 1], &mut out).is_err());
+        let mut trailing = good.clone();
+        trailing.push(1);
+        assert!(inflate_zlib(&trailing, &mut out).is_err());
+        assert!(inflate_zlib(&good, &mut out[..raw.len() - 1]).is_err());
+        out.push(0);
+        assert!(inflate_zlib(&good, &mut out).is_err());
     }
 }

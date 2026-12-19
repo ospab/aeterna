@@ -54,6 +54,8 @@ ISO_PACKAGES="" ./build.sh          # no packages
 
 - The ISO carries all selected application packages in one boot module. There is no 13-package
   limit; the size of the boot medium, the EFI image and available RAM still matter.
+- The host `tmt` tool compresses that catalog when it helps fit the small EFI image. Package
+  bytes and checksums are unchanged after unpacking. This is not package signing.
 - A requested package that is not in `apps/dist/` stops the build. System-update packages are
   not boot application packages.
 - The EFI image inside the ISO must stay under 31 MiB; `scripts/mkiso.sh` stops otherwise.

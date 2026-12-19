@@ -25,6 +25,7 @@ const TMT_MAGIC: [u8; 8] = [b'T', b'M', b'T', 0x01, 0, 0, 0, 0];
 const TMT_VERSION: u32 = 1;
 const TMT_HEADER_SIZE: usize = 156;
 const BOOT_SET_MAGIC: &[u8; 8] = b"AETPKG1\0";
+const BOOT_SET_ZLIB_MAGIC: &[u8; 8] = b"AETPKZ1\0";
 const ARCH_DIR: &str = "x86_64";
 
 type Res<T> = Result<T, String>;
@@ -56,7 +57,7 @@ fn usage() {
   tmt pack <manifest.toml> [-o OUTDIR]
   tmt list <file.tmt>
   tmt verify <file.tmt>
-  tmt bootset <out.tpa> <file.tmt>...
+  tmt bootset [--zlib] <out.tpa> <file.tmt>...
   tmt repo add <repo-dir> <file.tmt>...
   tmt repo index <repo-dir>
   tmt repo sign <repo-dir> [--key FILE]
@@ -458,7 +459,9 @@ fn meta_field<'a>(meta: &'a str, key: &str) -> &'a str {
 
 /// Embed validated application packages as one boot module without changing their bytes or trust.
 fn cmd_bootset(args: &[String]) -> Res<()> {
-    let (output, inputs) = args.split_first().ok_or("usage: tmt bootset <out.tpa> <file.tmt>...")?;
+    let compress = args.first().is_some_and(|s| s == "--zlib");
+    let args = if compress { &args[1..] } else { args };
+    let (output, inputs) = args.split_first().ok_or("usage: tmt bootset [--zlib] <out.tpa> <file.tmt>...")?;
     if inputs.is_empty() {
         return Err("a boot package set needs at least one package".into());
     }
@@ -489,8 +492,18 @@ fn cmd_bootset(args: &[String]) -> Res<()> {
         bundle.extend_from_slice(&len.to_le_bytes());
         bundle.extend_from_slice(&data);
     }
+    let expanded_len = bundle.len();
+    if compress {
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bundle, 6);
+        if compressed.len().saturating_add(16) < expanded_len {
+            let mut wrapped = Vec::from(BOOT_SET_ZLIB_MAGIC.as_slice());
+            wrapped.extend_from_slice(&(expanded_len as u64).to_le_bytes());
+            wrapped.extend_from_slice(&compressed);
+            bundle = wrapped;
+        }
+    }
     fs::write(output, &bundle).map_err(|e| format!("{output}: {e}"))?;
-    println!("packed {count} boot packages ({} bytes) -> {output}", bundle.len());
+    println!("packed {count} boot packages ({} bytes, {expanded_len} unpacked) -> {output}", bundle.len());
     Ok(())
 }
 

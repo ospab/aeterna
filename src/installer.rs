@@ -528,11 +528,122 @@ fn archived_tmt(data: &[u8]) -> Option<(String, String)> {
     Some((hdr.name, hdr.pkg_version))
 }
 
+/// One contiguous, zeroed PMM allocation; it never consumes the kernel heap.
+struct CatalogFrames {
+    phys: u64,
+    count: u64,
+    len: usize,
+}
+
+impl CatalogFrames {
+    fn new(len: usize) -> Result<Self, &'static str> {
+        use ospab_os::mm::physical;
+        let count = (len as u64).div_ceil(physical::FRAME_SIZE);
+        // The extracted package files and the normal kernel/userspace still
+        // need memory. The limit follows the available physical memory.
+        if count == 0 || count > physical::frames_free() / 2 {
+            return Err("expanded package archive would use too much physical memory");
+        }
+        let phys = physical::alloc_frames(count).ok_or("no contiguous memory for expanded package archive")?;
+        Ok(Self { phys, count, len })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        let addr = ospab_os::mm::r#virtual::phys_to_virt(self.phys);
+        // SAFETY: this owner keeps the zeroed contiguous frames allocated,
+        // the HHDM maps them, and no writer can borrow them while this slice lives.
+        unsafe { core::slice::from_raw_parts(addr as *const u8, self.len) }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        let addr = ospab_os::mm::r#virtual::phys_to_virt(self.phys);
+        // SAFETY: these are owned, zeroed, mapped frames; &mut self is exclusive.
+        unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, self.len) }
+    }
+}
+
+impl Drop for CatalogFrames {
+    fn drop(&mut self) {
+        ospab_os::mm::physical::free_frames(self.phys, self.count);
+    }
+}
+
+struct CachedPkg {
+    file: String,
+    range: core::ops::Range<usize>,
+}
+
+struct CachedCatalog {
+    frames: CatalogFrames,
+    members: Vec<CachedPkg>,
+}
+
+// Both Live startup and the installer see the same boot modules. Cache one
+// validated decode (or its error) so the second reader never inflates it again.
+static COMPRESSED_CATALOG: spin::Once<Result<CachedCatalog, &'static str>> = spin::Once::new();
+
+fn archive_members<'a>(
+    bytes: &'a [u8], legacy_names: &[String],
+) -> Result<Vec<pkgset::Member<'a>>, &'static str> {
+    use ospab_os::userspace::tomato::TMT_HEADER_SIZE;
+    let members = pkgset::parse(bytes, TMT_HEADER_SIZE, archived_tmt)?;
+    if members.iter().any(|m| legacy_names.contains(&m.name)) {
+        return Err("name also present in a legacy module");
+    }
+    Ok(members)
+}
+
+fn decompress_catalog(
+    payload: &[u8], len: usize, legacy_names: &[String],
+) -> Result<CachedCatalog, &'static str> {
+    let mut frames = CatalogFrames::new(len)?;
+    slog("[INSTALLER] inflating package archive to "); slog_dec(len as u64); slog(" bytes\r\n");
+    pkgset::inflate_zlib(payload, frames.bytes_mut())?;
+    let bytes = frames.bytes();
+    let entries = archive_members(bytes, legacy_names)?;
+    let mut members = Vec::new();
+    members.try_reserve_exact(entries.len()).map_err(|_| "not enough memory for catalog")?;
+    for entry in entries {
+        let offset = (entry.data.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)
+            .ok_or("invalid package archive member offset")?;
+        let end = offset.checked_add(entry.data.len()).filter(|&end| end <= bytes.len())
+            .ok_or("invalid package archive member offset")?;
+        members.push(CachedPkg {
+            file: format!("{}-{}.tmt", entry.name, entry.version),
+            range: offset..end,
+        });
+    }
+    Ok(CachedCatalog { frames, members })
+}
+
+fn append_archive(
+    packages: &mut Vec<Pkg>, bytes: &'static [u8], legacy_names: &[String],
+) -> Result<usize, &'static str> {
+    if let Some((len, payload)) = pkgset::compressed(bytes)? {
+        let cached = COMPRESSED_CATALOG.call_once(|| decompress_catalog(payload, len, legacy_names));
+        let cached = cached.as_ref().map_err(|&err| err)?;
+        packages.try_reserve(cached.members.len()).map_err(|_| "not enough memory for catalog")?;
+        let bytes = cached.frames.bytes();
+        for member in &cached.members {
+            packages.push(Pkg { file: member.file.clone(), data: &bytes[member.range.clone()] });
+        }
+        return Ok(cached.members.len());
+    }
+
+    let members = archive_members(bytes, legacy_names)?;
+    let count = members.len();
+    packages.try_reserve(count).map_err(|_| "not enough memory for catalog")?;
+    for entry in members {
+        packages.push(Pkg { file: format!("{}-{}.tmt", entry.name, entry.version), data: entry.data });
+    }
+    Ok(count)
+}
+
 /// Accept the catalog boot module as well as legacy individual .tmt modules.
 /// A malformed catalog contributes no packages. Legacy media still work.
 fn get_packages() -> (Vec<Pkg>, usize) {
     use ospab_os::arch::x86_64::boot;
-    use ospab_os::userspace::tomato::{tmt_parse_header, TMT_HEADER_SIZE};
+    use ospab_os::userspace::tomato::tmt_parse_header;
     let mut v: Vec<Pkg> = Vec::new();
     let mut legacy_names = Vec::new();
     let mut archive = None;
@@ -571,23 +682,12 @@ fn get_packages() -> (Vec<Pkg>, usize) {
     }
     let result = match (archive_error, archive) {
         (Some(error), _) => Err(error),
-        (None, Some(bytes)) => pkgset::parse(bytes, TMT_HEADER_SIZE, archived_tmt),
+        (None, Some(bytes)) => append_archive(&mut v, bytes, &legacy_names),
         (None, None) => return (v, 0),
     };
     match result {
-        Ok(entries) if entries.iter().any(|m| legacy_names.contains(&m.name)) => {
-            slog("[INSTALLER] package archive rejected: name also present in a legacy module\r\n");
-            (v, 1)
-        }
-        Ok(entries) => {
-            if v.try_reserve(entries.len()).is_err() {
-                slog("[INSTALLER] package archive rejected: not enough memory for catalog\r\n");
-                return (v, 1);
-            }
-            slog("[INSTALLER] package archive: "); slog_dec(entries.len() as u64); slog(" packages\r\n");
-            for entry in entries {
-                v.push(Pkg { file: format!("{}-{}.tmt", entry.name, entry.version), data: entry.data });
-            }
+        Ok(count) => {
+            slog("[INSTALLER] package archive: "); slog_dec(count as u64); slog(" packages\r\n");
             (v, 0)
         }
         Err(error) => {
