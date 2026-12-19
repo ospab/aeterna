@@ -79,7 +79,7 @@ pub fn format<D: Disk>(dev: &mut D, kind: MakeKind, label: &str, hidden: u64, se
     b[510] = 0x55;
     b[511] = 0xAA;
 
-    // The old system area goes first: an interrupted format leaves no half-valid volume.
+    // Clear the old system area, including its boot sectors, before making new metadata.
     let clear = meta + if f32 { spc } else { 0 };
     let zero = vec![0u8; 64 * 1024];
     let mut at = 0;
@@ -96,22 +96,26 @@ pub fn format<D: Disk>(dev: &mut D, kind: MakeKind, label: &str, hidden: u64, se
     } else {
         t[..4].copy_from_slice(&[0xF8, 0xFF, 0xFF, 0xFF]);
     }
-    let mut ok = dev.write(reserved, &t) && dev.write(reserved + fat, &t);
+    if !dev.write(reserved, &t) || !dev.write(reserved + fat, &t) { return Err(Error::Io); }
     if named {
         let mut e = [0u8; 512];
         e[..11].copy_from_slice(&text);
         e[11] = 0x08;
         e[22..24].copy_from_slice(&clock.1.to_le_bytes());
         e[24..26].copy_from_slice(&clock.0.to_le_bytes());
-        ok &= dev.write(reserved + 2 * fat, &e);
+        if !dev.write(reserved + 2 * fat, &e) { return Err(Error::Io); }
     }
     if f32 {
         let mut s = [0u8; 512];
         for (o, v) in [(0usize, 0x4161_5252u32), (484, 0x6141_7272), (488, clusters as u32 - 1), (492, 3), (508, 0xAA55_0000)] {
             s[o..o + 4].copy_from_slice(&v.to_le_bytes());
         }
-        ok &= dev.write(1, &s) && dev.write(7, &s) && dev.write(6, &b);
+        if !dev.write(1, &s) || !dev.write(7, &s) { return Err(Error::Io); }
     }
-    ok &= dev.flush() && dev.write(0, &b) && dev.flush();
-    if ok { Ok(()) } else { Err(Error::Io) }
+    // Flush all metadata before submitting either new boot sector. Write the primary last.
+    if !dev.flush() { return Err(Error::Io); }
+    // An error during publication can leave a boot copy on the device. Do not retry writes.
+    if f32 && !dev.write(6, &b) { return Err(Error::Io); }
+    if !dev.write(0, &b) || !dev.flush() { return Err(Error::Io); }
+    Ok(())
 }
