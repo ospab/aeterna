@@ -10,6 +10,7 @@ HOMEPAGE=https://github.com/pnggroup/pngcheck
 URL=https://github.com/pnggroup/pngcheck/archive/refs/tags/v4.0.1.tar.gz
 SHA256=a24ac2348efca5895e9d6f53fd316f3d5c409ab92a74b2b8106541759304da53
 TRY='/usr/bin/pngcheck -v /tmp/pngcheck-smoke.png'
+BUILD_DEPENDS=(zlib)
 
 build() {
     local zlib_stage="${OOS_ZLIB_STAGE:-$WORK/zlib/dest/usr}"

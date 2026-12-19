@@ -4,6 +4,7 @@
 # Run in WSL or Linux after scripts/build-libc.sh. Guide: docs/en/dev/ports.md.
 #
 #   ports/port.sh list                 the recipes
+#   ports/port.sh plan NAME...|all     show build order without downloading or building
 #   ports/port.sh build NAME...|all    download, check, patch, build, pack into ports/out/
 #   ports/port.sh fetch NAME...|all    only download and check the sources
 #   ports/port.sh scan NAME...         build, then name the missing functions the program calls
@@ -60,7 +61,7 @@ load() {
     PORT="$PORTS/$1"
     [ -f "$PORT/recipe.sh" ] || die "no recipe $1 (ports/port.sh list)"
     NAME="$1" VERSION='' REV=0 DESCRIPTION='' LICENSE='' HOMEPAGE='' URL='' SHA256='' TRY=''
-    GUI=tui DEPENDS=() RIGHTS=() SOURCE_KIND=tar NEEDS_LIBC=1
+    GUI=tui DEPENDS=() BUILD_DEPENDS=() RIGHTS=() SOURCE_KIND=tar NEEDS_LIBC=1
     CC="$ROOT/scripts/oos-cc" AR=ar RANLIB=ranlib CFLAGS='-O2 -D__ospab__'
     HOST=x86_64-unknown-none
     unset -f build
@@ -84,6 +85,25 @@ load() {
     DEST="$WORK/$NAME/dest"
     PKGVER="$VERSION"
     [ "$REV" = 0 ] || PKGVER="$VERSION-$REV"
+}
+
+# Resolve dependencies before fetching anything. Build-only edges are not put in TMT metadata.
+declare -A marks=()
+build_order() {
+    local n="$1" dep edges
+    [[ "$n" =~ ^[a-z0-9][a-z0-9+._-]*$ ]] || die "bad dependency name: $n"
+    case "${marks[$n]:-}" in
+        active) die "dependency cycle: ${2:+$2 -> }$n" ;;
+        done) return 0 ;;
+    esac
+    marks[$n]=active
+    edges="$(load "$n"; printf '%s\n' "${BUILD_DEPENDS[@]}" "${DEPENDS[@]}")" || exit 1
+    while IFS= read -r dep; do
+        [ -n "$dep" ] || continue
+        build_order "$dep" "${2:+$2 -> }$n"
+    done <<< "$edges"
+    marks[$n]=done
+    printf '%s\n' "$n"
 }
 
 fetch() {
@@ -190,9 +210,15 @@ scan() {
 cmd="${1:-}"
 [ $# -gt 0 ] && shift
 case "$cmd" in
-    build|fetch|scan)
+    build|fetch|scan|plan)
         [ $# -gt 0 ] || die "usage: ports/port.sh $cmd NAME..."
         if [ "$1" = all ]; then mapfile -t todo < <(names); set -- "${todo[@]}"; fi
+        if [ "$cmd" != fetch ]; then
+            ordered="$(for n in "$@"; do build_order "$n"; done)"
+            if [ "$cmd" = plan ]; then printf '%s\n' "$ordered"; exit 0; fi
+            mapfile -t todo <<< "$ordered"
+            set -- "${todo[@]}"
+        fi
         for n in "$@"; do
             # A subshell for each recipe: what one sets does not reach the next.
             # Not "( ... ) || exit": inside a tested list the shell ignores "set -e".

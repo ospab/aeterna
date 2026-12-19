@@ -36,11 +36,11 @@ there is not downloaded again. The program is compiled in `/tmp/oos-ports`.
 | `curl` | 8.24.0-1 | curl |
 | `wget` | 1.25.0-1 | GPL-3.0-or-later |
 
-Build the static OpenSSL SDK before the downloaders:
+Build the downloaders and PNG tools. The runner builds each dependency first and only once:
 
 ```sh
-bash ports/port.sh build openssl ca-certificates curl wget
-bash ports/port.sh build zlib libpng pngcheck
+bash ports/port.sh plan curl wget libpng pngcheck
+bash ports/port.sh build curl wget libpng pngcheck
 ```
 
 Use `/usr/bin/curl --version` to distinguish the port from AETERNA's built-in `curl`.
@@ -74,6 +74,7 @@ URL=https://example.org/hello-1.0.tar.gz
 SHA256=...
 TRY='hello --version'
 DEPENDS=()
+BUILD_DEPENDS=()
 RIGHTS=()
 
 build() {
@@ -90,7 +91,8 @@ build() {
 | `REV` | Raise it when only the recipe changes. The package is then `VERSION-REV` |
 | `URL`, `SHA256` | The official release archive (HTTPS) and its checksum |
 | `TRY` | A command that shows in ospab.os that the port works |
-| `DEPENDS` | Packages it needs |
+| `DEPENDS` | Runtime package dependencies written to the TMT manifest |
+| `BUILD_DEPENDS` | Recipes needed only at build time, e.g. a statically linked SDK |
 | `RIGHTS` | What it may do without a question ([Rights](../rights.md)) |
 | `SOURCE_KIND` | `tar` (default), or `file` for an unchanged input staged under its filename |
 | `NEEDS_LIBC` | `1` (default), or `0` for data-only packages |
@@ -108,6 +110,9 @@ build() {
 | `put [-x] FILE /path` | Put a file into the package. `-x` is for programs |
 
 Small programs need no `configure`: compile the files directly, as `ports/lua/recipe.sh` does.
+`build`, `scan`, and `plan` resolve both types of dependency and reject missing recipes or cycles
+before any build. `fetch` downloads only the named recipes. Use `TRY` for a program; test an SDK
+with a consumer in the guest rather than treating the presence of a static archive as a runtime test.
 
 Patches are `ports/<name>/patches/*.patch`. They are applied in the order of their names with
 `patch -p1`. Keep them small and put changes behind `#ifdef __ospab__`.

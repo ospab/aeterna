@@ -13,6 +13,7 @@ SHA256=766e48423e79359ea31e41db9e5c289675947a7fcf2efdcedb726ac9d0da3784
 TRY='/usr/bin/wget --version'
 RIGHTS=("net" "read /etc/ssl/cert.pem")
 DEPENDS=(ca-certificates)
+BUILD_DEPENDS=(openssl)
 
 build() {
     local tls_stage="${OOS_TLS_STAGE:-$WORK/openssl/dest}"

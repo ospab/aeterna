@@ -9,6 +9,7 @@ URL=https://curl.se/download/curl-8.24.0.tar.xz
 SHA256=fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
 TRY='/usr/bin/curl --version'
 DEPENDS=(ca-certificates)
+BUILD_DEPENDS=(openssl)
 RIGHTS=("net" "read /etc/ssl/cert.pem")
 
 build() {
