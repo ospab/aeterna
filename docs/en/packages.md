@@ -29,7 +29,10 @@ Versions are the ones in `apps/pkg/`. This list does not say what is uploaded to
 | `testbox` | 0.2.1 | tests and benchmark ([Testing](dev/testing.md)) |
 | `drv-e1000`, `drv-rtl8139` | 0.1.1 | ring-3 network drivers ([Drivers](dev/drivers.md)) |
 | `lua` | 5.4.7-1 | Lua interpreter, built from a recipe ([Port recipes](dev/ports.md)) |
-| `curl`, `wget` | 8.24.0, 1.25.0 | upstream downloaders, built separately; no CA file bundled ([Port recipes](dev/ports.md)) |
+| `curl`, `wget` | 8.24.0-1, 1.25.0-1 | upstream downloaders; depend on the shared CA package ([Port recipes](dev/ports.md)) |
+| `ca-certificates` | 2026.12.3 | shared TLS trust bundle in `/etc/ssl/cert.pem` |
+| `zlib`, `pngcheck` | 1.4, 4.0.1 | native static compression library and upstream PNG checking utility |
+| `libpng` | 1.6.59 | native static PNG library and headers; uses zlib |
 | `c-examples` | 0.2.1 | C example programs ([C programs](dev/c-programs.md)) |
 | `olang` | 0.1.1 | the `ol` interpreter ([olang](olang.md)) |
 | `drift` | 0.2.2 | game ([drift](drift.md)) |

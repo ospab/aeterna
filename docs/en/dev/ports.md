@@ -29,20 +29,30 @@ there is not downloaded again. The program is compiled in `/tmp/oos-ports`.
 | `lua` | 5.4.7 | MIT |
 | `tcc` | 0.9.27 | LGPL-2.1 |
 | `openssl` | 3.5.10 | Apache-2.0 |
-| `curl` | 8.24.0 | curl |
-| `wget` | 1.25.0 | GPL-3.0-or-later |
+| `zlib` | 1.4 | Zlib |
+| `libpng` | 1.6.59 | libpng-2.0 |
+| `pngcheck` | 4.0.1 | MIT/X11-style |
+| `ca-certificates` | 2026.12.3 | MPL-2.0 |
+| `curl` | 8.24.0-1 | curl |
+| `wget` | 1.25.0-1 | GPL-3.0-or-later |
 
 Build the static OpenSSL SDK before the downloaders:
 
 ```sh
-bash ports/port.sh build openssl curl wget
+bash ports/port.sh build openssl ca-certificates curl wget
+bash ports/port.sh build zlib libpng pngcheck
 ```
 
 Use `/usr/bin/curl --version` to distinguish the port from AETERNA's built-in `curl`.
-The ports do not include a CA trust store. Supply a trusted CA with `curl --cacert FILE`
-or `wget --ca-certificate=FILE`, or install a system trust store. The default CA file for
-curl is `/usr/share/ca-certificates/ca-bundle.crt`; OpenSSL uses `/etc/ssl/cert.pem` for Wget.
+Both downloaders depend on the separate `ca-certificates` package, which installs the shared
+trust store at `/etc/ssl/cert.pem`. For a private CA, specify its public certificate with
+`curl --cacert FILE` or `wget --ca-certificate=FILE`.
 The current native builds have no IPv6 support. See [Wget port notes](../../../ports/wget/PORT-NOTES.md).
+
+The `zlib` build stages `libz.a`, headers and `zlib.pc` under `$OOS_WORK/zlib/dest/usr`
+(default `/tmp/oos-ports/zlib/dest/usr`). Both `pngcheck` and `libpng` build against this
+target stage. A static libpng client links `libpng16.a` before `libz.a`, and includes headers
+from `$OOS_WORK/libpng/dest/usr/include/libpng16`.
 
 ## Write a recipe
 
@@ -82,6 +92,8 @@ build() {
 | `TRY` | A command that shows in ospab.os that the port works |
 | `DEPENDS` | Packages it needs |
 | `RIGHTS` | What it may do without a question ([Rights](../rights.md)) |
+| `SOURCE_KIND` | `tar` (default), or `file` for an unchanged input staged under its filename |
+| `NEEDS_LIBC` | `1` (default), or `0` for data-only packages |
 | `GUI` | `tui` (default), `gui` or `both` |
 
 `build()` runs in the unpacked source. The first command that fails stops it. It has:

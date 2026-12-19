@@ -29,21 +29,30 @@ ports/port.sh build all
 | `lua` | 5.4.7 | MIT |
 | `tcc` | 0.9.27 | LGPL-2.1 |
 | `openssl` | 3.5.10 | Apache-2.0 |
-| `curl` | 8.24.0 | curl |
-| `wget` | 1.25.0 | GPL-3.0-or-later |
+| `zlib` | 1.4 | Zlib |
+| `libpng` | 1.6.59 | libpng-2.0 |
+| `pngcheck` | 4.0.1 | MIT/X11-style |
+| `ca-certificates` | 2026.12.3 | MPL-2.0 |
+| `curl` | 8.24.0-1 | curl |
+| `wget` | 1.25.0-1 | GPL-3.0-or-later |
 
 Сначала соберите статический SDK OpenSSL, затем программы загрузки:
 
 ```sh
-bash ports/port.sh build openssl curl wget
+bash ports/port.sh build openssl ca-certificates curl wget
+bash ports/port.sh build zlib libpng pngcheck
 ```
 
 `/usr/bin/curl --version` позволяет отличить порт от встроенного `curl` AETERNA.
-Хранилище доверенных сертификатов не входит в эти пакеты. Укажите доверенный CA через
-`curl --cacert ФАЙЛ` или `wget --ca-certificate=ФАЙЛ`, либо установите системное хранилище.
-Для curl путь по умолчанию — `/usr/share/ca-certificates/ca-bundle.crt`; Wget использует
-`/etc/ssl/cert.pem` через OpenSSL. В этих сборках нет IPv6.
+Обе программы зависят от отдельного пакета `ca-certificates`: он ставит общее хранилище
+в `/etc/ssl/cert.pem`. Для частного CA укажите его публичный сертификат через
+`curl --cacert ФАЙЛ` или `wget --ca-certificate=ФАЙЛ`. В этих сборках нет IPv6.
 См. [заметки о порте Wget](../../../ports/wget/PORT-NOTES.md) (англ.).
+
+Сборка `zlib` кладёт `libz.a`, заголовки и `zlib.pc` в `$OOS_WORK/zlib/dest/usr`
+(по умолчанию `/tmp/oos-ports/zlib/dest/usr`). `pngcheck` и `libpng` используют эту целевую
+сборку. При статической линковке программа указывает `libpng16.a` перед `libz.a` и берёт
+заголовки из `$OOS_WORK/libpng/dest/usr/include/libpng16`.
 
 ## Написать рецепт
 
@@ -83,6 +92,8 @@ build() {
 | `TRY` | Команда, которая в ospab.os показывает, что порт работает |
 | `DEPENDS` | Пакеты, которые ему нужны |
 | `RIGHTS` | Что ему можно без вопроса ([Права](../rights.md)) |
+| `SOURCE_KIND` | `tar` (по умолчанию) или `file` для исходного файла без распаковки |
+| `NEEDS_LIBC` | `1` (по умолчанию) или `0` для пакета данных |
 | `GUI` | `tui` (по умолчанию), `gui` или `both` |
 
 `build()` работает в распакованных исходниках. Первая неудачная команда её останавливает. В ней есть:
