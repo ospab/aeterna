@@ -203,8 +203,9 @@ testbox all            ring3, mem, fs, kheap, sched, bench
 `ring3`, `mem`, `fs` and `bench` run entirely in ring 3 through `liboos`. `kheap`, `sched`,
 `net`, `audio` and `netdiag` need kernel internals, so testbox calls the hidden `selftest`
 syscall (360, arguments: test id, parameter). It runs the check in the kernel, prints the
-details to the console and returns 0 for pass, 1 for fail. Exit code of testbox is 0 only if
-all requested tests passed. `soundtest` stays in the shell: it is a user tool (driver status
+details to the console. Checks return 0 for pass and 1 for fail. `netdiag` prints diagnostics;
+completion does not imply the network works. Testbox rejects invalid benchmark counts.
+`soundtest` stays in the shell: it is a user tool (driver status
 and a test tone).
 
 When you add a feature that a ring 3 program can reach, add a case to the self-tests or a small

@@ -1,7 +1,7 @@
 # Driver package: the Intel e1000 network driver, run in ring 3 by devmgr.
 # `tmt pack` adds /usr/lib/drivers/e1000/driver.conf from the [driver] table.
 name = "drv-e1000"
-version = "0.1.0"
+version = "0.1.1"
 description = "Intel e1000 network driver for ring 3 (installed in /usr/lib/drivers/e1000)"
 arch = "x86_64"
 depends = []

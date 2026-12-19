@@ -160,6 +160,11 @@ fn main(d: Driver) -> i32 {
         }
         sleep_ms(1);
     }
+    if nic.r(CTRL) & CTRL_RST != 0 {
+        log!("device reset timed out");
+        d.failed("reset timeout");
+        return 1;
+    }
     sleep_ms(20);
     nic.w(IMC, 0xFFFF_FFFF);
     let _ = nic.r(ICR);
