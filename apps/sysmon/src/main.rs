@@ -32,7 +32,7 @@ const RED: Color = Color::hex(0xFF8F8F);
 const SEL: Color = Color::hex(0x2A3550);
 
 fn read(p: &str) -> Option<Vec<u8>> {
-    liboos::fs::read_file(p)
+    liboos::fs::read_proc(p).ok()
 }
 
 fn once() -> i32 {

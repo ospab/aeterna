@@ -47,6 +47,54 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
     Some(data)
 }
 
+/// Errors reading a single procfs snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcReadError {
+    /// The path is not a file name below /proc.
+    InvalidPath,
+    /// The snapshot buffer could not be allocated.
+    NoMemory,
+    /// The kernel rejected opening or reading the file.
+    Io(i64),
+    /// The snapshot exceeds the single-read limit.
+    TooLarge,
+}
+
+/// Read a procfs file as one snapshot, up to 65,535 bytes.
+///
+/// Size queries and reads generate separate snapshots, so seeking to the end first can
+/// truncate a file that grows before the read. Request one extra byte and reject a full
+/// buffer to distinguish an oversized snapshot from a short successful read.
+pub fn read_proc(path: &str) -> Result<Vec<u8>, ProcReadError> {
+    let tail = path.strip_prefix("/proc/").ok_or(ProcReadError::InvalidPath)?;
+    if tail.split('/').any(|p| matches!(p, "" | "." | "..")) {
+        return Err(ProcReadError::InvalidPath);
+    }
+
+    // The kernel accepts at most 64 KiB in one read (core/syscall/mod.rs: MAX_IO_CHUNK).
+    const READ_SIZE: usize = 64 * 1024;
+    let mut data = Vec::new();
+    data.try_reserve_exact(READ_SIZE).map_err(|_| ProcReadError::NoMemory)?;
+    data.resize(READ_SIZE, 0);
+
+    let fd = crate::open(path, crate::O_READ);
+    if fd < 0 {
+        return Err(ProcReadError::Io(fd));
+    }
+    let got = crate::read(fd as u64, &mut data);
+    crate::close(fd as u64);
+
+    if got < 0 {
+        return Err(ProcReadError::Io(got));
+    }
+    let len = got as usize;
+    if len >= data.len() {
+        return Err(ProcReadError::TooLarge);
+    }
+    data.truncate(len);
+    Ok(data)
+}
+
 /// Write bytes to a file (creates or replaces).
 pub fn write_file(path: &str, data: &[u8]) -> bool {
     let fd = crate::open(path, crate::O_WRITE);
