@@ -8,7 +8,7 @@
  * There is no fork and no exec: a process is started by the kernel call `spawn` (404), which
  * loads an ELF file and gives the child exactly the descriptors named in a map. posix_spawn
  * builds that map: the descriptors of the caller without FD_CLOEXEC, changed by the file
- * actions (addclose, adddup2, addopen) in the order they were added.
+ * actions (addclose, adddup2, addopen, addclosefrom) in the order they were added.
  *
  * Replaces: stdio/popen.c (popen, pclose), unistd/{dup,dup2,dup3,pipe,pipe2}.c,
  * process/{posix_spawn,waitid}.c (waitid stays a stub), process/waitpid.c, linux/wait4.c,
@@ -20,7 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <spawn.h>
+#include <oos/spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,7 +34,8 @@
 
 extern char **__environ;
 
-#define MAXFD 64 /* descriptors per process in the kernel */
+#define MAXFD OOS_MAX_FDS
+#define FDOP_CLOSEFROM 6 /* AETERNA extension to the musl file-action list. */
 
 /* ---- pipes and duplicates ---- */
 
@@ -185,6 +186,19 @@ static int spawn_search(pid_t *pid, const char *file, const struct oos_spawn_req
 	return seen_acces ? EACCES : ENOENT;
 }
 
+int posix_spawn_file_actions_addclosefrom_np(posix_spawn_file_actions_t *fa, int fromfd)
+{
+	if (fromfd < 0) return EBADF;
+	struct fdop *op = malloc(sizeof *op);
+	if (!op) return ENOMEM;
+	op->cmd = FDOP_CLOSEFROM;
+	op->fd = fromfd;
+	if ((op->next = fa->__actions)) op->next->prev = op;
+	op->prev = 0;
+	fa->__actions = op;
+	return 0;
+}
+
 int posix_spawn(pid_t *restrict res, const char *restrict path,
 	const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *restrict attr,
 	char *const argv[restrict], char *const envp[restrict])
@@ -210,6 +224,12 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
 		switch (op->cmd) {
 		case FDOP_CLOSE:
 			if (op->fd >= 0 && op->fd < MAXFD) par[op->fd] = -1;
+			break;
+		case FDOP_CLOSEFROM:
+			for (int i = op->fd; i < MAXFD; i++) {
+				par[i] = -1;
+				keep[i] = 0;
+			}
 			break;
 		case FDOP_DUP2:
 			if (op->srcfd < 0 || op->srcfd >= MAXFD || op->fd < 0 || op->fd >= MAXFD ||

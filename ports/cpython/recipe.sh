@@ -2,7 +2,7 @@
 # Copyright (c) 2026 ospab
 
 VERSION=3.14.11
-REV=4
+REV=5
 DESCRIPTION="Static CPython bootstrap interpreter (limited standard library support)"
 LICENSE=PSF-2.0
 HOMEPAGE=https://www.python.org/
@@ -45,12 +45,15 @@ build() {
             || die "cpython: configure did not enable the built-in zlib module"
         grep -Fxq MODULE_MMAP_STATE=yes Makefile \
             || die "cpython: configure did not enable the built-in mmap module"
+        grep -Fxq '#define HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP 1' pyconfig.h \
+            || die "cpython: rebuild the AETERNA C SDK with native spawn close-from"
         oos_make python pybuilddir.txt
     )
 
     put -x .aeterna-build/python /usr/bin/python3
     put "$PORT/bootstrap-smoke.py" /usr/share/cpython/bootstrap-smoke.py
     put "$PORT/mmap-smoke.py" /usr/share/cpython/mmap-smoke.py
+    put "$PORT/subprocess-smoke.py" /usr/share/cpython/subprocess-smoke.py
     put "$PORT/STATIC-EXTENSIONS.txt" /usr/lib/python3.14/lib-dynload/README.AETERNA
     put "$PORT/PORT-NOTES.md" /usr/share/doc/cpython/PORT-NOTES.md
     # Stage upstream files byte for byte. The regression test tree and the
@@ -86,5 +89,6 @@ build() {
     put "$PORT/patches/0001-aeterna-bootstrap.patch" /usr/share/licenses/cpython/AETERNA-SOURCE-PATCH
     put "$PORT/patches/0002-aeterna-mmap.patch" /usr/share/licenses/cpython/AETERNA-MMAP-PATCH
     put "$PORT/patches/0003-aeterna-sysconfig-realpath.patch" /usr/share/licenses/cpython/AETERNA-SYSCONFIG-PATCH
+    put "$PORT/patches/0004-aeterna-subprocess.patch" /usr/share/licenses/cpython/AETERNA-SUBPROCESS-PATCH
     put "$PORT/aeterna-config.site" /usr/share/licenses/cpython/AETERNA-CONFIG-SITE
 }
