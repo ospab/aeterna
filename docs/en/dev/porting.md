@@ -116,9 +116,9 @@ What each level of Python needs:
 
 | Level | Missing today |
 |---|---|
-| CPython: scripts, console, `socket`, most of the standard library | Not tried yet. A static build without threads, as for WebAssembly; a larger stack |
-| `threading`, `asyncio`, `subprocess` | threads and signals |
-| Packages with C modules (`pip`) | `dlopen`; until then they are linked into the interpreter |
+| CPython: scripts, console, static standard-library modules | No native test yet. See [Runtime port milestones](runtime-ports.md) |
+| `threading`, `asyncio`, `subprocess` | Test separately: threads and synchronization, I/O readiness, and process operations, respectively |
+| Packages with C extensions | Built-in modules can be linked statically; loading compiled extensions needs a loader and a stable target ABI |
 | PyQt6 | all of the above, libstdc++, Qt and its platform plugin for the desktop |
 | PyQt6-WebEngine | all of the above and Chromium. Out of reach; use a virtual machine |
 
