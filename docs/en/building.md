@@ -52,9 +52,10 @@ ISO_PACKAGES="desktop testbox ostp" ./build.sh
 ISO_PACKAGES="" ./build.sh          # no packages
 ```
 
-- An ISO holds at most 13 packages: the loader takes 16 modules per entry and 3 are used. The
-  script prints a warning and skips the rest.
-- A name that is not in `apps/dist/` is skipped with a warning.
+- The ISO carries all selected application packages in one boot module. There is no 13-package
+  limit; the size of the boot medium, the EFI image and available RAM still matter.
+- A requested package that is not in `apps/dist/` stops the build. System-update packages are
+  not boot application packages.
 - The EFI image inside the ISO must stay under 31 MiB; `scripts/mkiso.sh` stops otherwise.
 - The disk image (`./build.sh image`) contains no packages.
 - The packages `c-examples` and `lua` need the C library first

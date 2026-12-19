@@ -24,6 +24,7 @@ use std::process::exit;
 const TMT_MAGIC: [u8; 8] = [b'T', b'M', b'T', 0x01, 0, 0, 0, 0];
 const TMT_VERSION: u32 = 1;
 const TMT_HEADER_SIZE: usize = 156;
+const BOOT_SET_MAGIC: &[u8; 8] = b"AETPKG1\0";
 const ARCH_DIR: &str = "x86_64";
 
 type Res<T> = Result<T, String>;
@@ -35,6 +36,7 @@ fn main() {
         Some("pack") => cmd_pack(&args[1..]),
         Some("list") => cmd_list(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
+        Some("bootset") => cmd_bootset(&args[1..]),
         Some("repo") => cmd_repo(&args[1..]),
         _ => {
             usage();
@@ -54,6 +56,7 @@ fn usage() {
   tmt pack <manifest.toml> [-o OUTDIR]
   tmt list <file.tmt>
   tmt verify <file.tmt>
+  tmt bootset <out.tpa> <file.tmt>...
   tmt repo add <repo-dir> <file.tmt>...
   tmt repo index <repo-dir>
   tmt repo sign <repo-dir> [--key FILE]
@@ -451,6 +454,44 @@ fn read_tmt(data: &[u8]) -> Res<TmtInfo> {
 
 fn meta_field<'a>(meta: &'a str, key: &str) -> &'a str {
     meta.lines().find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('='))).unwrap_or("")
+}
+
+/// Embed validated application packages as one boot module without changing their bytes or trust.
+fn cmd_bootset(args: &[String]) -> Res<()> {
+    let (output, inputs) = args.split_first().ok_or("usage: tmt bootset <out.tpa> <file.tmt>...")?;
+    if inputs.is_empty() {
+        return Err("a boot package set needs at least one package".into());
+    }
+    let count = u32::try_from(inputs.len()).map_err(|_| "too many packages for boot-set format")?;
+    let mut bundle = Vec::from(BOOT_SET_MAGIC.as_slice());
+    bundle.extend_from_slice(&count.to_le_bytes());
+    let mut names = std::collections::BTreeSet::new();
+    for path in inputs {
+        let data = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        if data.get(8..12) != Some(TMT_VERSION.to_le_bytes().as_slice()) {
+            return Err(format!("{path}: unsupported TMT format"));
+        }
+        let item = read_tmt(&data).map_err(|e| format!("{path}: {e}"))?;
+        if data.len() != TMT_HEADER_SIZE + le32(&data, 116) + le32(&data, 120) {
+            return Err(format!("{path}: unexpected trailing bytes"));
+        }
+        if item.arch != 1 || item.name.is_empty() || item.version.is_empty() {
+            return Err(format!("{path}: invalid x86-64 package metadata"));
+        }
+        if item.name == "ospab-base" || meta_field(&item.meta, "kind") == "system" {
+            return Err(format!("{path}: system updates are not boot application packages"));
+        }
+        if !names.insert(item.name.clone()) {
+            return Err(format!("{path}: duplicate package {}", item.name));
+        }
+        let len = u32::try_from(data.len()).map_err(|_| format!("{path}: TMT too large"))?;
+        bundle.try_reserve(4 + data.len()).map_err(|_| format!("{path}: no memory for boot package set"))?;
+        bundle.extend_from_slice(&len.to_le_bytes());
+        bundle.extend_from_slice(&data);
+    }
+    fs::write(output, &bundle).map_err(|e| format!("{output}: {e}"))?;
+    println!("packed {count} boot packages ({} bytes) -> {output}", bundle.len());
+    Ok(())
 }
 
 // --- pack / list / verify ---------------------------------------------------

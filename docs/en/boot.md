@@ -116,7 +116,7 @@ Boot the live ISO in UEFI mode for it, or choose "Erase entire disk".
 | ISO9660 tree | `/boot/bios.img`, `/boot/KERNEL`, `/boot/ospab.cfg`, `/EFI/BOOT/BOOTX64.EFI`, `/EFI/OSPAB/OSPABLDR.EFI`, `/boot/boot.cat` |
 | El Torito, BIOS | `/boot/bios.img`, no emulation, 4 sectors (stage 1 plus padding), boot info table |
 | El Torito, UEFI | GPT partition 2 (no second copy of the image) |
-| `/packages/p1.tmt` ... | packages for the installer, in the ISO9660 tree and in the EFI image; loaded as modules `pkg1` ... ([Building](building.md), "Packages on the ISO") |
+| `/packages/pkgset.tpa` | application packages for Live and the installer in a single boot module; the container does not sign packages ([Building](building.md), "Packages on the ISO") |
 
 `/boot/bios.img` is stage 1 (offset 0, padded to 2048 bytes) followed by stage 2 (offset `0x800`).
 All three ways to start work:

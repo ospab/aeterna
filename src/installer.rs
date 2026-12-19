@@ -39,6 +39,7 @@ mod alongside;
 mod cyr;
 mod lang;
 mod opts;
+mod pkgset;
 mod provision;
 use lang::tr;
 use alloc::format;
@@ -483,14 +484,14 @@ fn get_bios_binary() -> &'static [u8] {
 /// are already installed are left alone. Returns (installed, failed).
 pub fn install_bundled_live() -> (usize, usize) {
     use ospab_os::plum::io;
-    let pkgs = get_packages();
+    let (pkgs, rejected_archives) = get_packages();
     if pkgs.is_empty() {
-        return (0, 0);
+        return (0, rejected_archives);
     }
     // tomato prints progress; keep it off the boot screen.
     let depth = io::depth();
     io::push(io::Sink::Null, io::ErrSink::Null, io::Stdin::Console);
-    let (mut ok, mut bad) = (0usize, 0usize);
+    let (mut ok, mut bad) = (0usize, rejected_archives);
     for p in &pkgs {
         let name = match ospab_os::userspace::tomato::tmt_parse_header(p.data) {
             Some(h) => h.name,
@@ -510,11 +511,32 @@ pub fn install_bundled_live() -> (usize, usize) {
     (ok, bad)
 }
 
-/// Packages on the medium: boot modules whose path is /packages/<name>.tmt (scripts/mkiso.sh
-/// copies apps/dist/*.tmt there and lists them as modules in ospab.cfg).
-fn get_packages() -> Vec<Pkg> {
+fn archived_tmt(data: &[u8]) -> Option<(String, String)> {
+    use ospab_os::userspace::tomato::{tmt_parse_header, tmt_verify, TMT_HEADER_SIZE, TMT_VERSION};
+    let hdr = tmt_parse_header(data)?;
+    let meta_end = TMT_HEADER_SIZE.checked_add(hdr.meta_len as usize)?;
+    let end = meta_end.checked_add(hdr.payload_len as usize)?;
+    if hdr.version != TMT_VERSION || end != data.len()
+        || hdr.name.is_empty() || hdr.name.starts_with('.')
+        || !hdr.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || hdr.pkg_version.chars().any(|c| matches!(c, '/' | '\\') || c.is_control())
+        || !pkgset::tmt_payload_valid(&data[meta_end..end])
+        || !tmt_verify(data)
+    {
+        return None;
+    }
+    Some((hdr.name, hdr.pkg_version))
+}
+
+/// Accept the catalog boot module as well as legacy individual .tmt modules.
+/// A malformed catalog contributes no packages. Legacy media still work.
+fn get_packages() -> (Vec<Pkg>, usize) {
     use ospab_os::arch::x86_64::boot;
+    use ospab_os::userspace::tomato::{tmt_parse_header, TMT_HEADER_SIZE};
     let mut v: Vec<Pkg> = Vec::new();
+    let mut legacy_names = Vec::new();
+    let mut archive = None;
+    let mut archive_error = None;
     if let Some(mut mods) = boot::modules() {
         while let Some(m) = mods.next() {
             let path = unsafe {
@@ -524,20 +546,55 @@ fn get_packages() -> Vec<Pkg> {
                 core::str::from_utf8_unchecked(core::slice::from_raw_parts(m.path as *const u8, len))
             };
             slog("[INSTALLER] module: "); slog(path); slog(" "); slog_dec(m.size as u64); slog("\r\n");
-            if !path.ends_with(".tmt") { continue; }
+            if path.eq_ignore_ascii_case("/packages/pkgset.tpa") {
+                if archive.is_some() || archive_error.is_some() {
+                    archive_error = Some("multiple package archives");
+                } else if m.address.is_null() || m.size > isize::MAX as u64 {
+                    archive_error = Some("invalid package archive module");
+                } else {
+                    archive = Some(unsafe { core::slice::from_raw_parts(m.address, m.size as usize) });
+                }
+                continue;
+            }
+            if !path.ends_with(".tmt") || m.address.is_null() || m.size > isize::MAX as u64 { continue; }
             let data = unsafe { core::slice::from_raw_parts(m.address, m.size as usize) };
-            let hdr = match ospab_os::userspace::tomato::tmt_parse_header(data) {
+            let hdr = match tmt_parse_header(data) {
                 Some(h) => h,
                 None => { slog("[INSTALLER] not a .tmt package: "); slog(path); slog("\r\n"); continue; }
             };
             // The medium stores them as p1.tmt, p2.tmt (8.3 names); the header has the real name.
             let file = format!("{}-{}.tmt", hdr.name, hdr.pkg_version);
-            let file = file.as_str();
-            slog("[INSTALLER] package on the medium: "); slog(file); slog("\r\n");
-            v.push(Pkg { file: String::from(file), data });
+            slog("[INSTALLER] package on the medium: "); slog(&file); slog("\r\n");
+            legacy_names.push(hdr.name);
+            v.push(Pkg { file, data });
         }
     }
-    v
+    let result = match (archive_error, archive) {
+        (Some(error), _) => Err(error),
+        (None, Some(bytes)) => pkgset::parse(bytes, TMT_HEADER_SIZE, archived_tmt),
+        (None, None) => return (v, 0),
+    };
+    match result {
+        Ok(entries) if entries.iter().any(|m| legacy_names.contains(&m.name)) => {
+            slog("[INSTALLER] package archive rejected: name also present in a legacy module\r\n");
+            (v, 1)
+        }
+        Ok(entries) => {
+            if v.try_reserve(entries.len()).is_err() {
+                slog("[INSTALLER] package archive rejected: not enough memory for catalog\r\n");
+                return (v, 1);
+            }
+            slog("[INSTALLER] package archive: "); slog_dec(entries.len() as u64); slog(" packages\r\n");
+            for entry in entries {
+                v.push(Pkg { file: format!("{}-{}.tmt", entry.name, entry.version), data: entry.data });
+            }
+            (v, 0)
+        }
+        Err(error) => {
+            slog("[INSTALLER] package archive rejected: "); slog(error); slog("\r\n");
+            (v, 1)
+        }
+    }
 }
 
 fn get_kernel_binary() -> (&'static [u8], usize) {
@@ -681,7 +738,8 @@ pub fn run() {
     let (efi, _) = get_loader_binary();
     let (kernel, _) = get_kernel_binary();
     let bios = get_bios_binary();
-    let img = Images { efi, kernel, bios, pkgs: get_packages() };
+    let (pkgs, _) = get_packages();
+    let img = Images { efi, kernel, bios, pkgs };
 
     let mut cfg = opts::default_config();
     cfg.pkgs = alloc::vec![false; img.pkgs.len()];

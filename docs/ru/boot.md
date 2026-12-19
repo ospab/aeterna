@@ -118,7 +118,7 @@ Stage 1 — один сектор в 512 байт. Stage 2 — около 85 К�
 | дерево ISO9660 | `/boot/bios.img`, `/boot/KERNEL`, `/boot/ospab.cfg`, `/EFI/BOOT/BOOTX64.EFI`, `/EFI/OSPAB/OSPABLDR.EFI`, `/boot/boot.cat` |
 | El Torito, BIOS | `/boot/bios.img`, без эмуляции, 4 сектора (stage 1 и дополнение), таблица boot info |
 | El Torito, UEFI | раздел GPT 2 (второй копии образа нет) |
-| `/packages/p1.tmt` ... | пакеты для установщика, в дереве ISO9660 и в образе EFI; грузятся как модули `pkg1` ... ([Сборка](building.md), «Пакеты на ISO») |
+| `/packages/pkgset.tpa` | пакеты приложений для Live и установщика в одном модуле; контейнер не подписывает пакеты ([Сборка](building.md), «Пакеты на ISO») |
 
 `/boot/bios.img` — это stage 1 (смещение 0, дополнен до 2048 байт), за ним stage 2 (смещение
 `0x800`). Работают все три способа запуска:

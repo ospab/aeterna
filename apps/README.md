@@ -28,7 +28,7 @@ Package manifest (`apps/pkg/<name>.toml`): name, version, description, arch, dep
 Packages in `dist/` are named `<name>-<version>.tmt`. `c-examples` is packed only
 after `apps/c-examples/build.sh` has built it. Programs of others (`lua`) come from `ports/`
 (docs/en/dev/ports.md). `./build.sh` puts the
-files named in `ISO_PACKAGES` on the ISO, at most 13 (docs/en/building.md).
+files named in `ISO_PACKAGES` on the ISO as one boot module (docs/en/building.md).
 
 ## Run
 `apps/dist/` is on the build host. Put the `.tmt` on media readable by the guest and run
