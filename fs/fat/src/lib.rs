@@ -70,6 +70,14 @@ impl core::fmt::Display for Error {
 
 pub type Result<T> = core::result::Result<T, Error>;
 
+/// A nonempty write must end at a size the directory entry can store.
+fn write_end(off: u64, len: usize) -> Result<Option<u32>> {
+    if len == 0 { return Ok(None); }
+    let len = u64::try_from(len).map_err(|_| Error::TooBig)?;
+    let end = off.checked_add(len).ok_or(Error::TooBig)?;
+    u32::try_from(end).map(Some).map_err(|_| Error::TooBig)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Fat12,
@@ -603,23 +611,26 @@ impl<D: Disk> Fat<D> {
 
     /// Write at `off`; the file is created when missing and grows, with zeros up to `off`.
     pub fn write(&mut self, path: &str, off: u64, data: &[u8]) -> Result<()> {
+        let end = write_end(off, data.len())?;
         let (d, e) = self.file(path)?;
-        self.write_ent(d, e, off, data)
+        self.write_ent(d, e, off, end, data)
     }
 
     pub fn append(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        // Check the minimum possible end before creating a missing file.
+        write_end(0, data.len())?;
         let (d, e) = self.file(path)?;
         let off = e.size as u64;
-        self.write_ent(d, e, off, data)
+        let end = write_end(off, data.len())?;
+        self.write_ent(d, e, off, end, data)
     }
 
-    fn write_ent(&mut self, d: u32, mut e: Ent, off: u64, data: &[u8]) -> Result<()> {
+    fn write_ent(&mut self, d: u32, mut e: Ent, off: u64, end: Option<u32>, data: &[u8]) -> Result<()> {
         if e.read_only() { return Err(Error::ReadOnly); }
-        if data.is_empty() { return Ok(()); }
-        let (old, end) = (e.size as u64, off + data.len() as u64);
-        if end > u32::MAX as u64 { return Err(Error::TooBig); }
-        if end > old {
-            let need = end.div_ceil(self.cb) as u32;
+        let Some(end) = end else { return Ok(()) };
+        if end > e.size {
+            let old = u64::from(e.size);
+            let need = u64::from(end).div_ceil(self.cb) as u32;
             if e.cluster == 0 {
                 e.cluster = self.alloc(need, None)?;
             } else {
@@ -627,7 +638,7 @@ impl<D: Disk> Fat<D> {
                 if last + 1 < need { self.alloc(need - last - 1, Some(tail))?; }
             }
             if off > old { self.zero_chain(e.cluster, old, off - old)?; }
-            e.size = end as u32;
+            e.size = end;
         }
         self.wr_chain(e.cluster, off, data)?;
         self.write_table()?;
@@ -795,5 +806,28 @@ impl<D: Disk> Fat<D> {
             self.fsinfo_stale = false;
         }
         if self.dev.flush() { Ok(()) } else { Err(Error::Io) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{write_end, Error};
+
+    #[test]
+    fn write_end_accepts_ordinary_and_largest_fat_sizes() {
+        assert_eq!(write_end(512, 16), Ok(Some(528)));
+        assert_eq!(write_end(u64::from(u32::MAX) - 1, 1), Ok(Some(u32::MAX)));
+    }
+
+    #[test]
+    fn write_end_rejects_sizes_outside_the_supported_range() {
+        assert_eq!(write_end(u64::from(u32::MAX), 1), Err(Error::TooBig));
+        assert_eq!(write_end(u64::MAX, 1), Err(Error::TooBig));
+    }
+
+    #[test]
+    fn empty_write_has_no_end() {
+        assert_eq!(write_end(0, 0), Ok(None));
+        assert_eq!(write_end(u64::from(u32::MAX), 0), Ok(None));
     }
 }

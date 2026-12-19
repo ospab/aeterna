@@ -177,6 +177,19 @@ fn fat32() {
 }
 
 #[test]
+fn writes_beyond_fat_file_size_leave_files_unchanged() {
+    let mut f = new(MakeKind::Fat16, 20);
+    f.write("/EXISTING.TXT", 0, b"preserved").unwrap();
+    let at_limit = u64::from(u32::MAX);
+    assert_eq!(f.write("/MISSING.TXT", at_limit, b"x"), Err(Error::TooBig));
+    assert!(matches!(f.stat("/MISSING.TXT"), Err(Error::NotFound)));
+    assert_eq!(f.write("/EXISTING.TXT", at_limit, b"x"), Err(Error::TooBig));
+    let mut got = [0; 9];
+    assert_eq!(f.read("/EXISTING.TXT", 0, &mut got).unwrap(), got.len());
+    assert_eq!(&got, b"preserved");
+}
+
+#[test]
 fn many_files_and_back_to_empty() {
     let mut f = new(MakeKind::Fat32, 40);
     let free = f.statfs().unwrap().free;
