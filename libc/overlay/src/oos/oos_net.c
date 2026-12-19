@@ -135,7 +135,8 @@ int socket(int domain, int type, int proto)
 int socketpair(int domain, int type, int proto, int sv[2])
 {
 	if (domain != AF_UNIX) return fail(EOPNOTSUPP);
-	if ((type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) != SOCK_STREAM) return fail(EPROTONOSUPPORT);
+	if ((type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) != SOCK_STREAM || proto != 0)
+		return fail(EPROTONOSUPPORT);
 	return net_ret(oos_syscall2(OOS_SYS_SOCKETPAIR, (long)sv, kflags(type)));
 }
 
@@ -233,13 +234,14 @@ int getsockopt(int fd, int level, int name, void *restrict v, socklen_t *restric
 	static const struct timeval none;
 	static const struct linger no_linger;
 	struct info i = { .kind = 2, .state = ST_CONNECTED };
+	int pair = __oos_fdkind(fd) == OOS_KIND_PAIR;
 	int n;
-	if (__oos_fdkind(fd) != OOS_KIND_PAIR && get_info(fd, &i)) return -1;
+	if (!pair && get_info(fd, &i)) return -1;
 	if (level == SOL_SOCKET) switch (name) {
-	case SO_ERROR: n = __oos_fdkind(fd) == OOS_KIND_PAIR ? 0 : last_error(fd); break;
+	case SO_ERROR: n = pair ? 0 : last_error(fd); break;
 	case SO_TYPE: n = i.kind == 2 ? SOCK_STREAM : SOCK_DGRAM; break;
-	case SO_DOMAIN: n = __oos_fdkind(fd) == OOS_KIND_PAIR ? AF_UNIX : AF_INET; break;
-	case SO_PROTOCOL: n = i.kind == 2 ? IPPROTO_TCP : IPPROTO_UDP; break;
+	case SO_DOMAIN: n = pair ? AF_UNIX : AF_INET; break;
+	case SO_PROTOCOL: n = pair ? 0 : i.kind == 2 ? IPPROTO_TCP : IPPROTO_UDP; break;
 	case SO_ACCEPTCONN: n = i.state == ST_LISTENING; break;
 	case SO_SNDBUF: case SO_RCVBUF: n = 16384; break;
 	case SO_REUSEADDR: case SO_KEEPALIVE: case SO_BROADCAST: case SO_OOBINLINE: n = 0; break;

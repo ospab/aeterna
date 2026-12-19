@@ -113,7 +113,6 @@ py_cv_module__multiprocessing=n/a
 py_cv_module__posixshmem=n/a
 py_cv_module__posixsubprocess=n/a
 py_cv_module__remote_debugging=n/a
-py_cv_module__socket=n/a
 py_cv_module__sqlite3=n/a
 py_cv_module_grp=n/a
 py_cv_module_readline=n/a
