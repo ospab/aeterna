@@ -996,6 +996,7 @@ fn ring3_self_test() {
     if selftest("sched") {
         check("sync", ospab_os::core::selftest::sync_basic());
         check("sched stress", ospab_os::core::selftest::sched_stress());
+        check("procfs: complete process snapshot", ospab_os::fs::procfs::selftest_process_capacity());
     } else {
         serial_line!("[RING3] sched tests: skipped (boot with selftest=sched to run them)");
     }

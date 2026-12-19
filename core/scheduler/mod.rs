@@ -65,6 +65,8 @@ pub type TaskId = u32;
 /// use the slots above.
 const IDLE_SLOTS: usize = MAX_CPUS;
 const MAX_TASKS: usize = IDLE_SLOTS + 64;
+/// Maximum visible tasks: the boot task and every ordinary scheduler slot.
+pub const TASK_SNAPSHOT_CAPACITY: usize = MAX_TASKS - IDLE_SLOTS + 1;
 const FRAME_WORDS: usize = 21; // r15..rax, err, rip, cs, rflags, rsp, ss
 
 /// `affinity`: the task may run on any CPU.

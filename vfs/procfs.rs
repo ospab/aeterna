@@ -136,10 +136,16 @@ impl ProcFsInstance {
     /// One line per live task: PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME.
     /// Every task is one thread. MEM_KB is the memory the kernel charged to the task.
     fn gen_processes(&self) -> Vec<u8> {
-        use crate::core::scheduler::{TaskSnapshot, TaskState, Priority, name_from_snapshot};
-        // SAFETY: TaskSnapshot is plain data; only the prefix written by get_tasks is read.
-        let mut snapshots: [TaskSnapshot; 64] = unsafe { core::mem::zeroed() };
-        let count = crate::core::scheduler::get_tasks(&mut snapshots);
+        Self::gen_processes_with(crate::core::scheduler::get_tasks)
+    }
+
+    fn gen_processes_with(
+        read_tasks: impl FnOnce(&mut [crate::core::scheduler::TaskSnapshot]) -> usize,
+    ) -> Vec<u8> {
+        use crate::core::scheduler::{TaskSnapshot, TaskState, Priority, name_from_snapshot, TASK_SNAPSHOT_CAPACITY};
+        // SAFETY: zero is a valid value for all fields; only the written prefix is read.
+        let mut snapshots: [TaskSnapshot; TASK_SNAPSHOT_CAPACITY] = unsafe { core::mem::zeroed() };
+        let count = read_tasks(&mut snapshots);
         let mut s = String::from("PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME\n");
         for t in &snapshots[..count] {
             let state = match t.state {
@@ -305,11 +311,11 @@ impl ProcFsInstance {
     }
 
     fn gen_tasks(&self) -> Vec<u8> {
-        use crate::core::scheduler::{TaskSnapshot, name_from_snapshot};
+        use crate::core::scheduler::{TaskSnapshot, name_from_snapshot, TASK_SNAPSHOT_CAPACITY};
         // SAFETY: TaskSnapshot is plain data (integers and field-less enums
         // whose zero value is a valid variant); get_tasks overwrites the used
         // prefix and only that prefix is read.
-        let mut snapshots: [TaskSnapshot; 64] = unsafe { core::mem::zeroed() };
+        let mut snapshots: [TaskSnapshot; TASK_SNAPSHOT_CAPACITY] = unsafe { core::mem::zeroed() };
         let count = crate::core::scheduler::get_tasks(&mut snapshots);
 
         let mut s = String::new();
@@ -354,6 +360,37 @@ impl ProcFsInstance {
         s.push('\n');
         s.into_bytes()
     }
+}
+
+/// Exercise the full process snapshot without starting 64 tasks.
+pub fn selftest_process_capacity() -> bool {
+    use crate::core::scheduler::{Priority, TaskSnapshot, TaskState, TASK_SNAPSHOT_CAPACITY};
+    let snapshot = ProcFsInstance::gen_processes_with(|out| {
+        let count = out.len().min(TASK_SNAPSHOT_CAPACITY);
+        let label = b"fixture task";
+        let mut name = [0; 24];
+        name[..label.len()].copy_from_slice(label);
+        for (i, row) in out[..count].iter_mut().enumerate() {
+            *row = TaskSnapshot {
+                pid: i as u32,
+                priority: Priority::Normal,
+                state: TaskState::Ready,
+                cr3: 0,
+                cpu_ticks: i as u64,
+                memory_bytes: 4096,
+                name,
+                name_len: label.len() as u8,
+            };
+        }
+        count
+    });
+    let Ok(text) = core::str::from_utf8(&snapshot) else { return false; };
+    let last = TASK_SNAPSHOT_CAPACITY - 1;
+    let expected = format!("{last} ready norm 1 {last} 4 fixture task");
+    let mut lines = text.lines();
+    lines.next() == Some("PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME")
+        && lines.clone().count() == TASK_SNAPSHOT_CAPACITY
+        && lines.last() == Some(expected.as_str())
 }
 
 impl FileSystem for ProcFsInstance {
