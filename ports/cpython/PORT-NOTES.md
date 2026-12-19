@@ -23,10 +23,18 @@ official Python 3.14.11 release page.
 ## Guest checks
 
 ```sh
-python3.14 -I -B -S -V
-python3.14 -I -B -S -c 'print(42)'
-python3.14 -I -B -S /usr/share/cpython/bootstrap-smoke.py
+python3 -V
+python3 -I -B -S -c 'print(42)'
+/usr/bin/python3 -I -B -S /usr/share/cpython/bootstrap-smoke.py
 ```
+
+The package installs one executable, `/usr/bin/python3`. Its version is
+3.14.11 and its standard library stays in `/usr/lib/python3.14`. There is
+no `python3.14` launcher in a fresh installation. An older installation
+can still have its old file; changing the package does not delete it.
+Starting from a bare command name works, but the SDK does not expose executable
+mode bits for CPython's `PATH` search, so `sys.executable` can be empty in that
+case. The strict smoke uses the absolute path and checks it along with the prefix.
 
 For QEMU use `-cpu max`: the AETERNA C SDK supplies startup randomness from
 RDRAND and has no weaker fallback. The smoke imports bundled library modules,

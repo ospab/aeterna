@@ -1,3 +1,3 @@
 This directory is the CPython platform-library layout landmark. The AETERNA
 bootstrap deliberately does not load native extensions. No shared libraries
-are installed in this directory; supported extensions are built into python3.14.
+are installed in this directory; supported extensions are built into python3.

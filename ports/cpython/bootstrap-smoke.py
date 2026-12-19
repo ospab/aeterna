@@ -10,6 +10,9 @@ import zlib
 
 assert sys.platform == "aeterna", sys.platform
 assert sys.version_info[:3] == (3, 14, 11), sys.version
+assert sys.executable == "/usr/bin/python3", sys.executable
+assert sys.prefix == sys.exec_prefix == "/usr", (sys.prefix, sys.exec_prefix)
+assert "/usr/lib/python3.14" in sys.path, sys.path
 assert json.loads(json.dumps({"sum": sum(x * x for x in range(20))})) == {"sum": 2470}
 assert math.isqrt(81) == 9
 assert not importlib.machinery.EXTENSION_SUFFIXES, importlib.machinery.EXTENSION_SUFFIXES

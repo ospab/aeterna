@@ -2,13 +2,13 @@
 # Copyright (c) 2026 ospab
 
 VERSION=3.14.11
-REV=1
+REV=2
 DESCRIPTION="Static CPython bootstrap interpreter (limited standard library support)"
 LICENSE=PSF-2.0
 HOMEPAGE=https://www.python.org/
 URL=https://www.python.org/ftp/python/3.14.11/Python-3.14.11.tar.xz
 SHA256=700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335
-TRY='python3.14 -I -B -S /usr/share/cpython/bootstrap-smoke.py'
+TRY='/usr/bin/python3 -I -B -S /usr/share/cpython/bootstrap-smoke.py'
 BUILD_DEPENDS=(zlib)
 
 build() {
@@ -46,7 +46,7 @@ build() {
         oos_make python
     )
 
-    put -x .aeterna-build/python /usr/bin/python3.14
+    put -x .aeterna-build/python /usr/bin/python3
     put "$PORT/bootstrap-smoke.py" /usr/share/cpython/bootstrap-smoke.py
     put "$PORT/STATIC-EXTENSIONS.txt" /usr/lib/python3.14/lib-dynload/README.AETERNA
     put "$PORT/PORT-NOTES.md" /usr/share/doc/cpython/PORT-NOTES.md

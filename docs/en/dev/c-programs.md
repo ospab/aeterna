@@ -23,6 +23,10 @@ are deleted (`libc/removed.txt`) and replaced by files that use the ospab.os cal
 needs a nightly build of a large crate and has fewer users; picolibc and newlib lack `dirent`, `stat`,
 `time zones`, `locale` and `iconv` that CPython needs.
 
+On AETERNA, run `python3 -V` to check the native CPython package. This package runs CPython 3.14.11
+as `/usr/bin/python3`; its standard library stays at `/usr/lib/python3.14`.
+Use the full path if your program needs `sys.executable`: it can be empty after a bare command launch.
+
 ## How the library is built
 
 ```
