@@ -113,7 +113,7 @@ pub fn run(name: &str, args: &[String]) -> bool {
         "ps" => ps::run(args),
         "top" => proc_tools::cmd_top(&joined()),
         "kill" => proc_tools::cmd_kill(&joined()),
-        "netstat" => netstat::run(&joined()),
+        "netstat" => netstat::run(args),
         "clip" => clip::run(&joined()),
         "display" => display::run(&joined()),
         "ping" => ping::run(&joined()),

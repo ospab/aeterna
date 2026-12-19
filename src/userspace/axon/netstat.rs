@@ -7,7 +7,10 @@
 
 extern crate alloc;
 use alloc::format;
+use alloc::string::String;
 
+#[path = "../../../user/coreutils/src/netstat_format.rs"]
+mod netstat_format;
 
 const FG: u32     = 0x00FFFFFF;
 const FG_OK: u32  = 0x0000FF00;
@@ -31,8 +34,33 @@ fn draw_mac(mac: &[u8; 6], color: u32) {
     }
 }
 
-/// Entry point: `netstat`
-pub fn run(_args: &str) {
+/// Use the same interface view as ring 3; bare netstat keeps the full legacy report.
+pub fn run(args: &[String]) {
+    let report = netstat_format::report(args, || {
+        let snapshot = crate::fs::read_file(netstat_format::PROC_PATH)
+            .ok_or(netstat_format::SourceError::Unavailable)?;
+        // Match liboos::fs::read_proc's single-snapshot bound.
+        if snapshot.len() >= 64 * 1024 {
+            return Err(netstat_format::SourceError::TooLarge);
+        }
+        Ok(snapshot)
+    });
+    match report {
+        Some(r) => {
+            use crate::userspace::plum::io;
+            if !r.stdout.is_empty() {
+                io::out(&r.stdout);
+            }
+            if !r.stderr.is_empty() {
+                io::err(&r.stderr);
+            }
+            io::set_status(r.status);
+        }
+        None => legacy(),
+    }
+}
+
+fn legacy() {
     use crate::net;
 
     if !net::is_up() {

@@ -10,6 +10,7 @@
 //!
 //! Native: ls cat echo mkdir rmdir rm cp mv touch stat head tail wc sort uniq cut tr grep
 //! egrep tee xargs seq printf yes sleep true false env pwd basename dirname rev nl ps.
+//! The interface view of netstat is native; the full view still uses the bridge.
 //!
 //! Relative paths are resolved against $PWD (the shell exports it; the kernel has no
 //! working directory).
@@ -23,6 +24,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 mod files;
+mod netstat;
+mod netstat_format;
 mod ps;
 mod ps_format;
 mod text;
@@ -191,7 +194,7 @@ pub fn find_in_path(name: &str) -> Option<String> {
 
 /// Commands that run in the kernel (docs/en/shell.md, "Native and bridged commands").
 const BRIDGED: &[&str] = &[
-    "du", "df", "tree", "find", "xxd", "diff", "awk", "kill", "netstat", "clip", "display", "ping",
+    "du", "df", "tree", "find", "xxd", "diff", "awk", "kill", "clip", "display", "ping",
     "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "parted", "mkfs", "fsck", "snap",
     "mount", "umount", "unmount", "help", "version", "uname", "whoami", "hostname", "date", "free", "lsmem", "uptime", "dmesg",
     "ntpdate", "soundtest", "vol", "mute", "sync", "dump_disk", "changelog", "reboot", "shutdown", "poweroff",
@@ -203,7 +206,7 @@ const SCREEN_ONLY: &[&str] = &["grape", "doom", "top", "install", "tutor"];
 pub const NATIVE: &[&str] = &[
     "ls", "cat", "echo", "mkdir", "rmdir", "rm", "cp", "mv", "touch", "stat", "head", "tail", "wc", "sort",
     "uniq", "cut", "tr", "grep", "egrep", "tee", "xargs", "seq", "printf", "yes", "sleep", "true", "false",
-    "env", "pwd", "basename", "dirname", "rev", "nl", "ps",
+    "env", "pwd", "basename", "dirname", "rev", "nl", "ps", "netstat",
 ];
 
 fn bridge(name: &str, args: &[String]) -> i32 {
@@ -287,6 +290,7 @@ fn run_native(name: &str, a: &[String]) -> i32 {
         "touch" => files::touch(a),
         "stat" => files::stat(a),
         "ps" => ps::run(a),
+        "netstat" => netstat::run(a),
         "tee" => files::tee(a),
         "head" => text::head(a),
         "tail" => text::tail(a),
