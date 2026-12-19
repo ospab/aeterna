@@ -90,6 +90,7 @@ ac_cv_func_fsync=no
 ac_cv_func_fdatasync=no
 # Other SDK wrappers lack the underlying operation.
 ac_cv_func_mremap=no
+ac_cv_func_madvise=no
 ac_cv_func_sigaltstack=no
 ac_cv_func_sigtimedwait=no
 ac_cv_func_sigwaitinfo=no
@@ -115,7 +116,6 @@ py_cv_module__remote_debugging=n/a
 py_cv_module__socket=n/a
 py_cv_module__sqlite3=n/a
 py_cv_module_grp=n/a
-py_cv_module_mmap=n/a
 py_cv_module_readline=n/a
 py_cv_module_resource=n/a
 py_cv_module_syslog=n/a

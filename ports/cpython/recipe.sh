@@ -2,7 +2,7 @@
 # Copyright (c) 2026 ospab
 
 VERSION=3.14.11
-REV=2
+REV=3
 DESCRIPTION="Static CPython bootstrap interpreter (limited standard library support)"
 LICENSE=PSF-2.0
 HOMEPAGE=https://www.python.org/
@@ -43,11 +43,14 @@ build() {
             || { tail -30 configure.log >&2; return 1; }
         grep -Fxq MODULE_ZLIB_STATE=yes Makefile \
             || die "cpython: configure did not enable the built-in zlib module"
+        grep -Fxq MODULE_MMAP_STATE=yes Makefile \
+            || die "cpython: configure did not enable the built-in mmap module"
         oos_make python
     )
 
     put -x .aeterna-build/python /usr/bin/python3
     put "$PORT/bootstrap-smoke.py" /usr/share/cpython/bootstrap-smoke.py
+    put "$PORT/mmap-smoke.py" /usr/share/cpython/mmap-smoke.py
     put "$PORT/STATIC-EXTENSIONS.txt" /usr/lib/python3.14/lib-dynload/README.AETERNA
     put "$PORT/PORT-NOTES.md" /usr/share/doc/cpython/PORT-NOTES.md
     # Stage upstream files byte for byte. The regression test tree and the
@@ -68,5 +71,6 @@ build() {
     put .aeterna-build/MPDEC-NOTICE /usr/share/licenses/cpython/MPDEC
     put "$zlib_stage/share/licenses/zlib/LICENSE" /usr/share/licenses/cpython/ZLIB
     put "$PORT/patches/0001-aeterna-bootstrap.patch" /usr/share/licenses/cpython/AETERNA-SOURCE-PATCH
+    put "$PORT/patches/0002-aeterna-mmap.patch" /usr/share/licenses/cpython/AETERNA-MMAP-PATCH
     put "$PORT/aeterna-config.site" /usr/share/licenses/cpython/AETERNA-CONFIG-SITE
 }
