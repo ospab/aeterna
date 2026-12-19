@@ -2,16 +2,17 @@
 # Copyright (c) 2026 ospab
 
 VERSION=3.14.11
-REV=0
+REV=1
 DESCRIPTION="Static CPython bootstrap interpreter (limited standard library support)"
 LICENSE=PSF-2.0
 HOMEPAGE=https://www.python.org/
 URL=https://www.python.org/ftp/python/3.14.11/Python-3.14.11.tar.xz
 SHA256=700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335
 TRY='python3.14 -I -B -S /usr/share/cpython/bootstrap-smoke.py'
+BUILD_DEPENDS=(zlib)
 
 build() {
-    local hostpy musl_notice f
+    local hostpy musl_notice f zlib_stage
     hostpy="$(command -v "${CPYTHON_FOR_BUILD:-python3.14}")" \
         || die "cpython: host CPython $VERSION is required (set CPYTHON_FOR_BUILD)"
     hostpy="$(realpath "$hostpy")"
@@ -20,10 +21,16 @@ build() {
     musl_notice="${CPYTHON_MUSL_COPYRIGHT:-$ROOT/third_party/musl-src/COPYRIGHT}"
     [ -r "$musl_notice" ] || die "cpython: set CPYTHON_MUSL_COPYRIGHT to musl 1.2.5 COPYRIGHT from the C SDK"
     musl_notice="$(realpath "$musl_notice")"
+    zlib_stage="$(realpath "$WORK/zlib/dest/usr")"
+    [ -s "$zlib_stage/lib/libz.a" ] && [ -r "$zlib_stage/include/zlib.h" ] \
+        || die "cpython: zlib must be built in the same OOS_WORK"
+    grep -Fxq '#define ZLIB_VERSION "1.4"' "$zlib_stage/include/zlib.h" \
+        || die "cpython: zlib 1.4 is required by this recipe revision"
 
     export CONFIG_SITE="$PORT/aeterna-config.site" MODULE_BUILDTYPE=static
     export PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig:$SYSROOT/share/pkgconfig"
     export CPPFLAGS=-D__ospab__
+    export ZLIB_CFLAGS="-I$zlib_stage/include" ZLIB_LIBS="$zlib_stage/lib/libz.a"
     CC="bash $CC"
     CFLAGS='-O1 -g0'
     mkdir -p .aeterna-build
@@ -34,6 +41,8 @@ build() {
             --disable-ipv6 --without-ensurepip --without-mimalloc \
             CC="$CC" AR="$AR" RANLIB="$RANLIB" CFLAGS="$CFLAGS" >configure.log 2>&1 \
             || { tail -30 configure.log >&2; return 1; }
+        grep -Fxq MODULE_ZLIB_STATE=yes Makefile \
+            || die "cpython: configure did not enable the built-in zlib module"
         oos_make python
     )
 
@@ -57,6 +66,7 @@ build() {
     sed '/^ \*\//q' Modules/_decimal/libmpdec/mpdecimal.c >.aeterna-build/MPDEC-NOTICE
     put .aeterna-build/HACL-NOTICE /usr/share/licenses/cpython/HACL
     put .aeterna-build/MPDEC-NOTICE /usr/share/licenses/cpython/MPDEC
+    put "$zlib_stage/share/licenses/zlib/LICENSE" /usr/share/licenses/cpython/ZLIB
     put "$PORT/patches/0001-aeterna-bootstrap.patch" /usr/share/licenses/cpython/AETERNA-SOURCE-PATCH
     put "$PORT/aeterna-config.site" /usr/share/licenses/cpython/AETERNA-CONFIG-SITE
 }

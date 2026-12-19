@@ -6,12 +6,26 @@ import math
 import os
 import sys
 import threading
+import zlib
 
 assert sys.platform == "aeterna", sys.platform
 assert sys.version_info[:3] == (3, 14, 11), sys.version
 assert json.loads(json.dumps({"sum": sum(x * x for x in range(20))})) == {"sum": 2470}
 assert math.isqrt(81) == 9
 assert not importlib.machinery.EXTENSION_SUFFIXES, importlib.machinery.EXTENSION_SUFFIXES
+
+assert "zlib" in sys.builtin_module_names
+assert zlib.ZLIB_VERSION == zlib.ZLIB_RUNTIME_VERSION == "1.4"
+raw = bytes(range(256)) * 4 + b"AETERNA\x00zlib\xff"
+packed = zlib.compress(raw)
+assert packed != raw and zlib.decompress(packed) == raw
+try:
+    zlib.decompress(b"not a zlib stream")
+except zlib.error:
+    pass
+else:
+    raise AssertionError("zlib accepted invalid input")
+print("AETERNA zlib 1.4 round trip and invalid input passed")
 
 path = "/tmp/aeterna-cpython-bootstrap-{}".format(os.getpid())
 payload = "AETERNA \u2603\n"

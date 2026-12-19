@@ -27,7 +27,7 @@ there is not downloaded again. The program is compiled in `/tmp/oos-ports`.
 | Port | Version | License |
 |---|---|---|
 | `lua` | 5.4.7 | MIT |
-| `cpython` | 3.14.11 | PSF-2.0 |
+| `cpython` | 3.14.11-1 | PSF-2.0 |
 | `tcc` | 0.9.27 | LGPL-2.1 |
 | `openssl` | 3.5.10 | Apache-2.0 |
 | `zlib` | 1.4 | Zlib |
@@ -61,8 +61,9 @@ under `$OOS_WORK/zstd/dest/usr`. This package is a static SDK; it does not insta
 shared library. Add `BUILD_DEPENDS=(zstd)` to a recipe that links the archive.
 
 For CPython, set `CPYTHON_FOR_BUILD` to a host CPython 3.14.11 binary, then run
-`ports/port.sh build cpython`. This is a static bootstrap without thread creation, dynamically
-loaded extensions or `pip`. See [the port notes](../../../ports/cpython/PORT-NOTES.md).
+`ports/port.sh build cpython`. The runner builds zlib first and links it into the interpreter.
+This is a static bootstrap without thread creation, dynamically loaded extensions or `pip`.
+See [the port notes](../../../ports/cpython/PORT-NOTES.md).
 
 ## Write a recipe
 
