@@ -21,6 +21,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
+#[cfg(test)]
+mod image_qa;
+
 const TMT_MAGIC: [u8; 8] = [b'T', b'M', b'T', 0x01, 0, 0, 0, 0];
 const TMT_VERSION: u32 = 1;
 const TMT_HEADER_SIZE: usize = 156;

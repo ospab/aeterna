@@ -14,6 +14,9 @@ sha2 = "0.10"
 getrandom = "0.2"
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 
+[dev-dependencies]
+aeternafs = { path = "../../fs/aeternafs" }
+
 [profile.release]
 opt-level = 2
 lto = true
