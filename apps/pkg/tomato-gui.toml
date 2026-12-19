@@ -1,5 +1,5 @@
 name = "tomato-gui"
-version = "0.2.0"
+version = "0.2.1"
 description = "Self-test of the Packages window of the desktop"
 arch = "x86_64"
 gui = true

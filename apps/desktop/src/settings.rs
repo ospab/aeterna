@@ -184,9 +184,9 @@ impl Settings {
         match what {
             Ask::Address => {
                 // The part after "eth0" is the network card, the one before it the loopback.
-                let eth = text.find("eth0").map(|i| &text[i..]);
+                let eth = if status == 0 { text.find("eth0").map(|i| &text[i..]) } else { None };
                 let Some(eth) = eth else {
-                    ui.set_text(self.link, "No network card");
+                    ui.set_text(self.link, if status != 0 || !text.contains("lo:") { "Network status unavailable" } else { "No network card" });
                     for n in [self.address, self.adapter, self.mac] { ui.set_text(n, "—"); }
                     return;
                 };
@@ -201,19 +201,24 @@ impl Settings {
                 let model = eth.lines().find_map(|l| l.trim().strip_prefix("driver: ")).unwrap_or("—");
                 ui.set_text(self.adapter, model);
             }
-            Ask::Route => ui.set_text(self.gateway, after(text, "default via ").unwrap_or("—")),
+            Ask::Route => ui.set_text(self.gateway, if status == 0 { after(text, "default via ").unwrap_or("—") } else { "Unavailable" }),
             Ask::Volume => {
-                let v = after(text, "Volume: ").and_then(|s| s.trim_end_matches('%').parse::<u16>().ok());
+                let v = if status == 0 { after(text, "Volume: ").and_then(|s| s.trim_end_matches('%').parse::<u16>().ok()).filter(|&v| v <= 100) } else { None };
                 ui.set_enabled(self.volume, v.is_some());
                 match v {
                     Some(v) => {
                         if self.volume_to.is_none() { ui.set_slider(self.volume, v * 10); }
                         ui.set_text(self.volume_note, &format!("{}%", v));
                     }
-                    None => ui.set_text(self.volume_note, "No sound device was found"),
+                    None => ui.set_text(self.volume_note, "Volume unavailable"),
                 }
             }
             Ask::Date => {
+                if status != 0 || text.is_empty() {
+                    ui.set_text(self.now, "Time unavailable");
+                    ui.set_text(self.source, "—");
+                    return;
+                }
                 let (time, source) = match text.find("  (") { Some(i) => (&text[..i], text[i..].trim().trim_matches(|c| c == '(' || c == ')')), None => (text, "") };
                 ui.set_text(self.now, time.get(..19).unwrap_or(time));
                 ui.set_text(self.source, match source.split(|c| c == ';' || c == ' ').next().unwrap_or("") {
@@ -422,7 +427,7 @@ impl Application for Settings {
             }
             AppEvent::Action(Action::ValueChanged(n, v)) if n == self.volume => {
                 self.volume_to = Some((v + 5) / 10);
-                if let Some(ui) = cx.ui(win) { ui.set_text(self.volume_note, &format!("{}%", (v + 5) / 10)); }
+                if let Some(ui) = cx.ui(win) { ui.set_text(self.volume_note, "Setting volume…"); }
             }
             AppEvent::Action(Action::Clicked(n)) => {
                 if let Some(i) = self.accents.iter().position(|&a| a == n) {

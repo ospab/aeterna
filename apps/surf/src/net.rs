@@ -15,11 +15,11 @@ pub struct KernelFetcher;
 impl Fetcher for KernelFetcher {
     fn fetch(&mut self, url: &str) -> Result<Response, String> {
         match liboos::http::http_fetch_why(url, MAX_BODY) {
+            Ok(r) if r.final_url.len() >= 512 => Err(String::from("response address is too long to verify")),
             Ok(r) => Ok(Response {
                 status: r.status,
                 content_type: r.content_type,
-                // The kernel cuts long addresses.
-                final_url: if r.final_url.len() >= 512 { String::from(url) } else { r.final_url },
+                final_url: r.final_url,
                 body: r.body,
                 truncated: r.truncated,
             }),
