@@ -38,7 +38,7 @@ static int events(int fd, int want, int ms)
 
 static int fetch(const char *host)
 {
-	struct addrinfo hint = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *list;
+	struct addrinfo hint = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *list;
 	char buf[1024];
 	int r = getaddrinfo(host, "80", &hint, &list), fd;
 	if (r) {
@@ -48,15 +48,36 @@ static int fetch(const char *host)
 	printf("%s is %s\n", host, inet_ntoa(((struct sockaddr_in *)list->ai_addr)->sin_addr));
 	fd = socket(list->ai_family, list->ai_socktype, 0);
 	if (fd < 0 || connect(fd, list->ai_addr, list->ai_addrlen)) {
-		perror("connect");
+		perror(fd < 0 ? "socket" : "connect");
+		if (fd >= 0) close(fd);
+		freeaddrinfo(list);
 		return 1;
 	}
 	freeaddrinfo(list);
-	dprintf(fd, "GET / HTTP/1.0\r\nHost: %s\r\n\r\n", host);
+	if (dprintf(fd, "GET / HTTP/1.0\r\nHost: %s\r\n\r\n", host) < 0) {
+		perror("send HTTP request");
+		close(fd);
+		return 1;
+	}
 	FILE *f = fdopen(fd, "r");
-	if (f && fgets(buf, sizeof buf, f)) fputs(buf, stdout);
+	if (!f) {
+		perror("fdopen");
+		close(fd);
+		return 1;
+	}
+	if (!fgets(buf, sizeof buf, f) || strncmp(buf, "HTTP/", 5) || !strchr(buf, '\n')) {
+		fprintf(stderr, "c-net: no complete HTTP status line\n");
+		fclose(f);
+		return 1;
+	}
+	fputs(buf, stdout);
 	long n = 0;
-	while (f && (r = fread(buf, 1, sizeof buf, f)) > 0) n += r;
+	while ((r = fread(buf, 1, sizeof buf, f)) > 0) n += r;
+	int failed = ferror(f);
+	if (fclose(f) || failed) {
+		fprintf(stderr, "c-net: error while receiving HTTP response\n");
+		return 1;
+	}
 	printf("%ld more bytes\n", n);
 	return 0;
 }
