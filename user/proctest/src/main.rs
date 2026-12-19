@@ -164,7 +164,8 @@ fn read_all(fd: &Fd) -> String {
 
 fn parent(me: &'static str) -> i32 {
     let t = T { me };
-    let steps: [(&str, fn(&T) -> Result<(), String>); 15] = [
+    let steps: [(&str, fn(&T) -> Result<(), String>); 16] = [
+        ("native futex waits", T::futex),
         ("pipe basics and end of input", T::pipe_basics),
         ("write to a pipe without readers", T::pipe_broken),
         ("dup, dup2, dup3, fcntl", T::dups),
@@ -195,6 +196,62 @@ fn parent(me: &'static str) -> i32 {
 }
 
 impl T {
+    fn futex(&self) -> Result<(), String> {
+        use core::sync::atomic::AtomicU32;
+        use liboos::futex;
+
+        // The kernel must clear DF for its own code and restore the caller's flags.
+        let flags: u64;
+        unsafe {
+            core::arch::asm!(
+                "std", "syscall", "pushfq", "pop {flags}", "cld",
+                flags = lateout(reg) flags,
+                inlateout("rax") nr::GETPID => _,
+                lateout("rcx") _, lateout("r11") _,
+            );
+        }
+        if flags & (1 << 10) == 0 {
+            return Err(String::from("direction flag not restored after syscall"));
+        }
+
+        let word = AtomicU32::new(7);
+        let mismatch = futex::wait(&word, 8, 0);
+        if mismatch != err::WOULD_BLOCK {
+            return Err(format!("mismatch returned {}", mismatch));
+        }
+        let timeout = futex::wait(&word, 7, 20);
+        if timeout != err::TIMEOUT {
+            return Err(format!("finite wait returned {}", timeout));
+        }
+        let immediate = futex::wait(&word, 7, 0);
+        if immediate != err::TIMEOUT {
+            return Err(format!("immediate wait returned {}", immediate));
+        }
+        // Raw calls exercise addresses that cannot be represented by safe references.
+        let addr = &word as *const AtomicU32 as u64;
+        let bad = unsafe { sys::syscall3(nr::FUTEX_WAIT, 0, 0, 0) };
+        if bad != err::BAD_ADDRESS {
+            return Err(format!("invalid address returned {}", bad));
+        }
+        let unmapped = unsafe { sys::syscall3(nr::FUTEX_WAIT, 0x1000, 0, 0) };
+        if unmapped != err::BAD_ADDRESS {
+            return Err(format!("unmapped address returned {}", unmapped));
+        }
+        let unaligned = unsafe { sys::syscall3(nr::FUTEX_WAIT, addr + 1, 0, 0) };
+        if unaligned != err::INVALID_ARGUMENT {
+            return Err(format!("unaligned address returned {}", unaligned));
+        }
+        let zero = futex::wake(&word, 0);
+        if zero != 0 {
+            return Err(format!("zero wake returned {}", zero));
+        }
+        let empty = futex::wake(&word, 1);
+        if empty != 0 {
+            return Err(format!("wake without waiters returned {}", empty));
+        }
+        Ok(())
+    }
+
     fn cmd(&self, mode: &str) -> Command {
         Command::new(self.me).arg(mode).caps(CAPS)
     }
@@ -457,6 +514,9 @@ impl T {
         }
         // Any child, no-hang: nothing finished yet, then the child that did.
         let a = self.cmd("child-spin").spawn().map_err(|e| format!("spawn {}", e))?;
+        if sys::proc_signal(a.pid, 0) != 0 {
+            return Err(String::from("signal 0 could not probe child"));
+        }
         let b = self.cmd("child-exit").arg("5").spawn().map_err(|e| format!("spawn {}", e))?;
         let (pid, st) = loop {
             match process::wait(None, false).map_err(|e| format!("wait any {}", e))? {

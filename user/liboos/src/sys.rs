@@ -79,6 +79,8 @@ pub mod nr {
     pub const CLOCK_UNIX: u64 = 352;
     pub const GETRANDOM: u64 = 353;
     pub const NET_RESOLVE: u64 = 354;
+    pub const FUTEX_WAIT: u64 = 382;
+    pub const FUTEX_WAKE: u64 = 383;
     pub const PIPE: u64 = 400;
     pub const DUP: u64 = 401;
     pub const DUP3: u64 = 402;

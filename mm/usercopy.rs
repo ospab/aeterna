@@ -38,7 +38,21 @@ unsafe extern "C" fn copy_raw(_dst: *mut u8, _src: *const u8, _len: usize) -> us
         "2:",
         ".globl oos_usercopy_start",
         "oos_usercopy_start:",
+        // An aligned four-byte copy can sample a userspace synchronization word
+        // with one x86 load. A fault leaves RCX unchanged.
+        "cmp rcx, 4",
+        "jne 4f",
+        "test esi, 3",
+        "jne 4f",
+        "test edi, 3",
+        "jne 4f",
+        "mov eax, dword ptr [rsi]",
+        "mov dword ptr [rdi], eax",
+        "xor ecx, ecx",
+        "jmp 5f",
+        "4:",
         "rep movsb",
+        "5:",
         ".globl oos_usercopy_end",
         "oos_usercopy_end:",
         // A fault inside [start, end) resumes here with RCX = bytes remaining.
@@ -107,6 +121,17 @@ pub fn copy_from_user(dst: &mut [u8], src: u64) -> Result<(), UserCopyError> {
     // SAFETY: dst is a valid kernel buffer; src was range-checked and faults are fixed up.
     let left = unsafe { copy_raw(dst.as_mut_ptr(), src as *const u8, dst.len()) };
     if left == 0 { Ok(()) } else { Err(UserCopyError::Fault) }
+}
+
+/// Read a naturally aligned userspace word without tearing or propagating a page fault.
+pub fn read_atomic_u32(src: u64) -> Result<u32, UserCopyError> {
+    if src == 0 || src & 3 != 0 || !range_ok(src, 4) {
+        return Err(UserCopyError::BadAddress);
+    }
+    let mut word = 0u32;
+    // Both pointers are aligned, so copy_raw takes the single-load path.
+    let left = unsafe { copy_raw((&mut word as *mut u32).cast(), src as *const u8, 4) };
+    if left == 0 { Ok(word) } else { Err(UserCopyError::Fault) }
 }
 
 /// Copy `src` from a kernel buffer to user address `dst`.

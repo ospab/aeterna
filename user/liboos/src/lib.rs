@@ -19,6 +19,7 @@
 extern crate alloc;
 
 pub mod sys;
+pub mod futex;
 pub mod ipc;
 pub mod mem;
 pub mod hw;

@@ -1390,10 +1390,8 @@ fn now() -> u64 {
 
 // ─── Hooks for the scheduler ─────────────────────────────────────────────────────────
 
-/// A task has been reaped: close its handles and wake whoever waited for it.
-/// `ipc_wait` is the Reply object (+1) it was blocked on in `call`, if any.
-pub fn task_reaped(pid: u32, mut handles: HandleTable, ipc_wait: u32) {
-    let _g = OBJ.lock();
+// Called with OBJ held.
+fn detach_ipc_caller(ipc_wait: u32) {
     if ipc_wait != 0 {
         let rid = ipc_wait - 1;
         if let Kind::Reply(rp) = &mut obj(rid).kind {
@@ -1408,16 +1406,48 @@ pub fn task_reaped(pid: u32, mut handles: HandleTable, ipc_wait: u32) {
             st().live -= 1;
         }
     }
+}
+
+// Called with OBJ held.
+fn remove_waiting_task(tid: u32) {
+    st().proc_waiters.retain(|&(waiter, _)| waiter != tid);
+}
+
+// Called with OBJ held.
+fn release_process_handles(pid: u32, mut handles: HandleTable) {
     handles.close_all();
-    let w = &mut st().proc_waiters;
-    w.retain(|&(waiter, target)| {
+    st().proc_waiters.retain(|&(waiter, target)| {
         if target == pid {
             scheduler::wake(waiter);
             false
         } else {
-            waiter != pid
+            true
         }
     });
+}
+
+/// Clean up a reaped task's IPC call and its registrations as a process waiter.
+/// `ipc_wait` is the Reply object ID plus one, or zero. Call without SCHED held.
+pub fn task_object_cleanup(tid: u32, ipc_wait: u32) {
+    let _g = OBJ.lock();
+    detach_ipc_caller(ipc_wait);
+    remove_waiting_task(tid);
+}
+
+/// Close the process's shared handle table and wake waiters for the process ID.
+/// Call once, after all tasks have stopped using the table and the address space
+/// has been destroyed. Call without SCHED held.
+pub fn process_object_cleanup(pid: u32, handles: HandleTable) {
+    let _g = OBJ.lock();
+    release_process_handles(pid, handles);
+}
+
+/// Combined cleanup for the current one-task-per-process scheduler.
+pub fn task_reaped(pid: u32, handles: HandleTable, ipc_wait: u32) {
+    let _g = OBJ.lock();
+    detach_ipc_caller(ipc_wait);
+    release_process_handles(pid, handles);
+    remove_waiting_task(pid);
 }
 
 // ─── Bootstrap API for kernel code (spawning the first programs) ─────────────────────

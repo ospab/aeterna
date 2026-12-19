@@ -671,6 +671,7 @@ pub fn stub_address(v: u8) -> u64 {
 #[unsafe(naked)]
 pub extern "C" fn irq_common() {
     core::arch::naked_asm!(
+        "cld", // IRETQ restores DF from the interrupted context.
         // The stub pushed the vector where a CPU error code would be.
         "test qword ptr [rsp + 16], 3",
         "jz 7f",

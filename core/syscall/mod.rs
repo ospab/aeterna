@@ -310,6 +310,11 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     // C library support (docs/en/dev/c-programs.md)
     (380, |a| libc::set_fs_base(a.arg1)),
     (381, |_| libc::clock_real_ns()),
+    (382, |a| libc::futex_wait(a.arg1, a.arg2, a.arg3)),
+    (383, |a| libc::futex_wake(a.arg1, a.arg2)),
+    (384, |a| libc::thread_create(a.arg1, a.arg2, a.arg3, a.arg4)),
+    (385, |a| libc::thread_exit(a.arg1)),
+    (386, |a| libc::thread_join(a.arg1, a.arg2)),
 ];
 
 /// 300: proc_signal(pid, signal) -> 0, or -2 without Framebuf/System capability,
@@ -478,8 +483,8 @@ fn program_syscall_msrs() {
         // For now, point to our minimal handler
         wrmsr(MSR_LSTAR, syscall_entry_stub as *const () as u64);
 
-        // 4. FMASK: clear IF (bit 9) on SYSCALL entry (disable interrupts)
-        wrmsr(MSR_FMASK, 0x200); // mask IF
+        // 4. Clear live IF and DF on entry. SYSCALL saves the original RFLAGS in R11.
+        wrmsr(MSR_FMASK, (1 << 9) | (1 << 10));
 
         // GS convention: while in the kernel, GS.base = this CPU's per-CPU block and
         // KERNEL_GS_BASE holds the user value. Every entry from ring 3 (SYSCALL and the
@@ -556,7 +561,7 @@ pub fn set_kernel_stack(top: u64) {
 /// notifications, regions), which take SCHED / OBJ / PMM / VMM only.
 fn needs_boot_cpu(num: u64) -> bool {
     !matches!(num,
-        0 | 20 | 22 | 24 | 32 | 40 | 41 | 50 | 51 | 52 | 70 | 80 | 270 | 380 | 381
+        0 | 20 | 22 | 24 | 32 | 40 | 41 | 50 | 51 | 52 | 70 | 80 | 270 | 380..=383
         | 200..=245)
 }
 
@@ -1031,7 +1036,7 @@ fn syscall_waitpid(pid: u64) -> i64 {
 }
 
 fn syscall_getpid() -> i64 {
-    crate::core::scheduler::current_task_id() as i64
+    crate::core::scheduler::current_process_id() as i64
 }
 
 fn syscall_spawn(name_ptr: u64, name_len: u64, priority: u64) -> i64 {

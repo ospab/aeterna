@@ -134,6 +134,12 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=user/target/x86_64-unknown-oos/release/seed");
     println!("cargo:rerun-if-changed=user/target/x86_64-unknown-oos/release/proctest");
+    let threadtest = Path::new(&manifest).join("user/target/x86_64-unknown-oos/release/threadtest");
+    if threadtest.exists() {
+        println!("cargo:rustc-cfg=user_threadtest");
+        println!("cargo:rustc-env=OOS_USER_THREADTEST={}", threadtest.display());
+    }
+    println!("cargo:rerun-if-changed=user/target/x86_64-unknown-oos/release/threadtest");
     // The ring-3 console stack (ROADMAP item 15): console server, shell, coreutils and the
     // kernel command bridge in one program.
     let cdir = Path::new(&manifest).join("user/target/x86_64-unknown-oos/release");
@@ -150,6 +156,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(user_console)");
     println!("cargo::rustc-check-cfg=cfg(user_seed)");
     println!("cargo::rustc-check-cfg=cfg(user_proctest)");
+    println!("cargo::rustc-check-cfg=cfg(user_threadtest)");
 
     // Declare custom cfg names so rustc doesn't warn about unexpected_cfgs
     println!("cargo::rustc-check-cfg=cfg(doom_wad_present)");

@@ -474,7 +474,8 @@ pub fn rename(from: &str, to: &str) -> bool {
 // runs without a lock. Objects are never dropped under that lock (core/fd.rs).
 
 use crate::core::fd::{Kind, Ofd, VfsFile};
-use crate::core::scheduler::with_current_fds;
+use crate::core::scheduler::{self, with_current_fds, TaskId};
+use crate::core::sync::{self, IrqSpinLock};
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
@@ -545,30 +546,72 @@ pub fn current_ofd(fd: usize) -> Option<Arc<Ofd>> {
     with_current_fds(|t| t.get(fd))
 }
 
-/// A borrowed open-file object that holds no reference of its own.
-///
-/// A system call that sleeps (pipe read or write) must not keep an `Arc` on its kernel
-/// stack: if the process is killed while asleep, the stack is freed without running
-/// destructors and the reference would leak, keeping a pipe end open for ever. The table
-/// of the calling process keeps the object alive instead. That is sound because a process
-/// has one thread: nobody can close or replace its descriptors while it sleeps in a call,
-/// and its table is dropped only after the process is dead.
-pub struct OfdRef(*const Ofd);
+struct ActiveOfd {
+    task: TaskId,
+    _ofd: Arc<Ofd>,
+}
+
+// Each guard has its own slot. Removing a reference may close a pipe end and wake tasks,
+// so the reference is always dropped after releasing this lock.
+static ACTIVE_OFDS: IrqSpinLock<Vec<Option<ActiveOfd>>> =
+    IrqSpinLock::new("VFS.active_ofds", sync::rank::VFS, Vec::new());
+
+/// An open-file object held for the duration of a task's operation, even across close or
+/// descriptor reuse. The strong reference lives outside the kernel stack so the reaper
+/// can release it when a killed task's stack is freed without running destructors.
+pub struct OfdRef {
+    slot: usize,
+    ofd: *const Ofd,
+}
 
 impl core::ops::Deref for OfdRef {
     type Target = Ofd;
     fn deref(&self) -> &Ofd {
-        // SAFETY: see the type's documentation.
-        unsafe { &*self.0 }
+        // SAFETY: this task's slot owns the Arc until the guard is dropped or the task
+        // is reaped. The raw pointer also keeps the guard from being Send or Sync.
+        unsafe { &*self.ofd }
     }
 }
 
-/// Like `current_ofd`, without taking a reference.
+impl Drop for OfdRef {
+    fn drop(&mut self) {
+        sync::without_interrupts(|| {
+            let active = ACTIVE_OFDS.lock()[self.slot].take();
+            drop(active);
+        });
+    }
+}
+
+/// Look up a descriptor and register a reference that can outlive a blocking operation.
 pub fn current_ofd_ref(fd: usize) -> Option<OfdRef> {
-    let a = with_current_fds(|t| t.get(fd))?;
-    let p = Arc::as_ptr(&a);
-    drop(a); // the table still holds one
-    Some(OfdRef(p))
+    // Keep ownership off a preemptible stack between lookup and registration. The table
+    // lock is released before taking ACTIVE_OFDS.
+    sync::without_interrupts(|| {
+        let task = scheduler::current_task_id();
+        let ofd = current_ofd(fd)?;
+        let ptr = Arc::as_ptr(&ofd);
+        let mut active = ACTIVE_OFDS.lock();
+        let slot = active.iter().position(Option::is_none).unwrap_or(active.len());
+        if slot == active.len() {
+            active.push(None);
+        }
+        active[slot] = Some(ActiveOfd { task, _ofd: ofd });
+        Some(OfdRef { slot, ofd: ptr })
+    })
+}
+
+/// Release references left by a task whose kernel stack can no longer run.
+pub(crate) fn reap_ofd_refs(task: TaskId) {
+    sync::without_interrupts(|| {
+        assert!(scheduler::task_state(task).is_none(), "reaping OFDs of a scheduled task");
+        loop {
+            let active = ACTIVE_OFDS.lock().iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|entry| entry.task == task))
+                .and_then(Option::take);
+            let Some(active) = active else { break };
+            drop(active);
+        }
+    });
 }
 
 /// Read from an open file at its shared offset. Returns bytes read (0 at the end), -1 on error.

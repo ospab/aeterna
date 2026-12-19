@@ -298,7 +298,7 @@ pub fn wait(pid: u64, status_ptr: u64, flags: u64) -> i64 {
     if status_ptr != 0 && !usercopy::range_ok(status_ptr, 4) {
         return E::BadAddress as i64;
     }
-    match proc::wait(scheduler::current_pid(), want, flags & WNOHANG != 0) {
+    match proc::wait(scheduler::current_process_id(), want, flags & WNOHANG != 0) {
         Ok(Some((child, status))) => {
             if status_ptr != 0 {
                 if let Err(e) = usercopy::copy_to_user(status_ptr, &(status as i32).to_le_bytes()) {
@@ -314,5 +314,5 @@ pub fn wait(pid: u64, status_ptr: u64, flags: u64) -> i64 {
 
 // 406: getppid() -> parent pid, 0 if none
 pub fn getppid() -> i64 {
-    proc::parent_of(scheduler::current_pid()) as i64
+    proc::parent_of(scheduler::current_process_id()) as i64
 }
