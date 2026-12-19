@@ -278,7 +278,7 @@ pub fn spawn(spec: SpawnSpec) -> Result<u32, i64> {
     let name = spec.path.rsplit('/').next().unwrap_or("program");
     let argv: Vec<&str> = spec.argv.iter().map(|s| s.as_str()).collect();
     let envp: Vec<&str> = spec.envp.iter().map(|s| s.as_str()).collect();
-    let me = scheduler::current_pid();
+    let me = scheduler::current_process_id();
     let rights = crate::core::rights::for_program(&spec.path, &argv, &envp);
     elf::spawn_ex(SpawnOpts {
         name,

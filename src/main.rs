@@ -748,6 +748,33 @@ fn proc_self_test() -> bool {
     code == Some(0) && frames_lost == 0 && objs == 0 && pipes == 0 && procs == 0
 }
 
+/// Boot test of native ring-3 threads: two workers share memory and futexes but use
+/// independent FS bases. The worker checks join results before the process exits.
+#[cfg(user_threadtest)]
+fn thread_self_test() -> bool {
+    use ospab_os::core::scheduler::{self, Capability};
+    static THREADTEST: &[u8] = include_bytes!(env!("OOS_USER_THREADTEST"));
+    let settle = || {
+        for _ in 0..20 {
+            scheduler::sys_yield();
+        }
+    };
+    settle();
+    let frames0 = ospab_os::mm::physical::frames_free();
+    let caps = alloc::vec![Capability::Serial];
+    let code = match ospab_os::core::elf::spawn("threadtest", THREADTEST, &["threadtest"], caps) {
+        Ok(pid) => scheduler::wait_pid_timeout(pid, 3000),
+        Err(e) => {
+            serial_line!("[THREAD] cannot start threadtest: {}", e.as_str());
+            return false;
+        }
+    };
+    settle();
+    let frames_lost = frames0 as i64 - ospab_os::mm::physical::frames_free() as i64;
+    serial_line!("[THREAD] threadtest exit {:?}; left over: {} frames", code, frames_lost);
+    code == Some(0) && frames_lost == 0
+}
+
 /// Run the boot-time ring-3 programs and check their exit codes and that every
 /// frame they used came back. One status line; details go to serial as [RING3].
 fn ring3_self_test() {
@@ -767,7 +794,7 @@ fn ring3_self_test() {
     let frames_before = ospab_os::mm::physical::frames_free();
     let objects_before = ospab_os::core::object::live_objects();
     let mut passed = 0u32;
-    let mut failed: [&str; 8] = [""; 8];
+    let mut failed: [&str; 9] = [""; 9];
     let mut nfailed = 0usize;
     let mut check = |name: &'static str, ok: bool| {
         serial_line!("[RING3] {}: {}", name, if ok { "pass" } else { "FAIL" });
@@ -838,6 +865,11 @@ fn ring3_self_test() {
     // Process model: pipes, dup, spawn, wait, inheritance, seed (user/proctest).
     #[cfg(user_proctest)]
     check("process model (pipes, spawn, wait, seed)", proc_self_test());
+
+    // Two native threads share the process address space, synchronize through a futex,
+    // and retain independent FS bases until both have joined.
+    #[cfg(user_threadtest)]
+    check("native threads (shared memory, futex, TLS, join)", thread_self_test());
 
     // IPC: an echo server and a client, both ELF programs built with liboos. The client
     // checks messages, notifications, handle transfer both ways, rights and error codes,

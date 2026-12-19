@@ -611,6 +611,14 @@ such calls. No capability is needed.
 |---|---|---|---|
 | 380 | `set_fs_base` | RDI = address | 0, or -3 if the address is not in user space. Sets IA32_FS_BASE of the calling process; the scheduler loads it on every switch to the process. It starts as 0 |
 | 381 | `clock_real_ns` | none | Unix time in nanoseconds (wall clock, same source as `date`) |
+| 382 | `futex_wait` | `addr, expected, timeout_ms` | Sleep on a 32-bit word if it equals `expected` |
+| 383 | `futex_wake` | `addr, limit` | Wake up to `limit` waiters and return the number woken |
+
+Futex addresses must be aligned to four bytes. Wait requires readable user memory.
+Wait returns `0` after a wake, `-16` if the initial value differs, and `-15` on timeout.
+Timeouts are relative in milliseconds. Use `0` to poll and `u64::MAX` to wait without a deadline.
+After a wake, check the condition again. A futex is private to one address space.
+Mappings of the same memory in separate processes have separate wait queues.
 
 Start-up: besides `AT_PAGESZ` and `AT_ENTRY`, the auxiliary vector has `AT_PHDR`, `AT_PHENT` and
 `AT_PHNUM` when the program headers lie inside a loaded segment (the linker script

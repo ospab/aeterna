@@ -1,21 +1,15 @@
 /* SPDX-License-Identifier: AGPL-3.0-only
  * Copyright (c) 2026 ospab
  *
- * Threads on ospab.os: a program has exactly one thread (docs/en/syscall-abi.md, "one thread per
- * process for now"). There is no futex, no clone, no signals. This file replaces the musl files
- * of src/thread that used Linux calls:
- *   __wait, __timedwait, pthread_create (fails with EAGAIN), pthread_cancel, pthread_kill,
- *   pthread_sigmask, pthread_mutex_{trylock,unlock,timedlock}, pthread_barrier_wait,
- *   pthread_cond_timedwait, pthread_*schedparam, pthread_mutexattr_set{protocol,robust},
- *   synccall, thrd_yield, __syscall_cp, __set_thread_area, syscall_cp.s, clone.s, __unmapself.s.
- * Locks work (they protect against re-entry); a wait that no other thread can end either times
- * out or yields forever, which is what a deadlock does on any system.
+ * Native joinable threads and synchronization for the musl overlay.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <threads.h>
 #include <time.h>
 #include "pthread_impl.h"
@@ -43,30 +37,28 @@ static int until(clockid_t clk, const struct timespec *at, long long *ns)
 	return *ns <= 0 ? ETIMEDOUT : 0;
 }
 
-static void nap(long long ns)
-{
-	long long ms = (ns + 999999) / 1000000;
-	oos_syscall1(OOS_SYS_SLEEP_MS, ms > 10 ? 10 : ms);
-}
-
 void __wait(volatile int *addr, volatile int *waiters, int val, int priv)
 {
 	if (waiters) a_inc(waiters);
-	while (*addr == val) __oos_yield();
+	while (*addr == val) __futexwait(addr, val, priv);
 	if (waiters) a_dec(waiters);
 }
 
 int __timedwait_cp(volatile int *addr, int val, clockid_t clk, const struct timespec *at, int priv)
 {
-	long long ns;
+	long long ns, ms;
+	long r;
 	if (!at) {
-		while (*addr == val) __oos_yield();
+		while (*addr == val) __futexwait(addr, val, priv);
 		return 0;
 	}
 	while (*addr == val) {
-		int r = until(clk, at, &ns);
-		if (r) return r;
-		nap(ns);
+		int expired = until(clk, at, &ns);
+		if (expired) return expired;
+		ms = ns / 1000000 + (ns % 1000000 != 0);
+		r = oos_syscall3(OOS_SYS_FUTEX_WAIT, (long)addr, (unsigned)val, ms);
+		if (r == -OOS_E_TIMEOUT) continue;
+		if (r < 0 && r != -OOS_E_WOULD_BLOCK) return EINVAL;
 	}
 	return 0;
 }
@@ -76,7 +68,7 @@ int __timedwait(volatile int *addr, int val, clockid_t clk, const struct timespe
 	return __timedwait_cp(addr, val, clk, at, priv);
 }
 
-/* ---- the single thread's bookkeeping that musl keeps in pthread_create.c ---- */
+/* ---- thread-list bookkeeping ---- */
 
 static void dummy_0(void) {}
 weak_alias(dummy_0, __acquire_ptc);
@@ -86,9 +78,36 @@ weak_alias(dummy_0, __do_orphaned_stdio_locks);
 weak_alias(dummy_0, __dl_thread_cleanup);
 weak_alias(dummy_0, __membarrier_init);
 
-void __tl_lock(void) {}
-void __tl_unlock(void) {}
-void __tl_sync(pthread_t td) {}
+static unsigned tl_lock_depth;
+
+void __tl_lock(void)
+{
+	int tid = __pthread_self()->tid;
+	int owner;
+	while ((owner = a_cas(&__thread_list_lock, 0, tid))) {
+		if (owner == tid) {
+			tl_lock_depth++;
+			return;
+		}
+		__wait(&__thread_list_lock, 0, owner, 1);
+	}
+}
+
+void __tl_unlock(void)
+{
+	if (tl_lock_depth) {
+		tl_lock_depth--;
+		return;
+	}
+	a_store(&__thread_list_lock, 0);
+	__wake(&__thread_list_lock, 1, 1);
+}
+
+void __tl_sync(pthread_t td)
+{
+	__tl_lock();
+	__tl_unlock();
+}
 
 void __synccall(void (*func)(void *), void *ctx) { func(ctx); }
 
@@ -116,15 +135,144 @@ weak_alias(dummy_file, __stderr_used);
 
 _Noreturn void __pthread_exit(void *result)
 {
-	/* the only thread: the program ends */
-	exit(0);
+	pthread_t self = __pthread_self();
+	self->canceldisable = 1;
+	self->cancelasync = 0;
+	while (self->cancelbuf) {
+		struct __ptcb *cb = self->cancelbuf;
+		self->cancelbuf = cb->__next;
+		cb->__f(cb->__x);
+	}
+	__pthread_tsd_run_dtors();
+
+	__tl_lock();
+	if (self->next == self) {
+		__tl_unlock();
+		exit(0);
+	}
+	__do_orphaned_stdio_locks();
+	__dl_thread_cleanup();
+	self->prev->next = self->next;
+	self->next->prev = self->prev;
+	libc.threads_minus_1--;
+	__tl_unlock();
+
+	/* Only a successful native join can authorize freeing this stack/TLS. */
+	oos_syscall1(OOS_SYS_THREAD_EXIT, (long)(uintptr_t)result);
+	a_crash();
+	for (;;) {}
 }
 weak_alias(__pthread_exit, pthread_exit);
+
+struct start_args {
+	void *(*entry)(void *);
+	void *arg;
+	int c11;
+	volatile int ready;
+};
+
+static _Noreturn void start_thread(void *p)
+{
+	struct start_args *start = p;
+	__wait(&start->ready, 0, 0, 1);
+	a_barrier();
+	if (start->c11) {
+		int (*entry)(void *) = (int (*)(void *))start->entry;
+		__pthread_exit((void *)(intptr_t)entry(start->arg));
+	}
+	__pthread_exit(start->entry(start->arg));
+}
+
+static void init_file_lock(FILE *file)
+{
+	if (file && file->lock < 0) file->lock = 0;
+}
 
 int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict attrp,
 	void *(*entry)(void *), void *restrict arg)
 {
-	return EAGAIN;
+	int c11 = attrp == __ATTRP_C11_THREAD;
+	if (!libc.can_do_threads) return ENOSYS;
+	if (c11) attrp = 0;
+	if (attrp && (attrp->_a_detach || attrp->_a_sched)) return ENOTSUP;
+
+	int saved_errno = errno;
+	__acquire_ptc();
+	size_t stack_size = attrp ? attrp->_a_stacksize : __default_stacksize;
+	if (stack_size < PTHREAD_STACK_MIN) {
+		__release_ptc();
+		return EINVAL;
+	}
+	size_t owned_stack = attrp && attrp->_a_stackaddr ? 0 : stack_size;
+	size_t limit = PTRDIFF_MAX;
+	size_t tsd_size = __pthread_tsd_size;
+	int error = EAGAIN;
+	if (tsd_size > limit - sizeof(struct start_args) - 15) goto out;
+	limit -= tsd_size + sizeof(struct start_args) + 15;
+	if (libc.tls_size > limit || owned_stack > limit - libc.tls_size) goto out;
+
+	size_t size = sizeof(struct start_args) + 15 + tsd_size + libc.tls_size + owned_stack;
+	unsigned char *map = __mmap(0, size, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (map == MAP_FAILED) goto out;
+
+	struct start_args *start = (void *)map;
+	unsigned char *tsd = map + sizeof(*start);
+	pthread_t td = __copy_tls(tsd + tsd_size);
+	uintptr_t stack_top = owned_stack ? (uintptr_t)(map + size) : attrp->_a_stackaddr;
+	stack_top &= ~(uintptr_t)15;
+	pthread_t self = __pthread_self();
+	td->self = td;
+	td->map_base = map;
+	td->map_size = size;
+	td->stack = (void *)stack_top;
+	td->stack_size = owned_stack ? owned_stack
+		: stack_size - (attrp->_a_stackaddr - stack_top);
+	td->tsd = (void **)tsd;
+	td->locale = &libc.global_locale;
+	td->canary = self->canary;
+	td->sysinfo = self->sysinfo;
+	td->robust_list.head = &td->robust_list.head;
+	td->detach_state = DT_JOINABLE;
+	*start = (struct start_args){ .entry = entry, .arg = arg, .c11 = c11 };
+
+	__tl_lock();
+	long tid = oos_syscall4(OOS_SYS_THREAD_CREATE, (long)(uintptr_t)start_thread,
+		(long)stack_top, (long)(uintptr_t)start, (long)(uintptr_t)TP_ADJ(td));
+	if (tid < 0) {
+		__tl_unlock();
+		oos_ret(tid, EAGAIN);
+		error = errno == ENOMEM ? EAGAIN : errno;
+		__munmap(map, size);
+		goto out;
+	}
+
+	if (!libc.threaded) {
+		for (FILE *file = *__ofl_lock(); file; file = file->next)
+			init_file_lock(file);
+		__ofl_unlock();
+		init_file_lock(__stdin_used);
+		init_file_lock(__stdout_used);
+		init_file_lock(__stderr_used);
+		self->tsd = __pthread_tsd_main;
+		libc.threaded = 1;
+	}
+	libc.need_locks = 1;
+	libc.threads_minus_1++;
+	td->tid = tid;
+	td->prev = self;
+	td->next = self->next;
+	td->next->prev = td;
+	self->next = td;
+	*res = td;
+	a_store(&start->ready, 1);
+	__wake(&start->ready, 1, 1);
+	__tl_unlock();
+	error = 0;
+out:
+	__release_ptc();
+	errno = saved_errno;
+	return error;
 }
 weak_alias(__pthread_create, pthread_create);
 
@@ -185,9 +333,7 @@ int __pthread_mutex_trylock_owner(pthread_mutex_t *m)
 		m->_m_count++;
 		return 0;
 	}
-	if (m->_m_lock) return EBUSY;
-	m->_m_lock = tid;
-	return 0;
+	return a_cas(&m->_m_lock, 0, tid) ? EBUSY : 0;
 }
 
 int __pthread_mutex_trylock(pthread_mutex_t *m)
@@ -207,6 +353,7 @@ int __pthread_mutex_unlock(pthread_mutex_t *m)
 			return m->_m_count--, 0;
 	}
 	a_store(&m->_m_lock, 0);
+	__wake(&m->_m_lock, 1, 1);
 	return 0;
 }
 weak_alias(__pthread_mutex_unlock, pthread_mutex_unlock);
@@ -237,27 +384,48 @@ weak_alias(__pthread_mutex_timedlock, pthread_mutex_timedlock);
 int pthread_barrier_wait(pthread_barrier_t *b)
 {
 	int limit = b->_b_limit;
-	if (!(limit & INT_MAX)) return PTHREAD_BARRIER_SERIAL_THREAD;
-	for (;;) __oos_yield(); /* the other threads can never come */
+	int generation;
+	if (limit < 0) return ENOTSUP; /* Cross-process futexes are not available. */
+	if (!limit) return PTHREAD_BARRIER_SERIAL_THREAD;
+	while (a_cas(&b->_b_lock, 0, 1))
+		__wait(&b->_b_lock, &b->_b_waiters, 1, 1);
+	generation = b->_b_waiters2;
+	if (++b->_b_count == limit + 1) {
+		b->_b_count = 0;
+		a_inc(&b->_b_waiters2);
+		a_store(&b->_b_lock, 0);
+		__wake(&b->_b_lock, 1, 1);
+		__wake(&b->_b_waiters2, -1, 1);
+		return PTHREAD_BARRIER_SERIAL_THREAD;
+	}
+	a_store(&b->_b_lock, 0);
+	__wake(&b->_b_lock, 1, 1);
+	__wait(&b->_b_waiters2, 0, generation, 1);
+	return 0;
 }
 
 int __private_cond_signal(pthread_cond_t *c, int n)
 {
+	if (c->_c_waiters) {
+		a_inc(&c->_c_seq);
+		__wake(&c->_c_seq, n, 1);
+	}
 	return 0;
 }
 
 int __pthread_cond_timedwait(pthread_cond_t *restrict c, pthread_mutex_t *restrict m,
 	const struct timespec *restrict ts)
 {
-	long long ns;
-	int r;
+	int r, seq;
 	if (ts && (ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000L)) return EINVAL;
 	if ((m->_m_type & 15) != PTHREAD_MUTEX_NORMAL
 	    && (m->_m_lock & 0x3fffffff) != __pthread_self()->tid)
 		return EPERM;
+	seq = c->_c_seq;
+	a_inc(&c->_c_waiters);
 	pthread_mutex_unlock(m);
-	if (!ts) for (;;) __oos_yield(); /* nobody can signal */
-	while (!(r = until(c->_c_clock, ts, &ns))) nap(ns);
+	r = __timedwait(&c->_c_seq, seq, c->_c_clock, ts, 1);
+	a_dec(&c->_c_waiters);
 	pthread_mutex_lock(m);
 	return r;
 }

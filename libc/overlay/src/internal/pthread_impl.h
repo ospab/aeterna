@@ -165,16 +165,9 @@ hidden void __unmapself(void *, size_t);
 hidden int __timedwait(volatile int *, int, clockid_t, const struct timespec *, int);
 hidden int __timedwait_cp(volatile int *, int, clockid_t, const struct timespec *, int);
 hidden void __wait(volatile int *, volatile int *, int, int);
-/* ospab.os: a program has one thread, so there is nobody to wake. A wait gives the CPU away
- * once and returns; callers re-check their condition in a loop. */
 hidden void __oos_yield(void);
-static inline void __wake(volatile void *addr, int cnt, int priv)
-{
-}
-static inline void __futexwait(volatile void *addr, int val, int priv)
-{
-	__oos_yield();
-}
+hidden void __wake(volatile void *, int, int);
+hidden void __futexwait(volatile void *, int, int);
 
 hidden void __acquire_ptc(void);
 hidden void __release_ptc(void);

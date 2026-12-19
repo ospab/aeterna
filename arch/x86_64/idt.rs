@@ -147,6 +147,7 @@ macro_rules! exception_no_error {
         #[unsafe(naked)]
         pub extern "C" fn $name() {
             naked_asm!(
+                "cld",            // Clear live DF; IRETQ restores the stacked RFLAGS.
                 "push 0",         // fake error code for uniform stack layout
                 "test qword ptr [rsp + 16], 3", // came from ring 3? (CS RPL)
                 "jz 7f",
@@ -204,6 +205,7 @@ macro_rules! exception_with_error {
         #[unsafe(naked)]
         pub extern "C" fn $name() {
             naked_asm!(
+                "cld",
                 // error code already on stack from CPU
                 "test qword ptr [rsp + 16], 3", // came from ring 3? (CS RPL)
                 "jz 7f",
@@ -263,6 +265,7 @@ macro_rules! irq_handler {
         #[unsafe(naked)]
         pub extern "C" fn $name() {
             naked_asm!(
+                "cld",
                 "push 0",
                 "test qword ptr [rsp + 16], 3", // came from ring 3? (CS RPL)
                 "jz 7f",
@@ -395,6 +398,7 @@ irq_handler!(irq_cascade, 2u64);
 #[unsafe(naked)]
 pub extern "C" fn apic_timer_isr() {
     naked_asm!(
+        "cld",
         "push 0",
         "test qword ptr [rsp + 16], 3", // came from ring 3? (CS RPL)
         "jz 7f",
@@ -538,6 +542,7 @@ macro_rules! ipi_stub {
         #[unsafe(naked)]
         pub extern "C" fn $name() {
             naked_asm!(
+                "cld",
                 "push 0",
                 "test qword ptr [rsp + 16], 3", // came from ring 3? (CS RPL)
                 "jz 7f",

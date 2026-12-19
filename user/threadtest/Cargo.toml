@@ -1,0 +1,9 @@
+[package]
+name = "threadtest"
+description = "Native user-thread ABI runtime tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+liboos = { path = "../liboos" }
