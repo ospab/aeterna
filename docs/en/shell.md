@@ -35,13 +35,14 @@ on the terminal of the console server `consoled`, where every command is a proce
 
 ### Native and bridged commands
 
-One program, `/bin/coreutils`, holds the file and text commands; `/bin` has a copy under
+One program, `/bin/coreutils`, holds the file, text and process listing commands; `/bin` has a copy under
 every name and the program runs the command named by argv[0].
 
 | Native (ring 3) | |
 |---|---|
 | files | `ls cat mkdir rmdir rm cp mv touch stat tee pwd basename dirname` |
 | text | `echo printf head tail wc sort uniq cut tr rev nl grep egrep seq yes xargs env sleep true false` |
+| system | `ps` |
 
 Commands that need kernel internals stay in the kernel and are reached through the bridge:
 `/bin/<name>` calls `kcmd` (syscall 409), which runs the old implementation, returns its text and
@@ -51,7 +52,7 @@ arrives when the command has finished.
 | Bridged | |
 |---|---|
 | files | `du df tree find xxd diff awk` |
-| system | `ps kill help version uname whoami hostname date free lsmem uptime dmesg sync changelog reboot shutdown` |
+| system | `kill help version uname whoami hostname date free lsmem uptime dmesg sync changelog reboot shutdown` |
 | disks, network | `lsblk fdisk parted mkfs mount umount fsck snap ip ping nslookup curl traceroute netstat ntpdate netconsole lspci irqstat` |
 | apps | `tomato seed clip display soundtest vol mute dump_disk` |
 
@@ -107,7 +108,7 @@ after another. Not yet in either: job control (`fg`), here-documents, arrays.
 - Text: `grep` (regular expressions, `-E -F -i -v -n -c -l -o -w -x -r -q`), `head`, `tail`, `wc`,
   `sort`, `uniq`, `cut`, `tr`, `rev`, `nl`, `xxd`, `diff`, `awk` (subset), `seq`, `printf`,
   `xargs`, `yes`.
-- System: `version [-a]`, `uname`, `date`, `uptime`, `hostname`, `free`, `lsmem`, `ps [aux]`,
+- System: `version [-a]`, `uname`, `date`, `uptime`, `hostname`, `free`, `lsmem`, `ps`,
   `top`, `kill`, `dmesg` (the whole kernel log; see [Networking](networking.md#kernel-log-dmesg-and-netconsole)),
   `lspci`, `irqstat`, `shutdown`, `reboot`.
 - Disks: `lsblk`, `fdisk -l`, `parted`, `mkfs`, `mount`, `umount`, `fsck`, `snap`, `install`. See
@@ -119,11 +120,17 @@ after another. Not yet in either: job control (`fg`), here-documents, arrays.
 
 One command per job; variants are options. There is no `ifconfig` (use `ip a`), no `ver`
 (use `version`), no `about` (use `version -a`) and no `meminfo` (use `free` or
-`cat /proc/meminfo`). `ps` takes no arguments or the single argument `aux`. The latter
-includes priority and memory charged by the kernel, not Linux RSS. Other forms are not
-implemented. `poweroff` and `halt`
+`cat /proc/meminfo`). `poweroff` and `halt`
 work as spellings of `shutdown` but are not listed. Tests and benchmarks are not shell
 commands: they are in the `testbox` package ([Testing](dev/testing.md)).
+
+`ps` reads one live `/proc/processes` snapshot. In the ring 3 shell it uses the usual file
+syscalls, not the command bridge. `ps -A` and `ps -e` give the same visible task list as `ps`.
+Use `ps -p 7,12` to select exact PIDs. `--pid 7,12` and `--pid=7,12` are equivalent; the
+selector can be repeated, but not combined with `-A` or `-e`. `ps aux` adds priority and memory
+charged by the kernel, not Linux RSS. It can be combined with a selector, as in `ps aux -p 7`.
+If no requested PID matches, the command prints nothing and exits with status 1. Unsupported
+forms such as `ps -ef` and invalid arguments print to stderr and exit with status 2. See `ps --help`.
 
 The built-in `curl` is a small AETERNA HTTP/1.x client, not the upstream curl program.
 Run `curl --help` for the supported options. It takes one URL, rejects unknown options,

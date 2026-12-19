@@ -33,13 +33,15 @@
 
 ### Свои и мостовые команды
 
-Одна программа, `/bin/coreutils`, содержит файловые и текстовые команды; в `/bin` лежит её копия
+Одна программа, `/bin/coreutils`, содержит файловые и текстовые команды и выводит список задач;
+в `/bin` лежит её копия
 под каждым именем, а программа выполняет команду по имени из argv[0].
 
 | Свои (ring 3) | |
 |---|---|
 | файлы | `ls cat mkdir rmdir rm cp mv touch stat tee pwd basename dirname` |
 | текст | `echo printf head tail wc sort uniq cut tr rev nl grep egrep seq yes xargs env sleep true false` |
+| система | `ps` |
 
 Команды, которым нужны внутренности ядра, остаются в ядре, и к ним ведёт мост: `/bin/<имя>`
 вызывает `kcmd` (системный вызов 409), он выполняет прежнюю реализацию, возвращает её текст и код
@@ -49,7 +51,7 @@
 | Через мост | |
 |---|---|
 | файлы | `du df tree find xxd diff awk` |
-| система | `ps kill help version uname whoami hostname date free lsmem uptime dmesg sync changelog reboot shutdown` |
+| система | `kill help version uname whoami hostname date free lsmem uptime dmesg sync changelog reboot shutdown` |
 | диски, сеть | `lsblk fdisk parted mkfs mount umount fsck snap ip ping nslookup curl traceroute netstat ntpdate netconsole lspci irqstat` |
 | приложения | `tomato seed clip display soundtest vol mute dump_disk` |
 
@@ -105,7 +107,7 @@
 - Текст: `grep` (регулярные выражения, `-E -F -i -v -n -c -l -o -w -x -r -q`), `head`, `tail`, `wc`,
   `sort`, `uniq`, `cut`, `tr`, `rev`, `nl`, `xxd`, `diff`, `awk` (подмножество), `seq`, `printf`,
   `xargs`, `yes`.
-- Система: `version [-a]`, `uname`, `date`, `uptime`, `hostname`, `free`, `lsmem`, `ps [aux]`,
+- Система: `version [-a]`, `uname`, `date`, `uptime`, `hostname`, `free`, `lsmem`, `ps`,
   `top`, `kill`, `dmesg` (весь журнал ядра; см. [Сеть](networking.md#журнал-ядра-dmesg-и-netconsole)),
   `lspci`, `irqstat`, `shutdown`, `reboot`.
 - Диски: `lsblk`, `fdisk -l`, `parted`, `mkfs`, `mount`, `umount`, `fsck`, `snap`, `install`. См.
@@ -117,11 +119,18 @@
 
 Одна команда на одну задачу, варианты задаются опциями. Нет `ifconfig` (используйте `ip a`),
 `ver` (`version`), `about` (`version -a`) и `meminfo` (`free` или `cat /proc/meminfo`).
-`ps` вызывается без аргументов или с одним аргументом `aux`. Во втором случае он показывает
-приоритет и память, учтённую ядром за задачей, а не Linux RSS. Другие формы не реализованы.
 `poweroff` и `halt` работают как
 `shutdown`, но в списке не показываются. Тесты и бенчмарки - не команды оболочки, они в пакете
 `testbox` ([Тестирование](dev/testing.md)).
+
+`ps` читает один актуальный снимок `/proc/processes`. В оболочке ring 3 команда читает его
+обычными файловыми вызовами, без моста к командам ядра. `ps -A` и `ps -e` выводят тот же список
+видимых задач, что и `ps`. `ps -p 7,12` выбирает задачи с указанными PID. `--pid 7,12`
+и `--pid=7,12` работают так же. Параметр можно повторять, но нельзя сочетать с `-A` или `-e`.
+`ps aux` добавляет приоритет и память, учтённую ядром за задачей, а не Linux RSS. `aux`
+можно сочетать с фильтром: `ps aux -p 7`. Если ни один PID не найден, команда ничего не
+выводит и возвращает код 1. Неподдерживаемые формы вроде `ps -ef` и неверные аргументы дают
+сообщение в stderr и код 2. Список доступных параметров показывает `ps --help`.
 
 Встроенный `curl` — небольшой клиент HTTP/1.x для AETERNA, а не оригинальная программа curl.
 Поддерживаемые параметры показывает `curl --help`. Клиент принимает один URL, отклоняет

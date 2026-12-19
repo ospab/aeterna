@@ -435,9 +435,9 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
 const COREUTILS_NAMES: &[&str] = &[
     "coreutils", "kcmd", "ls", "cat", "echo", "mkdir", "rmdir", "rm", "cp", "mv", "touch", "stat", "head", "tail",
     "wc", "sort", "uniq", "cut", "tr", "grep", "egrep", "tee", "xargs", "seq", "printf", "yes", "sleep", "true",
-    "false", "env", "pwd", "basename", "dirname", "rev", "nl",
+    "false", "env", "pwd", "basename", "dirname", "rev", "nl", "ps",
     // Commands that run in the kernel and are reached through the bridge.
-    "du", "df", "tree", "find", "xxd", "diff", "awk", "ps", "kill", "netstat", "clip", "display", "ping",
+    "du", "df", "tree", "find", "xxd", "diff", "awk", "kill", "netstat", "clip", "display", "ping",
     "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "parted", "mkfs", "fsck", "snap", "mount", "umount", "unmount",
     "help", "version", "uname", "whoami", "hostname", "date", "free", "lsmem", "uptime", "dmesg", "ntpdate", "netconsole",
     "soundtest", "vol", "mute", "sync", "dump_disk", "changelog", "reboot", "shutdown", "poweroff", "halt",

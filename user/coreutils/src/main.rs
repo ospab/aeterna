@@ -9,7 +9,7 @@
 //! its text; this program writes it to stdout.
 //!
 //! Native: ls cat echo mkdir rmdir rm cp mv touch stat head tail wc sort uniq cut tr grep
-//! egrep tee xargs seq printf yes sleep true false env pwd basename dirname rev nl.
+//! egrep tee xargs seq printf yes sleep true false env pwd basename dirname rev nl ps.
 //!
 //! Relative paths are resolved against $PWD (the shell exports it; the kernel has no
 //! working directory).
@@ -23,6 +23,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 mod files;
+mod ps;
+mod ps_format;
 mod text;
 
 #[path = "../../../src/userspace/axon/regex.rs"]
@@ -189,7 +191,7 @@ pub fn find_in_path(name: &str) -> Option<String> {
 
 /// Commands that run in the kernel (docs/en/shell.md, "Native and bridged commands").
 const BRIDGED: &[&str] = &[
-    "du", "df", "tree", "find", "xxd", "diff", "awk", "ps", "kill", "netstat", "clip", "display", "ping",
+    "du", "df", "tree", "find", "xxd", "diff", "awk", "kill", "netstat", "clip", "display", "ping",
     "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "parted", "mkfs", "fsck", "snap",
     "mount", "umount", "unmount", "help", "version", "uname", "whoami", "hostname", "date", "free", "lsmem", "uptime", "dmesg",
     "ntpdate", "soundtest", "vol", "mute", "sync", "dump_disk", "changelog", "reboot", "shutdown", "poweroff",
@@ -201,7 +203,7 @@ const SCREEN_ONLY: &[&str] = &["grape", "doom", "top", "install", "tutor"];
 pub const NATIVE: &[&str] = &[
     "ls", "cat", "echo", "mkdir", "rmdir", "rm", "cp", "mv", "touch", "stat", "head", "tail", "wc", "sort",
     "uniq", "cut", "tr", "grep", "egrep", "tee", "xargs", "seq", "printf", "yes", "sleep", "true", "false",
-    "env", "pwd", "basename", "dirname", "rev", "nl",
+    "env", "pwd", "basename", "dirname", "rev", "nl", "ps",
 ];
 
 fn bridge(name: &str, args: &[String]) -> i32 {
@@ -213,7 +215,7 @@ fn bridge(name: &str, args: &[String]) -> i32 {
     argv.extend(args.iter().map(|s| s.as_str()));
     match liboos::tty::kcmd(&pwd(), &argv, 256 * 1024) {
         Ok((st, text)) => {
-            // ps writes only diagnostics on failure. kcmd's transport combines both streams.
+            // Explicit kcmd ps combines streams, unlike native ps.
             if name == "ps" && st != 0 {
                 eprint(&text);
             } else {
@@ -284,6 +286,7 @@ fn run_native(name: &str, a: &[String]) -> i32 {
         "mv" => files::mv(a),
         "touch" => files::touch(a),
         "stat" => files::stat(a),
+        "ps" => ps::run(a),
         "tee" => files::tee(a),
         "head" => text::head(a),
         "tail" => text::tail(a),
