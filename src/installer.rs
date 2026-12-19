@@ -49,6 +49,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ospab_os::arch::x86_64::framebuffer;
 use ospab_os::arch::x86_64::keyboard;
 use ospab_os::arch::x86_64::serial;
+use pkgset::CatalogError;
 
 // ── Palette (0x00RRGGBB — the framebuffer converts to its native order) ─────
 const BG: u32       = 0x000B1018; // screen background
@@ -479,36 +480,49 @@ fn get_bios_binary() -> &'static [u8] {
     &[]
 }
 
+/// The packages installed in the Live system and any boot-medium failures.
+pub struct LivePackages {
+    pub installed: usize,
+    /// Individual failures, including a rejected archive if the reason was not memory.
+    pub failed: usize,
+    /// The archive could not load without taking memory needed by the Live system.
+    pub archive_low_memory: bool,
+}
+
 /// Live system: install the packages on the boot medium into the RAM file system, the way
 /// `tomato install <file.tmt>` does, so they work without installing to disk. Packages that
-/// are already installed are left alone. Returns (installed, failed).
-pub fn install_bundled_live() -> (usize, usize) {
+/// are already installed are left alone.
+pub fn install_bundled_live() -> LivePackages {
     use ospab_os::plum::io;
-    let (pkgs, rejected_archives) = get_packages();
+    let (pkgs, archive_error) = get_packages();
+    let mut report = LivePackages {
+        installed: 0,
+        failed: usize::from(matches!(archive_error, Some(CatalogError::Invalid(_)))),
+        archive_low_memory: matches!(archive_error, Some(CatalogError::Memory(_))),
+    };
     if pkgs.is_empty() {
-        return (0, rejected_archives);
+        return report;
     }
     // tomato prints progress; keep it off the boot screen.
     let depth = io::depth();
     io::push(io::Sink::Null, io::ErrSink::Null, io::Stdin::Console);
-    let (mut ok, mut bad) = (0usize, rejected_archives);
     for p in &pkgs {
         let name = match ospab_os::userspace::tomato::tmt_parse_header(p.data) {
             Some(h) => h.name,
-            None => { bad += 1; continue; }
+            None => { report.failed += 1; continue; }
         };
         if ospab_os::fs::exists(&format!("/var/lib/tomato/local/{}", name)) {
             continue;
         }
         if ospab_os::userspace::tomato::install_package_bytes(p.data, &format!("/packages/{}", p.file)) {
-            ok += 1;
+            report.installed += 1;
         } else {
             slog("[PKG] could not install "); slog(&p.file); slog("\r\n");
-            bad += 1;
+            report.failed += 1;
         }
     }
     io::truncate(depth);
-    (ok, bad)
+    report
 }
 
 fn archived_tmt(data: &[u8]) -> Option<(String, String)> {
@@ -536,15 +550,19 @@ struct CatalogFrames {
 }
 
 impl CatalogFrames {
-    fn new(len: usize) -> Result<Self, &'static str> {
+    fn new(len: usize) -> Result<Self, CatalogError> {
         use ospab_os::mm::physical;
         let count = (len as u64).div_ceil(physical::FRAME_SIZE);
         // The extracted package files and the normal kernel/userspace still
         // need memory. The limit follows the available physical memory.
-        if count == 0 || count > physical::frames_free() / 2 {
-            return Err("expanded package archive would use too much physical memory");
+        if count == 0 {
+            return Err("invalid expanded archive size".into());
         }
-        let phys = physical::alloc_frames(count).ok_or("no contiguous memory for expanded package archive")?;
+        if count > physical::frames_free() / 2 {
+            return Err(CatalogError::Memory("expanded package archive would use too much physical memory"));
+        }
+        let phys = physical::alloc_frames(count)
+            .ok_or(CatalogError::Memory("no contiguous memory for expanded package archive"))?;
         Ok(Self { phys, count, len })
     }
 
@@ -580,29 +598,29 @@ struct CachedCatalog {
 
 // Both Live startup and the installer see the same boot modules. Cache one
 // validated decode (or its error) so the second reader never inflates it again.
-static COMPRESSED_CATALOG: spin::Once<Result<CachedCatalog, &'static str>> = spin::Once::new();
+static COMPRESSED_CATALOG: spin::Once<Result<CachedCatalog, CatalogError>> = spin::Once::new();
 
 fn archive_members<'a>(
     bytes: &'a [u8], legacy_names: &[String],
-) -> Result<Vec<pkgset::Member<'a>>, &'static str> {
+) -> Result<Vec<pkgset::Member<'a>>, CatalogError> {
     use ospab_os::userspace::tomato::TMT_HEADER_SIZE;
     let members = pkgset::parse(bytes, TMT_HEADER_SIZE, archived_tmt)?;
     if members.iter().any(|m| legacy_names.contains(&m.name)) {
-        return Err("name also present in a legacy module");
+        return Err("name also present in a legacy module".into());
     }
     Ok(members)
 }
 
 fn decompress_catalog(
     payload: &[u8], len: usize, legacy_names: &[String],
-) -> Result<CachedCatalog, &'static str> {
+) -> Result<CachedCatalog, CatalogError> {
     let mut frames = CatalogFrames::new(len)?;
     slog("[INSTALLER] inflating package archive to "); slog_dec(len as u64); slog(" bytes\r\n");
     pkgset::inflate_zlib(payload, frames.bytes_mut())?;
     let bytes = frames.bytes();
     let entries = archive_members(bytes, legacy_names)?;
     let mut members = Vec::new();
-    members.try_reserve_exact(entries.len()).map_err(|_| "not enough memory for catalog")?;
+    members.try_reserve_exact(entries.len()).map_err(|_| CatalogError::Memory("not enough memory for catalog"))?;
     for entry in entries {
         let offset = (entry.data.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)
             .ok_or("invalid package archive member offset")?;
@@ -618,11 +636,11 @@ fn decompress_catalog(
 
 fn append_archive(
     packages: &mut Vec<Pkg>, bytes: &'static [u8], legacy_names: &[String],
-) -> Result<usize, &'static str> {
+) -> Result<usize, CatalogError> {
     if let Some((len, payload)) = pkgset::compressed(bytes)? {
         let cached = COMPRESSED_CATALOG.call_once(|| decompress_catalog(payload, len, legacy_names));
         let cached = cached.as_ref().map_err(|&err| err)?;
-        packages.try_reserve(cached.members.len()).map_err(|_| "not enough memory for catalog")?;
+        packages.try_reserve(cached.members.len()).map_err(|_| CatalogError::Memory("not enough memory for catalog"))?;
         let bytes = cached.frames.bytes();
         for member in &cached.members {
             packages.push(Pkg { file: member.file.clone(), data: &bytes[member.range.clone()] });
@@ -632,7 +650,7 @@ fn append_archive(
 
     let members = archive_members(bytes, legacy_names)?;
     let count = members.len();
-    packages.try_reserve(count).map_err(|_| "not enough memory for catalog")?;
+    packages.try_reserve(count).map_err(|_| CatalogError::Memory("not enough memory for catalog"))?;
     for entry in members {
         packages.push(Pkg { file: format!("{}-{}.tmt", entry.name, entry.version), data: entry.data });
     }
@@ -641,7 +659,7 @@ fn append_archive(
 
 /// Accept the catalog boot module as well as legacy individual .tmt modules.
 /// A malformed catalog contributes no packages. Legacy media still work.
-fn get_packages() -> (Vec<Pkg>, usize) {
+fn get_packages() -> (Vec<Pkg>, Option<CatalogError>) {
     use ospab_os::arch::x86_64::boot;
     use ospab_os::userspace::tomato::tmt_parse_header;
     let mut v: Vec<Pkg> = Vec::new();
@@ -681,18 +699,18 @@ fn get_packages() -> (Vec<Pkg>, usize) {
         }
     }
     let result = match (archive_error, archive) {
-        (Some(error), _) => Err(error),
+        (Some(error), _) => Err(error.into()),
         (None, Some(bytes)) => append_archive(&mut v, bytes, &legacy_names),
-        (None, None) => return (v, 0),
+        (None, None) => return (v, None),
     };
     match result {
         Ok(count) => {
             slog("[INSTALLER] package archive: "); slog_dec(count as u64); slog(" packages\r\n");
-            (v, 0)
+            (v, None)
         }
         Err(error) => {
-            slog("[INSTALLER] package archive rejected: "); slog(error); slog("\r\n");
-            (v, 1)
+            slog("[INSTALLER] package archive rejected: "); slog(error.detail()); slog("\r\n");
+            (v, Some(error))
         }
     }
 }

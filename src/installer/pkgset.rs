@@ -11,6 +11,26 @@ const MAGIC: &[u8; 8] = b"AETPKG1\0";
 const ZLIB_MAGIC: &[u8; 8] = b"AETPKZ1\0";
 const HEADER: usize = MAGIC.len() + 4;
 
+#[derive(Clone, Copy)]
+pub(super) enum CatalogError {
+    Invalid(&'static str),
+    Memory(&'static str),
+}
+
+impl CatalogError {
+    pub(super) fn detail(self) -> &'static str {
+        match self {
+            Self::Invalid(detail) | Self::Memory(detail) => detail,
+        }
+    }
+}
+
+impl From<&'static str> for CatalogError {
+    fn from(detail: &'static str) -> Self {
+        Self::Invalid(detail)
+    }
+}
+
 pub(super) struct Member<'a> {
     pub data: &'a [u8],
     pub name: String,
@@ -70,19 +90,19 @@ pub(super) fn parse<'a>(
     bytes: &'a [u8],
     minimum: usize,
     mut validate_tmt: impl FnMut(&'a [u8]) -> Option<(String, String)>,
-) -> Result<Vec<Member<'a>>, &'static str> {
+) -> Result<Vec<Member<'a>>, CatalogError> {
     let body = bytes.strip_prefix(MAGIC).ok_or("bad archive magic")?;
     let (count, data) = read_u32(body).ok_or("missing archive count")?;
     let entry_min = minimum.max(1).checked_add(4).ok_or("invalid minimum member size")?;
     if count == 0 || count > bytes.len().saturating_sub(HEADER) / entry_min {
-        return Err("invalid archive count");
+        return Err("invalid archive count".into());
     }
     let mut rest = data;
     for _ in 0..count {
         (_, rest) = member(rest, minimum).ok_or("invalid archive member length")?;
     }
     if !rest.is_empty() {
-        return Err("trailing bytes in archive");
+        return Err("trailing bytes in archive".into());
     }
 
     let mut entries = Vec::new();
@@ -91,12 +111,12 @@ pub(super) fn parse<'a>(
         let (data, tail) = member(rest, minimum).ok_or("invalid archive member length")?;
         rest = tail;
         let (name, version) = validate_tmt(data).ok_or("invalid TMT in archive")?;
-        entries.try_reserve(1).map_err(|_| "not enough memory for archive catalog")?;
+        entries.try_reserve(1).map_err(|_| CatalogError::Memory("not enough memory for archive catalog"))?;
         entries.push(Member { data, name, version, order });
     }
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     if entries.windows(2).any(|p| p[0].name == p[1].name) {
-        return Err("duplicate package name");
+        return Err("duplicate package name".into());
     }
     entries.sort_unstable_by_key(|m| m.order);
     Ok(entries)
@@ -142,7 +162,7 @@ mod tests {
         let samples: Vec<_> = (0..20).rev().map(|n| format!("test-{n:02}@1")).collect();
         let inputs: Vec<_> = samples.iter().map(|v| v.as_bytes()).collect();
         let bytes = archive(&inputs);
-        let result = parse(&bytes, 8, fake_tmt).unwrap();
+        let result = parse(&bytes, 8, fake_tmt).map_err(CatalogError::detail).unwrap();
         assert_eq!(result.len(), 20);
         assert_eq!(result[0].name, "test-19");
         assert_eq!(result[19].name, "test-00");
@@ -169,9 +189,9 @@ mod tests {
     #[test]
     fn rejects_the_whole_archive_on_duplicate_or_invalid_members() {
         let dupe = archive(&[b"a@1", b"a@2"]);
-        assert_eq!(parse(&dupe, 1, fake_tmt).err(), Some("duplicate package name"));
+        assert!(matches!(parse(&dupe, 1, fake_tmt), Err(CatalogError::Invalid("duplicate package name"))));
         let bad = archive(&[b"a@1", b"not-a-package"]);
-        assert_eq!(parse(&bad, 1, fake_tmt).err(), Some("invalid TMT in archive"));
+        assert!(matches!(parse(&bad, 1, fake_tmt), Err(CatalogError::Invalid("invalid TMT in archive"))));
     }
 
     #[test]
@@ -194,7 +214,7 @@ mod tests {
         let mut out = alloc::vec![0; size];
         inflate_zlib(payload, &mut out).unwrap();
         assert_eq!(out, raw);
-        assert_eq!(parse(&out, 1, fake_tmt).unwrap().len(), 2);
+        assert_eq!(parse(&out, 1, fake_tmt).map_err(CatalogError::detail).unwrap().len(), 2);
     }
 
     #[test]

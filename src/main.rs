@@ -374,7 +374,10 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     // Packages on the boot medium (ISO): usable in the live system right away. The installer
     // entry leaves them to the installer, which copies them to the disk.
     if ospab_os::arch::x86_64::boot::cmdline_get("mode") != "installer" {
-        let (ok, bad) = installer::install_bundled_live();
+        let installer::LivePackages { installed: ok, failed: bad, archive_low_memory } = installer::install_bundled_live();
+        if archive_low_memory {
+            boot_log!(Status::Warn, "Package archive", "not loaded: insufficient available RAM");
+        }
         if bad > 0 {
             boot_log!(Status::Warn, "Packages", "{} from the boot medium installed, {} failed", ok, bad);
         } else if ok > 0 {
