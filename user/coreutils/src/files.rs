@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{abs, eprint, flush, put, puts, read_fd};
+use crate::{abs, eprint, flush, put, puts};
 
 /// Split options (`-la`) from operands. `--` ends options.
 pub fn opts(a: &[String]) -> (Vec<char>, Vec<String>) {
@@ -460,35 +460,80 @@ pub fn stat(a: &[String]) -> i32 {
     st
 }
 
+struct TeeOutput<'a> {
+    name: &'a str,
+    fd: u64,
+    failed: bool,
+}
+
+impl TeeOutput<'_> {
+    fn write(&mut self, mut bytes: &[u8]) -> bool {
+        while !self.failed && !bytes.is_empty() {
+            let n = liboos::write(self.fd, bytes);
+            if n <= 0 || n as usize > bytes.len() {
+                eprint(&format!("tee: {:?}: write failed\n", self.name));
+                self.failed = true;
+            } else {
+                bytes = &bytes[n as usize..];
+            }
+        }
+        !self.failed
+    }
+}
+
+/// Copy stdin to stdout and the named files, retaining failures from any stream.
 pub fn tee(a: &[String]) -> i32 {
-    let (flags, files) = opts(a);
-    let append = flags.contains(&'a');
-    let mut fds: Vec<u64> = Vec::new();
-    for f in &files {
-        let fd = liboos::open(&abs(f), liboos::O_WRITE | if append { liboos::O_APPEND } else { 0 });
+    let (flags, files) = match mutation_opts("tee", a, "a") {
+        Ok(parsed) => parsed,
+        Err(status) => return status,
+    };
+    let mode = liboos::O_WRITE | if flags.contains(&'a') { liboos::O_APPEND } else { 0 };
+    let mut outputs = alloc::vec![TeeOutput { name: "standard output", fd: 1, failed: false }];
+    let mut status = 0;
+    for name in &files {
+        let path = abs(name);
+        // A directory can open in append mode but cannot be a tee destination, even at EOF.
+        if liboos::fs::stat(&path).is_some_and(|s| s.is_dir) {
+            eprint(&format!("tee: {name:?}: Is a directory\n"));
+            status = 1;
+            continue;
+        }
+        let fd = liboos::open(&path, mode);
         if fd < 0 {
-            eprint(&format!("tee: {}: cannot open\n", f));
+            eprint(&format!("tee: {name:?}: cannot open\n"));
+            status = 1;
         } else {
-            fds.push(fd as u64);
+            outputs.push(TeeOutput { name, fd: fd as u64, failed: false });
         }
     }
+
     let mut buf = alloc::vec![0u8; 4096];
     loop {
         let n = liboos::read(0, &mut buf);
-        if n <= 0 {
+        if n == 0 {
             break;
         }
-        put(&buf[..n as usize]);
-        crate::flush();
-        for &fd in &fds {
-            liboos::write(fd, &buf[..n as usize]);
+        if n < 0 || n as usize > buf.len() {
+            eprint("tee: standard input: read failed\n");
+            status = 1;
+            break;
+        }
+        let chunk = &buf[..n as usize];
+        // Do not use the coreutils stdout buffer: it exits immediately on a closed pipe.
+        for output in &mut outputs {
+            if !output.write(chunk) {
+                status = 1;
+            }
         }
     }
-    for fd in fds {
-        liboos::close(fd);
+    // Close only descriptors opened by tee, not the inherited stdout.
+    for output in outputs.into_iter().skip(1) {
+        if liboos::close(output.fd) < 0 {
+            eprint(&format!("tee: {:?}: close failed\n", output.name));
+            status = 1;
+        }
     }
-    let _ = read_fd;
-    0
+    status
 }
 
 #[cfg(test)]

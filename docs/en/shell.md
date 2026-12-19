@@ -63,6 +63,10 @@ arrives when the command has finished.
 `ls -1` prints one entry per line even on a terminal. `ls -l` shows a directory marker,
 size in bytes and name. The file interface does not supply permission bits.
 
+`tee [-a] [--] [FILE ...]` copies stdin to stdout and the named files. `-a` appends.
+An output failure goes to stderr and changes the exit status to 1 without stopping
+copies to the remaining outputs.
+
 `netstat -i` (or `--interfaces`) reads `/proc/net/dev` directly in ring 3. It shows the
 driver, link state and stack packet and byte counters. It does not show IP addresses, ARP
 or the gateway; plain `netstat` still gives that full view. See `netstat --help`.
