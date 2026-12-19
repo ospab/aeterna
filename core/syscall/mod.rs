@@ -1091,8 +1091,9 @@ pub fn sys_get_tasks(out: &mut [TaskInfo]) -> usize {
 // ─── sys_mmap (SyscallNumber::Mmap = 40) ────────────────────────────────────
 //
 // ABI: RDI=addr_hint (ignored), RSI=size, RDX=flags (ignored for now)
-// Allocates zeroed pages and maps them read/write into the calling task's
-// address space. Returns the user virtual address, or a negative SyscallError.
+// Allocates zeroed read/write data pages in the calling task's address space.
+// Pages are non-executable when the CPU supports NX. Returns the user virtual
+// address, or a negative SyscallError.
 // Only ring-3 tasks with their own address space may call it.
 
 /// Largest single mmap request (64 MiB).
@@ -1113,11 +1114,12 @@ fn syscall_mmap(_addr_hint: u64, size: u64, _flags: u64) -> i64 {
         None => return SyscallError::OutOfMemory as i64,
     };
 
+    let flags = vmm::FLAG_USER | vmm::FLAG_WRITABLE | vmm::FLAG_OWNED | vmm::nx_flag();
     for i in 0..pages {
         let va = base + i * physical::FRAME_SIZE;
         let ok = match physical::alloc_frame() {
             Some(phys) => {
-                if vmm::map_page(cr3, va, phys, vmm::FLAG_USER | vmm::FLAG_WRITABLE | vmm::FLAG_OWNED) {
+                if vmm::map_page(cr3, va, phys, flags) {
                     true
                 } else {
                     physical::free_frame(phys);
