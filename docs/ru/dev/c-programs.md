@@ -125,7 +125,7 @@ dest = "/usr/bin/c-hello"
 |---|---|
 | stdio | семейство `printf` с float и `long double`, `scanf`, `fopen`/`fread`/`fwrite`/`fseek`/`ftell`, `fgets`, буферизация; stdout построчный |
 | Файлы | флаги `open`: `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`, `O_APPEND`, `O_EXCL`, `O_DIRECTORY`; `lseek`, `pread`, `pwrite`, `stat`, `fstat`, `access`, `unlink`, `rename`, `mkdir`, `rmdir`, `truncate`, `ftruncate`, `posix_fallocate`, `utimensat`, `futimens`, `utimes` |
-| Каталоги | `opendir`, `readdir`, `rewinddir`, `closedir`, `scandir`; одновременно не более 8, имена в списке не более 16 КиБ |
+| Каталоги | `opendir`, `readdir`, `rewinddir`, `closedir`, `scandir`; до 8 дескрипторов каталогов вместе с дублями, имена в списке не более 16 КиБ |
 | Рабочий каталог | `getcwd`, `chdir`. Хранится внутри программы (см. ниже) |
 | Память | `malloc`, `calloc`, `realloc`, `free`, `posix_memalign`, `mmap` (анонимная; отображение файла — частная копия), `munmap` |
 | Строки, ctype, `qsort`, `bsearch`, `strtol`, `strtod`, `regex`, `iconv`, locale | полностью, из musl (только локаль C/UTF-8) |
@@ -165,6 +165,10 @@ dest = "/usr/bin/c-hello"
 
 Отличия от Unix, которые заметят программы:
 
+- `fcntl(F_DUPFD)` и `fcntl(F_DUPFD_CLOEXEC)` дублируют дескриптор каталога внутри процесса.
+  У дескрипторов общая позиция чтения списка, но у каждого свой флаг `FD_CLOEXEC`, и закрывать
+  их можно по отдельности. Дескрипторы каталогов не передаются через `posix_spawn`.
+  Файловое упражнение `c-ls` проверяет общую позицию, флаги и закрытие оригинала.
 - У ядра нет рабочего каталога. Программа стартует в `/` и ведёт свой; каталог оболочки не
   передаётся. Относительные пути склеиваются с ним внутри библиотеки. `chdir` действует только на
   эту программу.

@@ -97,48 +97,85 @@ int __oos_kstat(const char *abs, unsigned long long *size)
 
 /* ---- directory descriptors ---- */
 
-static struct {
-	int used, loaded, step;
+struct dir_state {
+	unsigned int refs;
+	int loaded, step;
 	long len, pos, ino;
 	char path[OOS_PATH_MAX];
 	char buf[DIRBUF];
-} dirs[OOS_MAX_DIRS];
+};
+
+/* A duplicate shares its open directory and enumeration state, not its FD flags.
+ * Both tables are local to the single-threaded process, like the working directory. */
+static struct dir_state dirs[OOS_MAX_DIRS];
+static struct {
+	struct dir_state *state;
+	int flags;
+} dirfds[OOS_MAX_DIRS];
 
 int __oos_is_dirfd(long fd)
 {
 	return fd >= OOS_DIRFD_BASE && fd < OOS_DIRFD_BASE + OOS_MAX_DIRS;
 }
 
-static int dir_open(const char *abs)
+static struct dir_state *dir_state_for(int fd)
 {
+	return __oos_is_dirfd(fd) ? dirfds[fd - OOS_DIRFD_BASE].state : 0;
+}
+
+static int dir_slot(int min)
+{
+	if (min < 0 || min >= OOS_DIRFD_BASE + OOS_MAX_DIRS) return -EINVAL;
+	for (int i = min > OOS_DIRFD_BASE ? min - OOS_DIRFD_BASE : 0; i < OOS_MAX_DIRS; i++)
+		if (!dirfds[i].state) return i;
+	return -EMFILE;
+}
+
+static int dir_open(const char *abs, int flags)
+{
+	int slot = dir_slot(0);
+	if (slot < 0) return slot;
 	for (int i = 0; i < OOS_MAX_DIRS; i++) {
-		if (!dirs[i].used) {
-			dirs[i].used = 1;
+		if (!dirs[i].refs) {
+			dirs[i].refs = 1;
 			dirs[i].loaded = 0;
 			dirs[i].len = dirs[i].pos = 0;
 			dirs[i].step = 0;
 			dirs[i].ino = 1;
 			strcpy(dirs[i].path, abs);
-			return OOS_DIRFD_BASE + i;
+			dirfds[slot].state = &dirs[i];
+			dirfds[slot].flags = flags & O_CLOEXEC ? FD_CLOEXEC : 0;
+			return OOS_DIRFD_BASE + slot;
 		}
 	}
 	return -EMFILE;
 }
 
+static int dir_dup(struct dir_state *state, int min, int flags)
+{
+	int slot = dir_slot(min);
+	if (slot < 0) return slot;
+	state->refs++;
+	dirfds[slot].state = state;
+	dirfds[slot].flags = flags;
+	return OOS_DIRFD_BASE + slot;
+}
+
 int __oos_dir_rewind(int fd)
 {
-	int i = fd - OOS_DIRFD_BASE;
-	dirs[i].loaded = 0; dirs[i].pos = 0; dirs[i].step = 0; dirs[i].ino = 1;
+	struct dir_state *state = dir_state_for(fd);
+	if (!state) { errno = EBADF; return -1; }
+	state->loaded = 0; state->pos = 0; state->step = 0; state->ino = 1;
 	return 0;
 }
 
-static long dir_emit(int idx, char *out, size_t cap, const char *name, size_t nlen, int is_dir)
+static long dir_emit(struct dir_state *state, char *out, size_t cap, const char *name, size_t nlen, int is_dir)
 {
 	size_t rec = (19 + nlen + 1 + 7) & ~(size_t)7;
 	if (rec > cap) return 0;
 	struct dirent *e = (void *)out;
-	e->d_ino = ++dirs[idx].ino;
-	e->d_off = dirs[idx].ino;
+	e->d_ino = ++state->ino;
+	e->d_off = state->ino;
 	e->d_reclen = rec;
 	e->d_type = is_dir ? DT_DIR : DT_REG;
 	memcpy(e->d_name, name, nlen);
@@ -149,39 +186,39 @@ static long dir_emit(int idx, char *out, size_t cap, const char *name, size_t nl
 long __oos_getdents(int fd, void *vout, size_t cap)
 {
 	char *out = vout;
-	int idx = fd - OOS_DIRFD_BASE;
+	struct dir_state *state = dir_state_for(fd);
 	long total = 0;
-	if (!__oos_is_dirfd(fd) || !dirs[idx].used) return -EBADF;
-	if (!dirs[idx].loaded) {
-		long r = oos_syscall4(OOS_SYS_FS_READDIR, (long)dirs[idx].path, strlen(dirs[idx].path),
-		                      (long)dirs[idx].buf, DIRBUF);
+	if (!state) return -EBADF;
+	if (!state->loaded) {
+		long r = oos_syscall4(OOS_SYS_FS_READDIR, (long)state->path, strlen(state->path),
+		                      (long)state->buf, DIRBUF);
 		if (r < 0) return -ENOENT;
-		dirs[idx].len = r;
-		dirs[idx].loaded = 1;
+		state->len = r;
+		state->loaded = 1;
 	}
-	while (dirs[idx].step < 2) {
-		const char *nm = dirs[idx].step == 0 ? "." : "..";
-		long r = dir_emit(idx, out + total, cap - total, nm, dirs[idx].step + 1, 1);
+	while (state->step < 2) {
+		const char *nm = state->step == 0 ? "." : "..";
+		long r = dir_emit(state, out + total, cap - total, nm, state->step + 1, 1);
 		if (!r) return total ? total : -EINVAL;
 		total += r;
-		dirs[idx].step++;
+		state->step++;
 	}
-	while (dirs[idx].pos < dirs[idx].len) {
-		char *line = dirs[idx].buf + dirs[idx].pos;
-		long e = dirs[idx].pos;
-		while (e < dirs[idx].len && dirs[idx].buf[e] != '\n') e++;
-		size_t nlen = dirs[idx].buf + e - line;
+	while (state->pos < state->len) {
+		char *line = state->buf + state->pos;
+		long e = state->pos;
+		while (e < state->len && state->buf[e] != '\n') e++;
+		size_t nlen = state->buf + e - line;
 		int isdir = 0;
 		if (nlen && line[nlen - 1] == '/') { isdir = 1; nlen--; }
 		if (nlen == 0 || (nlen == 1 && line[0] == '.') || (nlen == 2 && line[0] == '.' && line[1] == '.')) {
-			dirs[idx].pos = e + 1;
+			state->pos = e + 1;
 			continue;
 		}
 		if (nlen > 255) nlen = 255;
-		long r = dir_emit(idx, out + total, cap - total, line, nlen, isdir);
+		long r = dir_emit(state, out + total, cap - total, line, nlen, isdir);
 		if (!r) return total ? total : -EINVAL;
 		total += r;
-		dirs[idx].pos = e + 1;
+		state->pos = e + 1;
 	}
 	return total;
 }
@@ -192,12 +229,12 @@ static long at_resolve(int fd, const char *path, char *abs)
 	if (!path) return -EFAULT;
 	if (fd == AT_FDCWD || path[0] == '/') return __oos_resolve(path, abs);
 	if (!__oos_is_dirfd(fd)) return -ENOTDIR;
-	int i = fd - OOS_DIRFD_BASE;
-	if (!dirs[i].used) return -EBADF;
+	struct dir_state *state = dir_state_for(fd);
+	if (!state) return -EBADF;
 	char tmp[2 * OOS_PATH_MAX];
-	size_t l = strlen(dirs[i].path), m = strlen(path);
+	size_t l = strlen(state->path), m = strlen(path);
 	if (l + m + 2 > sizeof tmp) return -ENAMETOOLONG;
-	memcpy(tmp, dirs[i].path, l);
+	memcpy(tmp, state->path, l);
 	tmp[l] = '/';
 	memcpy(tmp + l + 1, path, m + 1);
 	return __oos_resolve(tmp, abs);
@@ -219,7 +256,7 @@ static long do_open(int dirfd, const char *path, int flags)
 	if (kind != 0 && creat && (flags & O_EXCL)) return -EEXIST;
 	if (kind == K_STAT_DIR) {
 		if (acc != O_RDONLY) return -EISDIR;
-		return dir_open(abs);
+		return dir_open(abs, flags);
 	}
 	if (flags & O_DIRECTORY) return -ENOTDIR;
 
@@ -266,8 +303,11 @@ int close(int fd)
 {
 	if (__oos_is_dirfd(fd)) {
 		int i = fd - OOS_DIRFD_BASE;
-		if (!dirs[i].used) { errno = EBADF; return -1; }
-		dirs[i].used = 0;
+		struct dir_state *state = dirfds[i].state;
+		if (!state) { errno = EBADF; return -1; }
+		dirfds[i].state = 0;
+		dirfds[i].flags = 0;
+		state->refs--;
 		return 0;
 	}
 	return oos_ret(oos_syscall1(OOS_SYS_CLOSE, fd), EBADF) < 0 ? -1 : 0;
@@ -275,14 +315,14 @@ int close(int fd)
 
 ssize_t read(int fd, void *buf, size_t n)
 {
-	if (__oos_is_dirfd(fd)) { errno = EISDIR; return -1; }
+	if (__oos_is_dirfd(fd)) { errno = dir_state_for(fd) ? EISDIR : EBADF; return -1; }
 	if (n == 0) return 0;
 	return oos_ret(oos_syscall3(OOS_SYS_READ, fd, (long)buf, n), EBADF);
 }
 
 ssize_t write(int fd, const void *buf, size_t n)
 {
-	if (__oos_is_dirfd(fd)) { errno = EISDIR; return -1; }
+	if (__oos_is_dirfd(fd)) { errno = dir_state_for(fd) ? EISDIR : EBADF; return -1; }
 	if (n == 0) return 0;
 	return oos_ret(oos_syscall3(OOS_SYS_WRITE, fd, (long)buf, n), EBADF);
 }
@@ -407,9 +447,9 @@ static int is_terminal(long kind)
 int __fstat(int fd, struct stat *st)
 {
 	if (__oos_is_dirfd(fd)) {
-		int i = fd - OOS_DIRFD_BASE;
-		if (!dirs[i].used) { errno = EBADF; return -1; }
-		return info(dirs[i].path, strlen(dirs[i].path), st);
+		struct dir_state *state = dir_state_for(fd);
+		if (!state) { errno = EBADF; return -1; }
+		return info(state->path, strlen(state->path), st);
 	}
 	long kind = __oos_fdkind(fd);
 	if (kind < 0) { errno = EBADF; return -1; }
@@ -609,7 +649,7 @@ mode_t umask(mode_t m) { return 022; }
  * descriptors (kept by this library) count as files. */
 long __oos_fdkind(int fd)
 {
-	if (__oos_is_dirfd(fd)) return OOS_KIND_FILE;
+	if (__oos_is_dirfd(fd)) return dir_state_for(fd) ? OOS_KIND_FILE : -1;
 	long r = oos_syscall3(OOS_SYS_FCNTL, fd, OOS_F_KIND, 0);
 	return r < 0 ? -1 : r;
 }
@@ -680,31 +720,39 @@ int ioctl(int fd, int req, ...)
 	return -1;
 }
 
-/* The kernel has the descriptor table (docs/en/syscall-abi.md): duplicates, close-on-exec and
- * the non-blocking flag are real. Directory descriptors are the library's own and only
- * accept the flag calls. */
+/* The kernel manages ordinary descriptors. Directory descriptors and their duplicate slots
+ * stay in libc and do not enter the kernel's spawn descriptor map. */
 int fcntl(int fd, int cmd, ...)
 {
-	va_list ap;
-	long arg;
-	va_start(ap, cmd);
-	arg = va_arg(ap, long);
-	va_end(ap);
+	int arg = 0;
 	switch (cmd) {
 	case F_DUPFD:
 	case F_DUPFD_CLOEXEC:
-	case F_GETFD:
 	case F_SETFD:
-	case F_GETFL:
-	case F_SETFL:
-		if (__oos_is_dirfd(fd)) {
-			if (cmd == F_GETFL) return O_RDONLY | O_DIRECTORY;
-			if (cmd == F_GETFD || cmd == F_SETFL || cmd == F_SETFD) return 0;
-			errno = EINVAL;
-			return -1;
-		}
-		return oos_ret(oos_syscall3(OOS_SYS_FCNTL, fd, cmd, arg), EINVAL);
+	case F_SETFL: {
+		va_list ap;
+		va_start(ap, cmd);
+		arg = va_arg(ap, int);
+		va_end(ap);
+		break;
 	}
-	errno = EINVAL;
-	return -1;
+	case F_GETFD:
+	case F_GETFL:
+		break;
+	default:
+		errno = EINVAL;
+		return -1;
+	}
+	if (__oos_is_dirfd(fd)) {
+		int i = fd - OOS_DIRFD_BASE;
+		struct dir_state *state = dirfds[i].state;
+		if (!state) { errno = EBADF; return -1; }
+		if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)
+			return ret(dir_dup(state, arg, cmd == F_DUPFD_CLOEXEC ? FD_CLOEXEC : 0));
+		if (cmd == F_GETFD) return dirfds[i].flags;
+		if (cmd == F_SETFD) dirfds[i].flags = arg & FD_CLOEXEC;
+		if (cmd == F_GETFL) return O_RDONLY | O_DIRECTORY;
+		return 0;
+	}
+	return oos_ret(oos_syscall3(OOS_SYS_FCNTL, fd, cmd, arg), EINVAL);
 }

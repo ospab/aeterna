@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* ls with opendir/readdir/stat, then a small mkdir/write/rename/unlink/chdir exercise. */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <stddef.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -46,6 +49,42 @@ static int list(const char *path)
     }
     printf("%d entries in %s\n", n, path);
     return failed;
+}
+
+static int dirfd_exercise(const char *file)
+{
+    int original = -1, duplicate = -1, relative = -1, rc = 1;
+    struct dirent entry;
+    const size_t one = (offsetof(struct dirent, d_name) + 3 + 7) & ~(size_t)7;
+    char tail[5];
+
+    original = open(".", O_RDONLY | O_DIRECTORY);
+    if (original < 0 || fcntl(original, F_GETFD) != 0) goto cleanup;
+    duplicate = fcntl(original, F_DUPFD_CLOEXEC, 0);
+    if (duplicate < 0 || duplicate == original ||
+        fcntl(duplicate, F_GETFD) != FD_CLOEXEC || fcntl(original, F_GETFD) != 0) goto cleanup;
+    if (getdents(original, &entry, one) != (int)one || strcmp(entry.d_name, ".") ||
+        getdents(duplicate, &entry, one) != (int)one || strcmp(entry.d_name, "..")) goto cleanup;
+    if (lseek(duplicate, 0, SEEK_SET) != 0 ||
+        getdents(original, &entry, one) != (int)one || strcmp(entry.d_name, ".")) goto cleanup;
+
+    int closed = close(original);
+    original = -1;
+    if (closed != 0) goto cleanup;
+    relative = openat(duplicate, file, O_RDONLY);
+    if (relative < 0 || lseek(relative, -5, SEEK_END) != 24 ||
+        read(relative, tail, sizeof tail) != (ssize_t)sizeof tail || memcmp(tail, "hree\n", sizeof tail)) {
+        goto cleanup;
+    }
+    rc = 0;
+
+cleanup:
+    if (relative >= 0 && close(relative)) rc = 1;
+    if (duplicate >= 0 && close(duplicate)) rc = 1;
+    if (original >= 0 && close(original)) rc = 1;
+    if (rc) fprintf(stderr, "c-ls: directory descriptor exercise failed\n");
+    else puts("directory descriptor exercise passed");
+    return rc;
 }
 
 int main(int argc, char **argv)
@@ -92,6 +131,7 @@ int main(int argc, char **argv)
     }
     if (fclose(f)) { perror("close b.txt"); rc = 1; }
     if (list(".")) rc = 1;
+    if (!rc && dirfd_exercise("b.txt")) rc = 1;
 
 cleanup:
     if (unlink("a.txt") && errno != ENOENT) { perror("unlink a.txt"); rc = 1; }

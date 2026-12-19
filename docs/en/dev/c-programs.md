@@ -123,7 +123,7 @@ The exit status of `main` is the exit status of the process.
 |---|---|
 | stdio | `printf` family with floats and `long double`, `scanf`, `fopen`/`fread`/`fwrite`/`fseek`/`ftell`, `fgets`, buffering; stdout is line buffered |
 | Files | `open` flags `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`, `O_APPEND`, `O_EXCL`, `O_DIRECTORY`; `lseek`, `pread`, `pwrite`, `stat`, `fstat`, `access`, `unlink`, `rename`, `mkdir`, `rmdir`, `truncate`, `ftruncate`, `posix_fallocate`, `utimensat`, `futimens`, `utimes` |
-| Directories | `opendir`, `readdir`, `rewinddir`, `closedir`, `scandir`; at most 8 open at once, names of up to 16 KiB per listing |
+| Directories | `opendir`, `readdir`, `rewinddir`, `closedir`, `scandir`; up to 8 directory descriptors including duplicates, names of up to 16 KiB per listing |
 | Working directory | `getcwd`, `chdir`. It is kept inside the program (see below) |
 | Memory | `malloc`, `calloc`, `realloc`, `free`, `posix_memalign`, `mmap` (anonymous; a file mapping is a private copy), `munmap` |
 | Strings, ctype, `qsort`, `bsearch`, `strtol`, `strtod`, `regex`, `iconv`, locale | complete, from musl (only the C/UTF-8 locale) |
@@ -161,6 +161,10 @@ These return -1 with `errno` = `ENOSYS` (or do nothing, where noted):
 
 Differences from Unix that programs notice:
 
+- `fcntl(F_DUPFD)` and `fcntl(F_DUPFD_CLOEXEC)` duplicate a directory descriptor within the
+  process. The descriptors share the listing position, but each has its own `FD_CLOEXEC` flag
+  and can be closed separately. Directory descriptors do not pass through `posix_spawn`.
+  The `c-ls` file exercise checks the shared position, flags and closing the original.
 - The kernel has no working directory. A program starts in `/` and keeps its own; the shell's
   directory is not passed. Relative paths are joined with it inside the library. `chdir` affects
   only that program.
