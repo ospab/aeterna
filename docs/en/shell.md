@@ -154,6 +154,21 @@ A command that is not built in is looked up as a path or in `$PATH` (default `/b
 ELF files start as ring-3 processes: their output goes to the screen or into a pipe, `$?` holds
 the exit code, and Ctrl+C asks the kernel to stop them. See [Packages](packages.md).
 
+### Optional terminal welcome
+
+Install `live-welcome` with Tomato and run `live-welcome`. It prints the actual running
+kernel version, uptime, and project links. The system does not record previous logins.
+It is not in the default image and does not change accounts or prompts.
+
+For startup in interactive ring 3 `sh`, add this line to the existing `/etc/shrc`:
+
+```sh
+[ -f /usr/bin/live-welcome ] && /usr/bin/live-welcome
+```
+
+The file is not changed by the package. Remove the line to turn the welcome off. In `live@ospab`,
+the part on the right is the hostname. To hide it in `sh`, set `PS1='\u:\w$ '` in `/etc/shrc`.
+
 ## Keys
 
 | Key | Action |
