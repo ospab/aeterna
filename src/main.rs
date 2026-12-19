@@ -105,7 +105,11 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
         serial_line!("[DEBUG] verbose boot log on screen and serial, cmdline: {}",
             ospab_os::arch::x86_64::boot::kernel_cmdline());
     }
-    if ospab_os::arch::x86_64::boot::cmdline_get("persist") == "ro" {
+    let boot_mode = ospab_os::arch::x86_64::boot::cmdline_get("mode");
+    if boot_mode == "installer" {
+        ospab_os::fs::disk_sync::set_read_only(true);
+        boot_log!(Status::Info, "Persistence", "disabled in installer mode");
+    } else if ospab_os::arch::x86_64::boot::cmdline_get("persist") == "ro" {
         ospab_os::fs::disk_sync::set_read_only(true);
         boot_log!(Status::Info, "Persistence", "read-only (persist=ro): nothing is written to disk");
     }
@@ -259,19 +263,21 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
             }
         }
 
-        // Persistent writable layer: AeternaFS v2 on the AETERNA partition (vfs/persist.rs
-        // mounts it, migrates the old RAM snapshot, or formats a new volume).
-        boot_step("Persistence");
-        let report = ospab_os::fs::persist::init(upper_switch, upper_ramfs);
-        let status = match report.level {
-            ospab_os::fs::persist::Level::Ok => Status::Ok,
-            ospab_os::fs::persist::Level::Info => Status::Info,
-            ospab_os::fs::persist::Level::Warn => Status::Warn,
-        };
-        boot_log!(status, "Persistence", "{}", report.text);
-        if ospab_os::fs::persist::is_active() {
-            klog::boot("Filesystem mounted from disk");
-            ospab_os::fs::persist::start_committer();
+        // The installer enumerates disks but leaves their contents alone until confirmation.
+        // Normal boot may mount, migrate, or format the persistent AeternaFS writable layer.
+        if boot_mode != "installer" {
+            boot_step("Persistence");
+            let report = ospab_os::fs::persist::init(upper_switch, upper_ramfs);
+            let status = match report.level {
+                ospab_os::fs::persist::Level::Ok => Status::Ok,
+                ospab_os::fs::persist::Level::Info => Status::Info,
+                ospab_os::fs::persist::Level::Warn => Status::Warn,
+            };
+            boot_log!(status, "Persistence", "{}", report.text);
+            if ospab_os::fs::persist::is_active() {
+                klog::boot("Filesystem mounted from disk");
+                ospab_os::fs::persist::start_committer();
+            }
         }
     } else {
         boot_log!(Status::Absent, "Storage", "no ATA/AHCI/NVMe/virtio disks");
@@ -373,7 +379,7 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     // ══════════════════════════════════════════════
     // Packages on the boot medium (ISO): usable in the live system right away. The installer
     // entry leaves them to the installer, which copies them to the disk.
-    if ospab_os::arch::x86_64::boot::cmdline_get("mode") != "installer" {
+    if boot_mode != "installer" {
         let installer::LivePackages { installed: ok, failed: bad, archive_low_memory } = installer::install_bundled_live();
         if archive_low_memory {
             boot_log!(Status::Warn, "Package archive", "not loaded: insufficient available RAM");
@@ -392,7 +398,6 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     // ══════════════════════════════════════════════
     // Phase 5: Installer or console (cmdline `mode=`)
     // ══════════════════════════════════════════════
-    let boot_mode = ospab_os::arch::x86_64::boot::cmdline_get("mode");
     serial_line!("[BOOT] mode={}", boot_mode);
     let mut ring3_console = false;
     let mut seed_pid: Option<u32> = None;

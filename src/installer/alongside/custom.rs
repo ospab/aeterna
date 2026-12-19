@@ -1063,16 +1063,23 @@ fn execute(d: &VDisk, g: &Gpt, mut plan: CPlan, ed: &Edit, cfg: &Config, img: &I
     S_TOTAL.store(0, Ordering::Relaxed);
     draw_overall(0);
     let mut w = Writer { disk: d.index, allowed: &plan.allowed, total: plan.total_sectors, done: 0, last_pm: u64::MAX, errors: 0 };
-    macro_rules! die { ($i:expr, $msg:expr) => {{ install_failed($i, $msg); return; }} }
+    macro_rules! die { ($i:expr, $msg:expr) => {{ install_failed($i, $msg, DiskState::WritesAttempted); return; }} }
 
+    let (mut store_img, pk_done) = match provision::prepare_store(cfg, img, &mut plan.tree, "[CUSTOM]") {
+        Ok(store) => store,
+        Err(why) => { install_failed(3, &why, DiskState::NoWrites); return; }
+    };
     // 0 — the disk must still look as it did in the editor
     step_begin(0, 0);
     if ed.fresh {
-        match probe_table(d) { Tbl::Blank(_) => {} _ => die!(0, "the disk changed since the review; nothing was written") }
+        match probe_table(d) {
+            Tbl::Blank(_) => {}
+            _ => { install_failed(0, "The disk changed since review.", DiskState::NoWrites); return; }
+        }
     } else {
         match parse_gpt(d) {
             Ok(g2) if g2.entries == g.entries && g2.hdr == g.hdr && g2.bak_hdr == g.bak_hdr => {}
-            _ => die!(0, "the partition table changed since the review; nothing was written"),
+            _ => { install_failed(0, "The partition table changed since review.", DiskState::NoWrites); return; }
         }
     }
     step_end(0, St::Ok, "unchanged since review");
@@ -1124,15 +1131,10 @@ fn execute(d: &VDisk, g: &Gpt, mut plan: CPlan, ed: &Edit, cfg: &Config, img: &I
     let aet_start = plan.aet.start;
     if !w.write(aet_start, &plan.identity) { die!(3, "cannot write the identity record"); }
     if !w.write(plan.wipe.0, &[0u8; 8 * 512]) { die!(3, "cannot clear the volume area"); }
-    ospab_os::fs::disk_sync::set_read_only(true);
-    let (pk_done, pk_bad) = provision::add_packages(cfg, img, &mut plan.tree);
-    for p in &pk_bad { slog("[CUSTOM] package problem: "); slog(p); slog("\r\n"); }
-    let mut store_img = provision::serialize(&plan.tree);
-    if store_img.len() > provision::MAX_STORE_BYTES { die!(3, "the packages do not fit into the 8 MiB saved layer"); }
     let store_lba = aet_start + provision::STORE_OFFSET;
     if !provision::write_store(store_lba, &store_img, &mut |l, dd| w.write(l, dd)) { die!(3, "cannot write the saved layer"); }
     disk_flush(d.index);
-    step_end(3, St::Ok, &format!("identity + {} files, {} package(s)", plan.tree.len(), pk_done.len()));
+    step_end(3, St::Ok, &format!("identity + {} files, {} package(s)", plan.tree.len(), pk_done));
 
     // 4 — BIOS stage 2
     step_begin(4, 0);

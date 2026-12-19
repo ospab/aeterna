@@ -16,7 +16,7 @@ works on both. For **Mode 4** the firmware modes depend on the layout you make
 ## Options
 
 Modes 1 and 2 show six option pages between Disk and Confirm. Enter edits or continues, the arrow
-keys change a value, Esc goes back. Nothing is written until the summary page is confirmed.
+keys change a value, Esc goes back. The installer writes nothing to disk until the summary page is confirmed.
 
 1. **Account.** Host name, user name, password (optional, asked twice) and automatic login.
    The account is an administrator; there is no root user. The password is stored as a hash in
@@ -29,8 +29,14 @@ keys change a value, Esc goes back. Nothing is written until the summary page is
 4. **Boot.** Default menu entry, menu timeout and screen resolution. They are written to `ospab.cfg`.
 5. **Network.** DHCP or a static address, mask, gateway and DNS server, and whether the clock is set
    over NTP.
-6. **Packages.** Packages found on the installation medium (`/packages/*.tmt`) that are installed
-   into the new system without a network.
+6. **Packages.** Packages found on the installation medium that are installed
+   into the new system without a network. To select packages, boot **ospab.os Installer** with
+   the system in RAM and no disk volumes mounted. From the Live shell, leave the list empty or
+   reboot into Installer. The selected `.tmt` files may total at most 6 MiB.
+   This is a selection budget, not the size of the data partition. The legacy saved layer holds
+   at most 8 MiB of serialized account settings, package files and filesystem metadata. The
+   installer checks the initial saved layer before writing to the target or its EFI partition.
+   A larger data partition does not raise either limit. The limits do not restrict the Live catalog.
 
 The summary page lists the disk layout, the files written to the ESP, the account, the options and
 the files of the saved layer. The installer also writes `/var/log/install.log`.

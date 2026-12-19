@@ -40,8 +40,10 @@ mod cyr;
 mod lang;
 mod opts;
 mod pkgset;
+mod preflight;
 mod provision;
 use lang::tr;
+use preflight::DiskState;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -1272,22 +1274,18 @@ fn step_end(i: usize, st: St, detail: &str) {
 }
 
 /// Red failure box + wait; the caller returns to the shell afterwards.
-fn install_failed(i: usize, why: &str) {
+fn install_failed(i: usize, why: &str, disk_state: DiskState) {
     step_end(i, St::Fail, why);
+    slog("[INSTALLER] "); slog(why); slog("\r\n");
+    slog("[INSTALLER] "); slog(disk_state.notice()); slog("\r\n");
     footer(&[("Enter", "Return to shell")], "");
+    clear_panel_row(R_SUB);
+    t(2, R_SUB, "Stopped after an error.", FG_WARN);
     let r = R_CHECKS;
     draw_box(r, 6, FG_ERR, ERR_BG, "Installation failed");
     Pen::at(3, r + 1).on(ERR_BG).put(&format!("{} {} {} {}: ", tr("Step"), i + 1, tr("of"), labels().len()), FG_DIM).put(why, FG_ERR);
-    if is_custom() {
-        Pen::at(3, r + 2).on(ERR_BG).put("The partition table is written last; other partitions were not modified.", FG);
-        Pen::at(3, r + 3).on(ERR_BG).put("Check the install log on the serial console and run the installer again.", FG);
-    } else if is_alongside() {
-        Pen::at(3, r + 2).on(ERR_BG).put("Existing partitions were not modified. Files may remain in \\EFI\\ospab.", FG);
-        Pen::at(3, r + 3).on(ERR_BG).put("Remove that folder from Windows/Linux before trying again.", FG);
-    } else {
-        Pen::at(3, r + 2).on(ERR_BG).put("The disk was only partly written and will not boot.", FG);
-        Pen::at(3, r + 3).on(ERR_BG).put("Check the disk / VM settings and run `install` again.", FG);
-    }
+    Pen::at(3, r + 2).on(ERR_BG).put(disk_state.notice(), FG);
+    Pen::at(3, r + 3).on(ERR_BG).put("Review the failure before trying again.", FG);
     Pen::at(3, r + 4).on(ERR_BG).put("Details were logged to the serial console (COM1).", FG_DIM);
     drain_keys();
     loop { if key() == '\n' { break; } }
@@ -1373,26 +1371,20 @@ fn do_install(disk: VDisk, cfg: &Config, img: &Images) {
     let efi_w = ((efi_size + 511) / 512) as u64 + 2 * efi_nc as u64;
     let ker_w = ((kernel_size + 511) / 512) as u64 + 2 * ker_nc as u64;
     let conf_content = build_cfg(false, &Globals::from_config(cfg), false, "");
-    // The live session must not write its own changes into the disk we are installing to.
-    ospab_os::fs::disk_sync::set_read_only(true);
     // First contents of the persistent layer: account, settings, preinstalled packages.
-    slog("[INSTALLER] building the persistent layer\r\n");
     let mut tree = provision::base_tree(cfg);
-    let (pk_done, pk_bad) = provision::add_packages(cfg, img, &mut tree);
-    let mut store_img = provision::serialize(&tree);
-    let mut store_note = format!("{} files", tree.len());
-    if store_img.len() > provision::MAX_STORE_BYTES {
-        install_failed(5, "the preinstalled packages do not fit into the 8 MiB saved layer");
-        return;
-    }
-    for p in &pk_bad { slog("[INSTALLER] package problem: "); slog(p); slog("\r\n"); }
-    if !pk_done.is_empty() { store_note = format!("{}, {} package(s)", store_note, pk_done.len()); }
+    let (mut store_img, pk_done) = match provision::prepare_store(cfg, img, &mut tree, "[INSTALLER]") {
+        Ok(store) => store,
+        Err(why) => { install_failed(5, &why, DiskState::NoWrites); return; }
+    };
+    let store_note = if pk_done == 0 { format!("{} files", tree.len()) }
+        else { format!("{} files, {} package(s)", tree.len(), pk_done) };
     let store_chunks = ((store_img.len() / 512 + 63) / 64) as u64;
     let bios_ok = !img.bios.is_empty();
     let stage2: &[u8] = if bios_ok { &img.bios[0x800..] } else { &[] };
     let bios_sectors = ((stage2.len() + 511) / 512) as u64;
     if bios_sectors > BIOS_PART_END - BIOS_PART_START + 1 {
-        install_failed(0, "the BIOS loader does not fit into the BIOS boot partition");
+        install_failed(0, "the BIOS loader does not fit into the BIOS boot partition", DiskState::NoWrites);
         return;
     }
 
@@ -1410,7 +1402,7 @@ fn do_install(disk: VDisk, cfg: &Config, img: &Images) {
     draw_overall(0);
 
     macro_rules! die {
-        ($i:expr, $msg:expr) => {{ install_failed($i, $msg); return; }}
+        ($i:expr, $msg:expr) => {{ install_failed($i, $msg, DiskState::WritesAttempted); return; }}
     }
 
     // ══════════════════════════════════════════════════════════════════════

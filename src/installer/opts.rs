@@ -432,9 +432,6 @@ fn page_network(cfg: &mut Config) -> Nav {
 }
 
 // ── 5 Packages ───────────────────────────────────────────────────────────────
-/// Persistent layer budget for packages (the layer itself is limited to 8 MiB).
-pub const PKG_BUDGET: usize = 6 * 1024 * 1024;
-
 pub fn pkg_total(cfg: &Config, img: &Images) -> usize {
     img.pkgs.iter().enumerate().filter(|(i, _)| cfg.pkgs.get(*i).copied().unwrap_or(false)).map(|(_, p)| p.data.len()).sum()
 }
@@ -448,16 +445,20 @@ fn page_packages(cfg: &mut Config, img: &Images) -> Nav {
         }).collect(),
         &mut |c, i, _a, _r| {
             let was = c.pkgs[i];
+            if !was && !provision::can_stage_packages() {
+                return Some(String::from(tr(provision::PACKAGE_STAGING_REFUSAL)));
+            }
             c.pkgs[i] = !was;
-            if !was && pkg_total(c, img) > PKG_BUDGET {
+            if !was && !preflight::packages_fit(pkg_total(c, img)) {
                 c.pkgs[i] = false;
-                return Some(String::from(tr("Too big: the persistent layer holds 8 MiB in total.")));
+                return Some(format!("{}: {}", tr("Selection would exceed package budget"), fmt_bytes(preflight::PACKAGE_BUDGET as u64)));
             }
             None
         },
         &|_| None,
         &|c, _cur, row| {
-            t(2, row, &format!("{}: {} / {}", tr("Selected"), fmt_bytes(pkg_total(c, img) as u64), fmt_bytes(PKG_BUDGET as u64)), FG_DIM);
-            t(2, row + 1, tr("They are installed offline with tomato into the saved layer of the new system."), FG_DIM);
+            t(2, row, &format!("{}: {} / {}", tr("Selected .tmt files"), fmt_bytes(pkg_total(c, img) as u64), fmt_bytes(preflight::PACKAGE_BUDGET as u64)), FG_DIM);
+            t(2, row + 1, &format!("{}: {}", tr("Legacy saved layer limit"), fmt_bytes(provision::MAX_STORE_BYTES as u64)), FG_DIM);
+            t(2, row + 2, tr("These limits do not apply to the Live catalog."), FG_DIM);
         })
 }
