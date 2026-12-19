@@ -53,6 +53,11 @@
 | диски, сеть | `lsblk fdisk parted mkfs mount umount fsck snap ip ping nslookup curl traceroute netstat ntpdate netconsole lspci irqstat` |
 | приложения | `tomato seed clip display soundtest vol mute dump_disk` |
 
+`df [-h]` показывает занятое и свободное место на смонтированных томах, которые сообщают эти
+данные. У виртуального корня (`ramfs+cow`) нет собственной ёмкости, поэтому его показатели
+отмечены как неизвестные. Если файлы корня сохраняются на томе AeternaFS, том показан отдельной
+строкой. Размеры файлов показывает `du -sh /`, память — `free`, несмонтированные диски — `lsblk`.
+
 `grape`, `doom`, `top`, `install` и `tutor` рисуют на всём экране или сами читают клавиатуру; под
 `consoled` они выводят сообщение. Они работают в консоли ядра по умолчанию (plum).
 

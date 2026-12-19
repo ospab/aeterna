@@ -769,35 +769,50 @@ fn cmd_du(args: &[String]) {
 }
 
 fn cmd_df(args: &[String]) {
-    let (flags, _) = split_flags(args);
-    let hum = flags.contains(&'h');
-    let fmt = |n: usize| -> String { if hum { human(n) } else { format!("{}", (n + 1023) / 1024) } };
-    let used = tree_size("/", &mut |_: &str, _: usize, _: bool| {}, 0);
-    let (heap_used, heap_free) = if crate::mm::heap::is_initialized() { crate::mm::heap::stats() } else { (0, 0) };
-    let heap_total = heap_used + heap_free;
+    const USAGE: &str = "Usage: df [-h | --human-readable]\n";
+    let mut hum = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--human-readable" => hum = true,
+            "--help" => { out(USAGE); return; }
+            _ => {
+                errs(&["df: unsupported argument: ", arg, "\n", USAGE]);
+                return;
+            }
+        }
+    }
+
+    let fmt = |bytes: u64| -> String {
+        if hum { human(bytes as usize) } else { format!("{}", bytes.div_ceil(1024)) }
+    };
     let unit = if hum { "Size" } else { "1K-blocks" };
     outc(&format!("{} {} {} {} {}  {}\n", pad_right("Filesystem", 14), pad_left(unit, 10), pad_left("Used", 9),
         pad_left("Avail", 9), pad_left("Use%", 4), "Mounted on"), io::FG_HL);
-    let pct = if heap_total > 0 { used * 100 / heap_total } else { 0 };
-    out(&format!("{} {} {} {} {}  {}\n", pad_right("ramfs+cow", 14), pad_left(&fmt(heap_total), 10), pad_left(&fmt(used), 9),
-        pad_left(&fmt(heap_free), 9), pad_left(&format!("{}%", pct), 4), "/"));
-    let row = |name: &str, size: u64, avail: u64, dir: &str| {
-        let (size, avail) = (size as usize, avail as usize);
-        let used = size.saturating_sub(avail);
-        let pct = if size > 0 { used * 100 / size } else { 0 };
-        out(&format!("{} {} {} {} {}  {}\n", pad_right(name, 14), pad_left(&fmt(size), 10),
-            pad_left(&fmt(used), 9), pad_left(&fmt(avail), 9), pad_left(&format!("{}%", pct), 4), dir));
+    let row = |name: &str, usage: Option<(u64, u64)>, dir: &str| {
+        let fields = |size: &str, used: &str, avail: &str, percent: &str| {
+            out(&format!("{} {} {} {} {}  {}\n", pad_right(name, 14), pad_left(size, 10),
+                pad_left(used, 9), pad_left(avail, 9), pad_left(percent, 4), dir));
+        };
+        match usage {
+            Some((size, avail)) if size > 0 && avail <= size => {
+                let used = size - avail;
+                let percent = u128::from(used) * 100 / u128::from(size);
+                fields(&fmt(size), &fmt(used), &fmt(avail), &format!("{}%", percent));
+            }
+            Some((0, 0)) => fields(&fmt(0), &fmt(0), &fmt(0), "-"),
+            _ => fields("unknown", "unknown", "unknown", "-"),
+        }
     };
+    // The virtual root shares kernel memory and does not have a filesystem quota.
+    row("ramfs+cow", None, "/");
     if let Some(v) = crate::fs::aeternafs::root_volume_info() {
-        row(&crate::drivers::parttab::disk_path(v.disk), v.total_blocks * 4096, v.free_blocks * 4096, "(saved files of /)");
+        let usage = v.total_blocks.checked_mul(4096).zip(v.free_blocks.checked_mul(4096));
+        row(&crate::drivers::parttab::disk_path(v.disk), usage, "(saved files of /)");
     }
     for m in crate::fs::volumes::mounted() {
-        if let Some(u) = m.usage() { row(&m.device, u.total, u.free, &m.dir); }
+        row(&m.device, m.usage().map(|u| (u.total, u.free)), &m.dir);
     }
-    if !io::out_is_captured() {
-        outc("note: the RAM part of / lives in the kernel heap. Size/Avail are the heap's (shared with the kernel);\n", io::FG_DIM);
-        outc("      Used is the total size of all files. `lsblk` shows disks that are not mounted.\n", io::FG_DIM);
-    }
+    outc("The virtual root has no separate capacity. Use du -sh / for file sizes and free for memory.\n", io::FG_DIM);
 }
 
 fn cmd_tree(args: &[String]) {

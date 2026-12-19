@@ -55,6 +55,11 @@ arrives when the command has finished.
 | disks, network | `lsblk fdisk parted mkfs mount umount fsck snap ip ping nslookup curl traceroute netstat ntpdate netconsole lspci irqstat` |
 | apps | `tomato seed clip display soundtest vol mute dump_disk` |
 
+`df [-h]` reports filesystem usage for mounted volumes that provide it. The virtual root
+(`ramfs+cow`) has no capacity of its own, so its figures are marked unknown. If its files are
+saved to an AeternaFS volume, that volume has a separate row. Use `du -sh /` for file sizes,
+`free` for memory, and `lsblk` for disks that are not mounted.
+
 `grape`, `doom`, `top`, `install` and `tutor` draw on the whole screen or read the keyboard
 themselves; under `consoled` they print a message. They run in the default kernel console (plum).
 
