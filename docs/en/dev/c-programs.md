@@ -222,6 +222,8 @@ reader returns -1 with `EPIPE`. A complete example is `apps/c-examples/pipe_spaw
 
 A socket is a descriptor: `read`, `write`, `close`, `fdopen`, `poll` and `O_NONBLOCK` work on it, and
 a child of `posix_spawn` can get it. The example is `apps/c-examples/net.c` (`c-net`).
+Run `c-net --local-pair` to check two processes exchanging bytes over an inherited nonblocking socket,
+including `poll`, hangup and EOF, without IP traffic.
 
 - The program needs the right to use the network. If the user says no, `connect` and `getaddrinfo`
   fail ([Rights](../rights.md)).

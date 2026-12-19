@@ -227,6 +227,8 @@ int status; waitpid(pid, &status, 0);     /* WEXITSTATUS(status) */
 
 Сокет — это дескриптор: с ним работают `read`, `write`, `close`, `fdopen`, `poll` и `O_NONBLOCK`, его
 можно передать потомку через `posix_spawn`. Пример: `apps/c-examples/net.c` (`c-net`).
+Команда `c-net --local-pair` проверяет обмен байтами между двумя процессами через унаследованный
+неблокирующий сокет, включая `poll`, закрытие соединения и EOF, без IP-трафика.
 
 - Программе нужно право на сеть. Если пользователь отказал, `connect` и `getaddrinfo` не
   срабатывают ([Права](../rights.md)).

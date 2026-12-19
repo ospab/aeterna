@@ -1,5 +1,5 @@
 name = "c-examples"
-version = "0.2.2"
+version = "0.2.3"
 gui = "tui"
 description = "C programs built with the musl port: hello, cat, malloc stress, printf with floats, qsort, string and time functions, opendir listing, pipes and processes, sockets, size and times of files"
 arch = "x86_64"

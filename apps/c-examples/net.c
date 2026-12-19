@@ -3,21 +3,28 @@
  *
  * c-net: sockets of the C library.
  *   c-net            checks: TCP and UDP over loopback, poll, select, socketpair, errors
+ *   c-net --local-pair  two processes exchange bytes on an inherited socket, no IP traffic
  *   c-net HOST       the first line of the answer of a web server, by name */
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <spawn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+extern char **environ;
 
 static int failed;
 
@@ -34,6 +41,121 @@ static int events(int fd, int want, int ms)
 	struct pollfd p = { .fd = fd, .events = want };
 	int r = poll(&p, 1, ms);
 	return r < 0 ? -1 : p.revents;
+}
+
+/* Keep Wayland's local byte-stream prerequisite separate from the IPv4 checks. */
+#define PAIR_WAIT_MS 2000
+
+static int pair_transfer(int fd, void *data, size_t len, int sending)
+{
+	char *p = data;
+	int want = sending ? POLLOUT : POLLIN;
+	while (len) {
+		int ready = events(fd, want, PAIR_WAIT_MS);
+		if (ready < 0) return 0;
+		if (ready == 0) { errno = ETIMEDOUT; return 0; }
+		if (!(ready & want)) { errno = EIO; return 0; }
+		struct iovec iov = { .iov_base = p, .iov_len = len };
+		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+		ssize_t n = sending ? sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL)
+		                    : recvmsg(fd, &msg, MSG_DONTWAIT);
+		if (n < 0) return 0;
+		if (n == 0) { errno = EPIPE; return 0; }
+		p += n;
+		len -= n;
+	}
+	return 1;
+}
+
+static int is_closed(int fd)
+{
+	return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+}
+
+static int parse_pair_fd(const char *s)
+{
+	char *end;
+	long fd = strtol(s, &end, 10);
+	return *s && !*end && fd >= 0 && fd < 64 ? (int)fd : -1;
+}
+
+static int pair_peer(const char *passed, const char *old_a, const char *old_b)
+{
+	char ping[4], pong[] = "pong";
+	int fd = parse_pair_fd(passed), a = parse_pair_fd(old_a), b = parse_pair_fd(old_b);
+	if (fd < 3 || a < 0 || b < 0) return 2;
+	int flags = fcntl(fd, F_GETFL);
+	check("child inherited only the requested socket endpoint",
+	      fcntl(fd, F_GETFD) == 0 && flags >= 0 && (flags & O_NONBLOCK) &&
+	      is_closed(a) && is_closed(b));
+	if (!failed) {
+		check("child read ping using poll and recvmsg",
+		      pair_transfer(fd, ping, sizeof ping, 0) && !memcmp(ping, "ping", sizeof ping));
+		if (!failed)
+			check("child sent pong using poll and sendmsg",
+			      pair_transfer(fd, pong, sizeof pong - 1, 1));
+	}
+	close(fd);
+	return failed != 0;
+}
+
+static int collect_pair_peer(pid_t pid, int *status)
+{
+	const struct timespec delay = { .tv_nsec = 10000000 };
+	for (int i = 0; i < 400; i++) {
+		pid_t r = waitpid(pid, status, WNOHANG);
+		if (r == pid) return 1;
+		if (r < 0 && errno != EINTR) return 0;
+		nanosleep(&delay, NULL);
+	}
+	errno = ETIMEDOUT;
+	return 0;
+}
+
+static int local_pair(char *self)
+{
+	int sv[2], status;
+	char ping[] = "ping", pong[4], byte;
+	pid_t pid;
+	posix_spawn_file_actions_t fa;
+	int e = posix_spawn_file_actions_init(&fa);
+	if (e) { errno = e; check("initialize local spawn actions", 0); return 1; }
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sv)) {
+		check("create local socketpair", 0);
+		posix_spawn_file_actions_destroy(&fa);
+		return 1;
+	}
+
+	/* A different descriptor number lets the child check that both originals closed. */
+	int pass = 10;
+	while (pass == sv[0] || pass == sv[1]) pass++;
+	char passed[16], old_a[16], old_b[16];
+	snprintf(passed, sizeof passed, "%d", pass);
+	snprintf(old_a, sizeof old_a, "%d", sv[0]);
+	snprintf(old_b, sizeof old_b, "%d", sv[1]);
+	char *argv[] = { self, "--local-pair-peer", passed, old_a, old_b, NULL };
+	e = posix_spawn_file_actions_adddup2(&fa, sv[1], pass);
+	if (!e) e = posix_spawnp(&pid, self, &fa, NULL, argv, environ);
+	posix_spawn_file_actions_destroy(&fa);
+	close(sv[1]);
+	if (e) { errno = e; check("start local socket peer", 0); close(sv[0]); return 1; }
+
+	check("parent sent ping using poll and sendmsg",
+	      pair_transfer(sv[0], ping, sizeof ping - 1, 1));
+	if (!failed)
+		check("parent read pong using poll and recvmsg",
+		      pair_transfer(sv[0], pong, sizeof pong, 0) && !memcmp(pong, "pong", sizeof pong));
+	if (!failed) {
+		int ready = events(sv[0], POLLIN, PAIR_WAIT_MS);
+		if (ready == 0) errno = ETIMEDOUT;
+		check("peer close produced POLLHUP and EOF",
+		      ready > 0 && (ready & POLLHUP) && recv(sv[0], &byte, 1, MSG_DONTWAIT) == 0);
+	}
+	close(sv[0]);
+	check("local socket peer exited cleanly",
+	      collect_pair_peer(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	if (!failed) puts("c-net: local socketpair across processes: ok");
+	return failed != 0;
 }
 
 static int fetch(const char *host)
@@ -181,6 +303,10 @@ int main(int argc, char **argv)
 {
 	int sv[2];
 	char buf[8];
+	if (argc > 1 && !strcmp(argv[1], "--local-pair"))
+		return argc == 2 ? local_pair(argv[0]) : 2;
+	if (argc > 1 && !strcmp(argv[1], "--local-pair-peer"))
+		return argc == 5 ? pair_peer(argv[2], argv[3], argv[4]) : 2;
 	if (argc > 1) return fetch(argv[1]);
 
 	tcp();
