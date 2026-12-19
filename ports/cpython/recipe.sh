@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 ospab
+
+VERSION=3.14.11
+REV=0
+DESCRIPTION="Static CPython bootstrap interpreter (limited standard library support)"
+LICENSE=PSF-2.0
+HOMEPAGE=https://www.python.org/
+URL=https://www.python.org/ftp/python/3.14.11/Python-3.14.11.tar.xz
+SHA256=700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335
+TRY='python3.14 -I -B -S /usr/share/cpython/bootstrap-smoke.py'
+
+build() {
+    local hostpy musl_notice f
+    hostpy="$(command -v "${CPYTHON_FOR_BUILD:-python3.14}")" \
+        || die "cpython: host CPython $VERSION is required (set CPYTHON_FOR_BUILD)"
+    hostpy="$(realpath "$hostpy")"
+    [ "$("$hostpy" -I -B -c 'import platform; print(platform.python_implementation(), platform.python_version())')" = "CPython $VERSION" ] \
+        || die "cpython: CPYTHON_FOR_BUILD must name host CPython $VERSION"
+    musl_notice="${CPYTHON_MUSL_COPYRIGHT:-$ROOT/third_party/musl-src/COPYRIGHT}"
+    [ -r "$musl_notice" ] || die "cpython: set CPYTHON_MUSL_COPYRIGHT to musl 1.2.5 COPYRIGHT from the C SDK"
+    musl_notice="$(realpath "$musl_notice")"
+
+    export CONFIG_SITE="$PORT/aeterna-config.site" MODULE_BUILDTYPE=static
+    export PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig:$SYSROOT/share/pkgconfig"
+    export CPPFLAGS=-D__ospab__
+    CC="bash $CC"
+    CFLAGS='-O1 -g0'
+    mkdir -p .aeterna-build
+    (
+        cd .aeterna-build
+        ../configure --build="$(../config.guess)" --host="$HOST" --prefix=/usr \
+            --with-build-python="$hostpy" --disable-shared --disable-test-modules \
+            --disable-ipv6 --without-ensurepip --without-mimalloc \
+            CC="$CC" AR="$AR" RANLIB="$RANLIB" CFLAGS="$CFLAGS" >configure.log 2>&1 \
+            || { tail -30 configure.log >&2; return 1; }
+        oos_make python
+    )
+
+    put -x .aeterna-build/python /usr/bin/python3.14
+    put "$PORT/bootstrap-smoke.py" /usr/share/cpython/bootstrap-smoke.py
+    put "$PORT/STATIC-EXTENSIONS.txt" /usr/lib/python3.14/lib-dynload/README.AETERNA
+    put "$PORT/PORT-NOTES.md" /usr/share/doc/cpython/PORT-NOTES.md
+    # Stage upstream files byte for byte. The regression test tree and the
+    # unsupported ensurepip/wheel package are not part of this bootstrap.
+    while IFS= read -r -d '' f; do
+        put "$f" "/usr/lib/python3.14/${f#Lib/}"
+    done < <(find Lib \( -type d \( -name test -o -name tests -o -name fixtures \
+        -o -name __pycache__ -o -name ensurepip \) -prune \) -o \
+        \( -type f ! -name '*.pyc' ! -name '*.pyo' -print0 \))
+
+    put LICENSE /usr/share/licenses/cpython/LICENSE
+    put Modules/expat/COPYING /usr/share/licenses/cpython/EXPAT
+    put "$musl_notice" /usr/share/licenses/cpython/MUSL
+    put "$ROOT/LICENSE" /usr/share/licenses/cpython/AETERNA
+    sed '/^ \*\//q' Modules/_hacl/Hacl_Hash_SHA2.c >.aeterna-build/HACL-NOTICE
+    sed '/^ \*\//q' Modules/_decimal/libmpdec/mpdecimal.c >.aeterna-build/MPDEC-NOTICE
+    put .aeterna-build/HACL-NOTICE /usr/share/licenses/cpython/HACL
+    put .aeterna-build/MPDEC-NOTICE /usr/share/licenses/cpython/MPDEC
+    put "$PORT/patches/0001-aeterna-bootstrap.patch" /usr/share/licenses/cpython/AETERNA-SOURCE-PATCH
+    put "$PORT/aeterna-config.site" /usr/share/licenses/cpython/AETERNA-CONFIG-SITE
+}

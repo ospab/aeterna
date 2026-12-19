@@ -27,6 +27,7 @@ ports/port.sh build all
 | Порт | Версия | Лицензия |
 |---|---|---|
 | `lua` | 5.4.7 | MIT |
+| `cpython` | 3.14.11 | PSF-2.0 |
 | `tcc` | 0.9.27 | LGPL-2.1 |
 | `openssl` | 3.5.10 | Apache-2.0 |
 | `zlib` | 1.4 | Zlib |
@@ -58,6 +59,10 @@ bash ports/port.sh build curl wget libpng pngcheck
 `ports/port.sh build zstd` кладёт однопоточную `libzstd.a`, заголовки и `libzstd.pc` в
 `$OOS_WORK/zstd/dest/usr`. Это статический SDK без консольной утилиты и разделяемой библиотеки.
 Если рецепт линкуется с этим архивом, добавьте `BUILD_DEPENDS=(zstd)`.
+
+Для CPython установите `CPYTHON_FOR_BUILD` на хостовый интерпретатор CPython 3.14.11, затем
+выполните `ports/port.sh build cpython`. Это начальная статическая сборка: без создания потоков,
+динамических расширений и `pip`. См. [заметки о порте](../../../ports/cpython/PORT-NOTES.md).
 
 ## Написать рецепт
 

@@ -1,0 +1,110 @@
+--- a/configure.ac
++++ b/configure.ac
+@@ -359,6 +359,9 @@
+ 	*-*-wasi*)
+ 	    ac_sys_system=WASI
+ 	    ;;
++	x86_64-*-none)
++	    ac_sys_system=Aeterna
++	    ;;
+ 	*)
+ 		# for now, limit cross builds to known configurations
+ 		MACHDEP="unknown"
+@@ -829,6 +832,9 @@
+ 	wasm32-*-* | wasm64-*-*)
+ 		_host_ident=$host_cpu
+ 		;;
++	x86_64-*-none)
++		_host_ident=$host_cpu
++		;;
+ 	*)
+ 		# for now, limit cross builds to known configurations
+ 		MACHDEP="unknown"
+--- a/configure
++++ b/configure
+@@ -4149,6 +4149,9 @@
+ 	*-*-wasi*)
+ 	    ac_sys_system=WASI
+ 	    ;;
++	x86_64-*-none)
++	    ac_sys_system=Aeterna
++	    ;;
+ 	*)
+ 		# for now, limit cross builds to known configurations
+ 		MACHDEP="unknown"
+@@ -4653,6 +4656,9 @@
+ 	wasm32-*-* | wasm64-*-*)
+ 		_host_ident=$host_cpu
+ 		;;
++	x86_64-*-none)
++		_host_ident=$host_cpu
++		;;
+ 	*)
+ 		# for now, limit cross builds to known configurations
+ 		MACHDEP="unknown"
+--- a/Modules/posixmodule.c
++++ b/Modules/posixmodule.c
+@@ -6828,7 +6828,7 @@
+ #define EXECV_CHAR char
+ #endif
+ 
+-#if defined(HAVE_EXECV) || defined(HAVE_SPAWNV) || defined(HAVE_RTPSPAWN)
++#if defined(HAVE_EXECV) || defined(HAVE_SPAWNV) || defined(HAVE_RTPSPAWN) || defined(HAVE_POSIX_SPAWN)
+ static void
+ free_string_array(EXECV_CHAR **array, Py_ssize_t count)
+ {
+@@ -6866,7 +6866,7 @@
+ }
+ #endif
+ 
+-#if defined(HAVE_EXECV) || defined (HAVE_FEXECVE) || defined(HAVE_RTPSPAWN)
++#if defined(HAVE_EXECV) || defined (HAVE_FEXECVE) || defined(HAVE_RTPSPAWN) || defined(HAVE_POSIX_SPAWN)
+ static EXECV_CHAR**
+ parse_envlist(PyObject* env, Py_ssize_t *envc_ptr)
+ {
+@@ -9660,7 +9660,7 @@
+ #elif defined (HAVE_GETLOGIN_R)
+ # if defined (HAVE_MAXLOGNAME)
+     char name[MAXLOGNAME + 1];
+-# elif defined (HAVE_UT_NAMESIZE)
++# elif defined (HAVE_UT_NAMESIZE) && defined(UT_NAMESIZE)
+     char name[UT_NAMESIZE + 1];
+ # else
+     char name[256];
+--- a/Python/ceval.c
++++ b/Python/ceval.c
+@@ -49,6 +49,9 @@
+ #include "pycore_stackref.h"
+ 
+ #include <stdbool.h>              // bool
++#if defined(__ospab__) && defined(__x86_64__)
++#  include <sys/resource.h>       // getrlimit(), RLIMIT_STACK
++#endif
+ 
+ #if !defined(Py_BUILD_CORE)
+ #  error "ceval.c must be build with Py_BUILD_CORE define for best performance"
+@@ -459,6 +462,24 @@
+     size_t stack_size = pthread_get_stacksize_np(this_thread);
+     *top = (uintptr_t)stack_addr;
+     *base = ((uintptr_t)stack_addr) - stack_size;
++#elif defined(__ospab__) && defined(__x86_64__)
++    // AETERNA's x86_64 ELF loader maps a non-growing 1 MiB main stack
++    // immediately below USER_STACK_TOP (core/elf.rs). The C SDK reports
++    // a conservative 1020 KiB via RLIMIT_STACK. Its inherited musl
++    // pthread_getattr_np() cannot discover the stack with mremap().
++    const uintptr_t stack_top = UINT64_C(0x00007FFFFFFFF000);
++    struct rlimit limit;
++    if (getrlimit(RLIMIT_STACK, &limit) != 0 ||
++        limit.rlim_cur < _PyOS_MIN_STACK_SIZE || limit.rlim_cur > 1020 * 1024)
++    {
++        Py_FatalError("cannot determine the AETERNA main stack limit");
++    }
++    const uintptr_t stack_base = stack_top - (uintptr_t)limit.rlim_cur;
++    if (sp < stack_base + 2 * _PyOS_STACK_MARGIN_BYTES || sp >= stack_top) {
++        Py_FatalError("AETERNA main stack pointer outside the usable stack range");
++    }
++    *top = stack_top;
++    *base = stack_base;
+ #else
+     // musl supports HAVE_PTHREAD_GETATTR_NP, but the resulting stack size
+     // (on alpine at least) is much smaller than expected and imposes undue

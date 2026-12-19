@@ -1,0 +1,135 @@
+# CPython 3.14.11 bootstrap for the x86_64 AETERNA C SDK, not a Linux/WASI target.
+# Scope: a static, single-threaded interpreter experiment, not the full stdlib.
+# The stock link probes can see libc symbols whose operations are not implemented.
+ac_cv_file__dev_ptmx=no
+ac_cv_file__dev_ptc=no
+ac_cv_func_dlopen=no
+ac_cv_func_dl_iterate_phdr=no
+# musl headers declare these Linux calls, but the SDK deliberately removes
+# their implementation (libc/removed.txt). CPython's probes only compile.
+ac_cv_func_chroot=no
+ac_cv_func_epoll_create=no
+ac_cv_func_epoll_create1=no
+ac_cv_func_eventfd=no
+ac_cv_func_memfd_create=no
+ac_cv_func_prlimit=no
+ac_cv_func_timerfd_create=no
+ac_cv_func_fork=no
+ac_cv_func_vfork=no
+ac_cv_func_execv=no
+ac_cv_func_execve=no
+ac_cv_func_fexecve=no
+ac_cv_func_waitid=no
+ac_cv_func_pause=no
+ac_cv_func_setpgid=no
+ac_cv_func_setsid=no
+ac_cv_func_setuid=no
+ac_cv_func_seteuid=no
+ac_cv_func_setgid=no
+ac_cv_func_setegid=no
+ac_cv_func_setreuid=no
+ac_cv_func_setregid=no
+ac_cv_func_setresuid=no
+ac_cv_func_setresgid=no
+ac_cv_func_getresuid=no
+ac_cv_func_getresgid=no
+ac_cv_func_setgroups=no
+ac_cv_func_sethostname=no
+ac_cv_func_getpriority=no
+ac_cv_func_link=no
+ac_cv_func_linkat=no
+ac_cv_func_symlink=no
+ac_cv_func_symlinkat=no
+ac_cv_func_readlink=no
+ac_cv_func_readlinkat=no
+ac_cv_func_fchdir=no
+ac_cv_func_mknod=no
+ac_cv_func_mknodat=no
+ac_cv_func_statvfs=no
+ac_cv_func_fstatvfs=no
+ac_cv_func_posix_fadvise=no
+ac_cv_func_flock=no
+ac_cv_func_sendfile=no
+ac_cv_func_tcdrain=no
+ac_cv_func_sched_get_priority_max=no
+ac_cv_func_sched_rr_get_interval=no
+ac_cv_func_sched_setaffinity=no
+ac_cv_func_sched_setparam=no
+ac_cv_func_sched_setscheduler=no
+ac_cv_func_clock_settime=no
+ac_cv_func_clock_getcpuclockid=no
+ac_cv_func_getitimer=no
+ac_cv_func_setitimer=no
+ac_cv_func_times=no
+ac_cv_func_posix_openpt=no
+ac_cv_func_openpty=no
+ac_cv_func_forkpty=no
+# The same symbols are found a second time via CPython's libutil/libbsd
+# fallback.  Their musl wrappers still cannot open a usable AETERNA PTY.
+ac_cv_lib_util_openpty=no
+ac_cv_lib_bsd_openpty=no
+ac_cv_lib_util_forkpty=no
+ac_cv_lib_bsd_forkpty=no
+ac_cv_search_login_tty=no
+ac_cv_func_ptsname=no
+ac_cv_func_ptsname_r=no
+ac_cv_func_grantpt=no
+ac_cv_func_unlockpt=no
+# These return nominal success but do not perform the POSIX operation.
+ac_cv_func_chmod=no
+ac_cv_func_fchmod=no
+ac_cv_func_fchmodat=no
+ac_cv_func_lchmod=no
+ac_cv_func_chown=no
+ac_cv_func_fchown=no
+ac_cv_func_fchownat=no
+ac_cv_func_lchown=no
+ac_cv_func_sync=no
+ac_cv_func_umask=no
+ac_cv_func_fsync=no
+ac_cv_func_fdatasync=no
+# Other SDK wrappers lack the underlying operation.
+ac_cv_func_mremap=no
+ac_cv_func_sigaltstack=no
+ac_cv_func_sigtimedwait=no
+ac_cv_func_sigwaitinfo=no
+ac_cv_func_if_nameindex=no
+ac_cv_func_pthread_getattr_np=no
+
+# Keep the genuine libc pthread substrate for main-thread TLS/locks.  Do not
+# cache any pthread run probe as successful.  pthread_create fails with EAGAIN
+# on this SDK, so this is not support for creating threads.  CPython's alternate
+# WASI stubs would instead replace the target's working mutex and TLS routines.
+# Do not compile optional OS-bound modules in this first link-only build.
+py_cv_module__asyncio=n/a
+py_cv_module__ctypes=n/a
+py_cv_module__curses=n/a
+py_cv_module__curses_panel=n/a
+py_cv_module__interpchannels=n/a
+py_cv_module__interpqueues=n/a
+py_cv_module__interpreters=n/a
+py_cv_module__multiprocessing=n/a
+py_cv_module__posixshmem=n/a
+py_cv_module__posixsubprocess=n/a
+py_cv_module__remote_debugging=n/a
+py_cv_module__socket=n/a
+py_cv_module__sqlite3=n/a
+py_cv_module_grp=n/a
+py_cv_module_mmap=n/a
+py_cv_module_readline=n/a
+py_cv_module_resource=n/a
+py_cv_module_syslog=n/a
+py_cv_module_termios=n/a
+
+# Do not auto-enable unverified external dependencies if a developer's SDK
+# happens to contain other ports. This bootstrap uses only the target libc.
+py_cv_module__bz2=n/a
+py_cv_module__dbm=n/a
+py_cv_module__gdbm=n/a
+py_cv_module__hashlib=n/a
+py_cv_module__lzma=n/a
+py_cv_module__ssl=n/a
+py_cv_module__tkinter=n/a
+py_cv_module__uuid=n/a
+py_cv_module__zstd=n/a
+py_cv_module_zlib=n/a
