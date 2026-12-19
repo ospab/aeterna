@@ -1406,10 +1406,12 @@ fn cmd_about() {
     puts("  Goal: a capability-based microkernel, with drivers, network and\n");
     puts("  filesystems as isolated user-space servers.\n\n");
     framebuffer::draw_string("  Today:", FG_WARN, BG);
-    puts(" the kernel, drivers, network stack, this shell and every tool\n");
-    puts("  run together in ring 0 in one address space. Ring 3 works for test\n");
-    puts("  tasks only (see the testbox package). Capabilities are not enforced yet.\n");
-    puts("  One CPU is used (no SMP).\n\n");
+    puts(" Ring 3 supports programs, IPC and checked object handles.\n");
+    puts("  The VFS, network stack and most drivers still run in the kernel.\n");
+    puts("  The default shell is plum; shell=ring3 requests consoled and sh.\n");
+    puts("  SMP is supported. CPUs online this boot: ");
+    print_dec(ospab_os::arch::x86_64::percpu::online_count() as u64);
+    puts(". Legacy subsystems use the boot CPU.\n\n");
     dim_print("  License: ");
     dim_print(crate::version::LICENSE);
     dim_print("   Details: README.md, AUDIT.md, ROADMAP.md in the source tree.\n\n");
