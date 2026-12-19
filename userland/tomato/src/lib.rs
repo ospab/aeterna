@@ -34,6 +34,10 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+#[path = "offline_plan.rs"]
+mod offline_plan;
+pub use offline_plan::{plan_offline_package, OfflinePackagePlan, OfflinePlanError, PlannedPathKind};
+
 use crate::userspace::plum::io;
 
 const LOCAL_PATH: &str = "/var/lib/tomato/local";
