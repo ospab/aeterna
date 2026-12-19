@@ -255,8 +255,8 @@ fn write_raw(disk: usize, lba: u64, count: u32, data: &[u8]) -> bool {
     }
 }
 
-/// Flush the device write cache of disk n: NVMe Flush, virtio FLUSH, ATA FLUSH CACHE (EXT)
-/// through AHCI. The legacy PIO ATA driver flushes after every write command itself.
+/// Flush the device write cache of disk n: NVMe Flush, virtio FLUSH, or ATA FLUSH CACHE
+/// via AHCI or PIO. PIO also flushes as part of each successful write command.
 /// When this returns true, everything written to the disk before is durable.
 pub fn flush(disk: usize) -> bool {
     match disk_info(disk) {
@@ -264,7 +264,7 @@ pub fn flush(disk: usize) -> bool {
             DiskKind::Nvme => nvme::flush(),
             DiskKind::Virtio => virtio_blk::flush(kind_index(disk)),
             DiskKind::Ahci => ahci::flush_cache(kind_index(disk)),
-            DiskKind::Ata => true,
+            DiskKind::Ata => ata::flush_cache(kind_index(disk)),
         },
         None => false,
     }
