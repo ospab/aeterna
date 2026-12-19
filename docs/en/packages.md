@@ -33,6 +33,7 @@ Versions are the ones in `apps/pkg/`. This list does not say what is uploaded to
 | `ca-certificates` | 2026.12.3 | shared TLS trust bundle in `/etc/ssl/cert.pem` |
 | `zlib`, `pngcheck` | 1.4, 4.0.1 | native static compression library and upstream PNG checking utility |
 | `libpng` | 1.6.59 | native static PNG library and headers; uses zlib |
+| `zstd` | 1.6.0 | single-threaded static Zstandard library, headers and pkg-config data |
 | `c-examples` | 0.2.1 | C example programs ([C programs](dev/c-programs.md)) |
 | `olang` | 0.1.1 | the `ol` interpreter ([olang](olang.md)) |
 | `drift` | 0.2.2 | game ([drift](drift.md)) |

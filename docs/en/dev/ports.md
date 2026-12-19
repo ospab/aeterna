@@ -30,6 +30,7 @@ there is not downloaded again. The program is compiled in `/tmp/oos-ports`.
 | `tcc` | 0.9.27 | LGPL-2.1 |
 | `openssl` | 3.5.10 | Apache-2.0 |
 | `zlib` | 1.4 | Zlib |
+| `zstd` | 1.6.0 | BSD-3-Clause |
 | `libpng` | 1.6.59 | libpng-2.0 |
 | `pngcheck` | 4.0.1 | MIT/X11-style |
 | `ca-certificates` | 2026.12.3 | MPL-2.0 |
@@ -53,6 +54,10 @@ The `zlib` build stages `libz.a`, headers and `zlib.pc` under `$OOS_WORK/zlib/de
 (default `/tmp/oos-ports/zlib/dest/usr`). Both `pngcheck` and `libpng` build against this
 target stage. A static libpng client links `libpng16.a` before `libz.a`, and includes headers
 from `$OOS_WORK/libpng/dest/usr/include/libpng16`.
+
+`ports/port.sh build zstd` stages the single-threaded `libzstd.a`, headers and `libzstd.pc`
+under `$OOS_WORK/zstd/dest/usr`. This package is a static SDK; it does not install a CLI or a
+shared library. Add `BUILD_DEPENDS=(zstd)` to a recipe that links the archive.
 
 ## Write a recipe
 

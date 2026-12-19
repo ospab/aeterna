@@ -30,6 +30,7 @@ ports/port.sh build all
 | `tcc` | 0.9.27 | LGPL-2.1 |
 | `openssl` | 3.5.10 | Apache-2.0 |
 | `zlib` | 1.4 | Zlib |
+| `zstd` | 1.6.0 | BSD-3-Clause |
 | `libpng` | 1.6.59 | libpng-2.0 |
 | `pngcheck` | 4.0.1 | MIT/X11-style |
 | `ca-certificates` | 2026.12.3 | MPL-2.0 |
@@ -53,6 +54,10 @@ bash ports/port.sh build curl wget libpng pngcheck
 (по умолчанию `/tmp/oos-ports/zlib/dest/usr`). `pngcheck` и `libpng` используют эту целевую
 сборку. При статической линковке программа указывает `libpng16.a` перед `libz.a` и берёт
 заголовки из `$OOS_WORK/libpng/dest/usr/include/libpng16`.
+
+`ports/port.sh build zstd` кладёт однопоточную `libzstd.a`, заголовки и `libzstd.pc` в
+`$OOS_WORK/zstd/dest/usr`. Это статический SDK без консольной утилиты и разделяемой библиотеки.
+Если рецепт линкуется с этим архивом, добавьте `BUILD_DEPENDS=(zstd)`.
 
 ## Написать рецепт
 
