@@ -3,6 +3,7 @@
 # Build ports/openssl first. OOS_TLS_STAGE can point at an equivalent native SDK stage.
 
 VERSION=1.25.0
+REV=1
 DESCRIPTION="GNU Wget command-line HTTP and HTTPS downloader"
 LICENSE=GPL-3.0-or-later
 HOMEPAGE=https://www.gnu.org/software/wget/
@@ -11,6 +12,7 @@ URL=https://deb.debian.org/debian/pool/main/w/wget/wget_1.25.0.orig.tar.gz
 SHA256=766e48423e79359ea31e41db9e5c289675947a7fcf2efdcedb726ac9d0da3784
 TRY='/usr/bin/wget --version'
 RIGHTS=("net" "read /etc/ssl/cert.pem")
+DEPENDS=(ca-certificates)
 
 build() {
     local tls_stage="${OOS_TLS_STAGE:-$WORK/openssl/dest}"

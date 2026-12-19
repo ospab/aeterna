@@ -60,7 +60,7 @@ load() {
     PORT="$PORTS/$1"
     [ -f "$PORT/recipe.sh" ] || die "no recipe $1 (ports/port.sh list)"
     NAME="$1" VERSION='' REV=0 DESCRIPTION='' LICENSE='' HOMEPAGE='' URL='' SHA256='' TRY=''
-    GUI=tui DEPENDS=() RIGHTS=()
+    GUI=tui DEPENDS=() RIGHTS=() SOURCE_KIND=tar NEEDS_LIBC=1
     CC="$ROOT/scripts/oos-cc" AR=ar RANLIB=ranlib CFLAGS='-O2 -D__ospab__'
     HOST=x86_64-unknown-none
     unset -f build
@@ -71,6 +71,14 @@ load() {
         [ -n "${!v}" ] || die "$NAME: recipe.sh does not set $v"
     done
     [ "$(type -t build)" = function ] || die "$NAME: recipe.sh has no build()"
+    case "$SOURCE_KIND" in
+        tar|file) ;;
+        *) die "$NAME: SOURCE_KIND must be tar or file" ;;
+    esac
+    case "$NEEDS_LIBC" in
+        0|1) ;;
+        *) die "$NAME: NEEDS_LIBC must be 0 or 1" ;;
+    esac
     ARCHIVE="$SOURCES/${URL##*/}"
     SRC="$WORK/$NAME/src"
     DEST="$WORK/$NAME/dest"
@@ -95,7 +103,10 @@ fetch() {
 unpack() {
     rm -rf "${WORK:?}/$NAME"
     mkdir -p "$SRC" "$DEST"
-    tar xf "$ARCHIVE" -C "$SRC" --strip-components=1
+    case "$SOURCE_KIND" in
+        tar) tar xf "$ARCHIVE" -C "$SRC" --strip-components=1 ;;
+        file) install -m 644 "$ARCHIVE" "$SRC/${ARCHIVE##*/}" ;;
+    esac
     local p
     for p in "$PORT"/patches/*.patch; do
         [ -f "$p" ] || continue
@@ -105,7 +116,8 @@ unpack() {
 }
 
 compile() {
-    [ -f "$SYSROOT/lib/libc.a" ] || die "no C library: run scripts/build-libc.sh first"
+    [ "$NEEDS_LIBC" = 0 ] || [ -f "$SYSROOT/lib/libc.a" ] \
+        || die "no C library: run scripts/build-libc.sh first"
     say "building $PKGVER"
     # No "|| die" here either: every failed command of build() has to stop it.
     ( trap '[ $? = 0 ] || echo "port: $NAME: build failed (sources: $SRC)" >&2' EXIT
@@ -157,6 +169,10 @@ missing_functions() {
 
 scan() {
     local found
+    if [ "$NEEDS_LIBC" = 0 ] && [ -z "$(find "$SRC" -name '*.o' -print -quit)" ]; then
+        say "scan: data package, no object files"
+        return
+    fi
     found="$(find "$SRC" -name '*.o' -exec nm -u {} + 2>/dev/null | awk '$1 == "U" { print $2 }' | sort -u \
         | comm -12 - <(missing_functions | sort -u))"
     if [ -z "$(find "$SRC" -name '*.o' -print -quit)" ]; then

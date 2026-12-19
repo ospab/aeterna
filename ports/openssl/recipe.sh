@@ -10,8 +10,11 @@ URL=https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-
 SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 
 build() {
-    # oos-cc is a shell script; invoking it this way also works with a non-executable checkout.
-    CC="bash $CC" perl Configure ospab-x86_64 --prefix=/usr --openssldir=/etc/ssl \
+    # OpenSSL records CC in its version string. Use the wrapper name, not a host path.
+    local target_tools="$SRC/.target-tools"
+    install -D -m 755 "$ROOT/scripts/oos-cc" "$target_tools/oos-cc"
+    export PATH="$target_tools:$PATH" OOS_SYSROOT="$SYSROOT"
+    CC=oos-cc perl Configure ospab-x86_64 --prefix=/usr --openssldir=/etc/ssl \
         --libdir=lib --with-rand-seed=getrandom -D__ospab__ \
         no-pie no-shared no-dso no-module no-threads no-async no-apps no-tests no-docs
     make -j"$JOBS" build_libs

@@ -1,0 +1,22 @@
+diff --git a/src/Makefile.am b/src/Makefile.am
+--- a/src/Makefile.am
++++ b/src/Makefile.am
+@@ -128,5 +128,2 @@ version.c:  $(wget_SOURCES) ../lib/libgnu.a
+-	echo 'const char *compilation_string = "'$(COMPILE)'";' \
+-	    | $(ESCAPEQUOTE) >> $@
+-	echo 'const char *link_string = "'$(CCLD) $(AM_CFLAGS) $(CFLAGS) \
+-	$(AM_LDFLAGS) $(LDFLAGS) $(LIBS) $(wget_LDADD)'";' \
+-	    | $(ESCAPEQUOTE) >> $@
++	echo 'const char *compilation_string = "AETERNA native C toolchain";' >> $@
++	echo 'const char *link_string = "Static musl and OpenSSL";' >> $@
+diff --git a/src/Makefile.in b/src/Makefile.in
+--- a/src/Makefile.in
++++ b/src/Makefile.in
+@@ -3399,5 +3399,2 @@ version.c:  $(wget_SOURCES) ../lib/libgnu.a
+-	echo 'const char *compilation_string = "'$(COMPILE)'";' \
+-	    | $(ESCAPEQUOTE) >> $@
+-	echo 'const char *link_string = "'$(CCLD) $(AM_CFLAGS) $(CFLAGS) \
+-	$(AM_LDFLAGS) $(LDFLAGS) $(LIBS) $(wget_LDADD)'";' \
+-	    | $(ESCAPEQUOTE) >> $@
++	echo 'const char *compilation_string = "AETERNA native C toolchain";' >> $@
++	echo 'const char *link_string = "Static musl and OpenSSL";' >> $@

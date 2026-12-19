@@ -1,21 +1,22 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Native static curl. The configured CA file is installed separately.
+# Native static curl. The shared CA package provides the configured CA file.
 VERSION=8.24.0
-REV=0
+REV=1
 DESCRIPTION="curl command-line transfer tool"
 LICENSE=curl
 HOMEPAGE=https://curl.se/
 URL=https://curl.se/download/curl-8.24.0.tar.xz
 SHA256=fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
 TRY='/usr/bin/curl --version'
-RIGHTS=("net" "read /usr/share/ca-certificates/ca-bundle.crt")
+DEPENDS=(ca-certificates)
+RIGHTS=("net" "read /etc/ssl/cert.pem")
 
 build() {
     local stage="${OOS_TLS_STAGE:-$WORK/openssl/dest}"
     local ssl="$stage/usr"
     local license="$ssl/share/licenses/openssl/LICENSE.txt"
     local musl_notice="${OOS_MUSL_COPYRIGHT:-$ROOT/third_party/musl-src/COPYRIGHT}"
-    local ca=/usr/share/ca-certificates/ca-bundle.crt
+    local ca=/etc/ssl/cert.pem
     [ -s "$ssl/lib/libssl.a" ] && [ -s "$ssl/lib/libcrypto.a" ] && [ -r "$license" ] \
         || die "curl: build the native OpenSSL port first (stage: $stage)"
     [ -r "$musl_notice" ] || die "curl: set OOS_MUSL_COPYRIGHT to the native musl copyright file"
