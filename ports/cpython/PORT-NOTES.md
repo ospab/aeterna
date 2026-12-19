@@ -20,11 +20,22 @@ dependency. CPython links that target archive, so this bootstrap needs no other
 Tomato package at runtime. The source archive is checked against the SHA-256 published on the
 official Python 3.14.11 release page.
 
+The recipe installs target-generated Python and JSON `sysconfig` records.
+They retain the target ABI, configure feature flags, module states, and install
+paths. Build-host paths and compiler commands are not packaged. These records
+are runtime metadata, not an extension build toolchain. Building or loading
+native Python extensions in the guest is not supported by this bootstrap.
+
+On AETERNA, when `os.readlink` is unavailable, `sysconfig` makes paths absolute
+without resolving symbolic links. The current VFS does not implement symlinks.
+This does not change `os.path.realpath` or add symlink support.
+
 ## Guest checks
 
 ```sh
 python3 -V
 python3 -I -B -S -c 'print(42)'
+/usr/bin/python3 -I -B -S -c 'import sysconfig; print(sysconfig.get_config_var("MACHDEP"))'
 /usr/bin/python3 -I -B -S /usr/share/cpython/bootstrap-smoke.py
 /usr/bin/python3 -I -B -S /usr/share/cpython/mmap-smoke.py
 ```
