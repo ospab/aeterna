@@ -18,6 +18,7 @@
  */
 
 pub mod ata;
+pub mod ax210_probe;
 pub mod ahci;
 pub mod audio;
 pub mod gpu;

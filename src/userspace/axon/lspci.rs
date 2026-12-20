@@ -12,6 +12,7 @@
  * Flags:
  *   -v        verbose (add BAR info — future feature)
  *   -d XX:YY  filter by VendorID:DeviceID
+ *   --wireless list PCI network-class 0280 candidates with subsystem IDs
  *   (no args) list all
  */
 
@@ -52,6 +53,10 @@ fn parse_filter(args: &str) -> (u16, u16) {
 }
 
 pub fn run(args: &str) {
+    if args.trim() == "--wireless" {
+        list_wireless_candidates();
+        return;
+    }
     let (filter_vid, filter_did) = parse_filter(args);
     let filtering = filter_vid != 0xFFFF;
 
@@ -120,6 +125,42 @@ pub fn run(args: &str) {
     // Special callouts for key OS-relevant devices
     puts("\n");
     print_callouts();
+}
+
+/// List possible wireless adapters without probing BARs or enabling the hardware.
+fn list_wireless_candidates() {
+    let mut found = false;
+    for i in 0..crate::pci::device_count() {
+        let Some(d) = crate::pci::get_device(i) else { continue };
+        // Most PCIe Wi-Fi adapters report Network Other (0280). That class
+        // also contains non-Wi-Fi hardware. Do not treat it as a match.
+        if (d.class, d.subclass) != (0x02, 0x80) { continue; }
+        found = true;
+        puts(&format!("{:02x}:{:02x}.{} [{:04x}:{:04x}]", d.bus, d.device,
+            d.function, d.vendor_id, d.device_id));
+        let header = crate::pci::header_type(d.bus, d.device, d.function);
+        if header & 0x7f == 0 {
+            let id = crate::pci::config_read32(d.bus, d.device, d.function, 0x2c);
+            if id != u32::MAX && id as u16 != 0 {
+                puts(&format!(" subsystem [{:04x}:{:04x}]", id as u16, (id >> 16) as u16));
+            }
+        }
+        if crate::drivers::ax210_probe::is_candidate(d.vendor_id, d.device_id, d.class, d.subclass, header) {
+            let low = crate::pci::config_read32(d.bus, d.device, d.function, 0x10);
+            let high = crate::pci::config_read32(d.bus, d.device, d.function, 0x14);
+            puts(" — Intel AX210 transport candidate (not initialized)");
+            match crate::drivers::ax210_probe::assigned_bar0(low, high) {
+                Some(base) => puts(&format!(" BAR0={:#x}", base)),
+                None => puts(" BAR0 unassigned or invalid"),
+            }
+            puts("\n");
+        } else {
+            puts(" — network controller candidate (0280), Wi-Fi not verified\n");
+        }
+    }
+    if !found {
+        puts("lspci: no PCI network-class 0280 candidates (USB adapters are not listed)\n");
+    }
 }
 
 /// Print OS-relevant device summary: GPU, NIC, audio, storage.
