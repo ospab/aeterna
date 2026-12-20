@@ -712,6 +712,11 @@ fn log(msg: &str) {
 }
 
 fn main(args: liboos::Args) -> i32 {
+    let watchdog = args.getenv("SEED_WATCHDOG_FD")
+        .and_then(|fd| fd.parse::<i32>().ok())
+        .filter(|&fd| fd >= 3)
+        .map(Fd::from_raw);
+    let test_hang = watchdog.is_some() && args.getenv("SEED_CONSOLE_WATCHDOG_TEST") == Some("1");
     let mut shell = String::from("/bin/sh");
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
@@ -768,6 +773,7 @@ fn main(args: liboos::Args) -> i32 {
     let mut evbytes: Vec<u8> = Vec::new();
     let mut dialog: Option<Dialog> = None;
     let mut next_look = 0u64;
+    let mut next_heartbeat = 0u64;
 
     loop {
         // Keep the shell running.
@@ -884,6 +890,19 @@ fn main(args: liboos::Args) -> i32 {
             }
         }
         con.term.render();
+        if let Some(fd) = &watchdog {
+            let now = liboos::uptime_ticks();
+            if now >= next_heartbeat {
+                let _ = fd.write(b"\x01");
+                next_heartbeat = now + 25;
+            }
+            if test_hang && child.is_some() && now.saturating_sub(started) >= 100 {
+                liboos::println!("[consoled] watchdog self-test: hanging pid {}", liboos::getpid());
+                loop {
+                    screen::sleep_ms(1000);
+                }
+            }
+        }
         if !busy {
             screen::sleep_ms(10);
         }
