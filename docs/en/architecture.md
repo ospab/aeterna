@@ -106,12 +106,18 @@ numbers are in [System call ABI](syscall-abi.md); the code is `core/proc.rs`, `c
 
 ## Console server
 
-ROADMAP item 15, first part. By default the keyboard, the screen and the shell run in ring 3:
+With `shell=ring3`, the keyboard, screen and shell are served by user processes.
 
-- `consoled` (`user/consoled`) is started by `seed` (`restart`). It takes the framebuffer
+- `consoled` (`user/consoled`) is started by `seed` (`watchdog:5`). It takes the framebuffer
   (`screen_acquire`) and the raw keyboard (`kbd_mode`), both mapped and read in ring 3, draws
   the terminal with the kernel's font file, translates scancodes (US layout), and serves one
   terminal. It polls every 10 ms when idle and otherwise reacts at once.
+- `watchdog:N` gives the service a dedicated nonblocking pipe. The service writes heartbeat
+  bytes to the descriptor named by `SEED_WATCHDOG_FD`. Seed allows at least 10 s for the
+  first heartbeat. After N seconds of silence in steady state, seed sends SIGKILL and reaps
+  the old process before restarting with the usual backoff. Consoled sends its heartbeat
+  after handling input, output and rendering. Boot with `shell=ring3 selftest=console-watchdog`
+  to stall the first instance after starting the shell.
 - A terminal (`core/tty.rs`, syscalls 407 and 408) is two kernel pipes plus flags. `consoled`
   gets three descriptors from `tty_create`: the slave (kind Tty), and the two master ends,
   which are ordinary pipe ends. It starts `/bin/sh` with the slave as fds 0, 1 and 2. A client

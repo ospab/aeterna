@@ -519,7 +519,7 @@ fn install_console_stack() -> bool {
         for n in COREUTILS_NAMES {
             put(&alloc::format!("/bin/{}", n), COREUTILS);
         }
-        set_console_service(Some("consoled restart /usr/sbin/consoled"));
+        set_console_service(Some("consoled watchdog:5 /usr/sbin/consoled"));
         return true;
     }
     #[allow(unreachable_code)]
@@ -663,14 +663,17 @@ fn start_seed() -> Option<u32> {
             ospab_os::fs::write_file(
                 "/etc/seed.conf",
                 b"# Services started by seed at boot (docs/en/architecture.md, \"Processes\").\n\
-# name  policy  path  [arguments...]      policy: once | restart | restart:N\n",
+# name  policy  path  [arguments...]      policy: once | restart | restart:N | watchdog:N\n",
             );
         }
         let caps = alloc::vec![
             Capability::Serial, Capability::FsRead, Capability::FsWrite,
             Capability::Spawn, Capability::Framebuf, Capability::Net,
         ];
-        match ospab_os::core::elf::spawn("seed", SEED, &["/usr/sbin/seed"], caps) {
+        let args = ["/usr/sbin/seed", "--console-watchdog-test"];
+        let test = ospab_os::arch::x86_64::boot::cmdline_get("shell") == "ring3"
+            && ospab_os::arch::x86_64::boot::cmdline_get("selftest") == "console-watchdog";
+        match ospab_os::core::elf::spawn("seed", SEED, &args[..if test { 2 } else { 1 }], caps) {
             Ok(pid) => {
                 // It adopts the children of processes that exit.
                 ospab_os::core::proc::set_subreaper(pid);
