@@ -1,0 +1,231 @@
+--- a/include/uv/unix.h
++++ b/include/uv/unix.h
+@@ -65,6 +65,7 @@
+-#elif defined(__CYGWIN__) || \
+-      defined(__MSYS__)   || \
+-      defined(__HAIKU__)  || \
+-      defined(__QNX__)    || \
+-      defined(__GNU__)
+-# include "uv/posix.h"
++#elif defined(__CYGWIN__) || \
++      defined(__MSYS__)   || \
++      defined(__HAIKU__)  || \
++      defined(__QNX__)    || \
++      defined(__GNU__)    || \
++      defined(__ospab__)
++# include "uv/posix.h"
+--- a/src/unix/core.c
++++ b/src/unix/core.c
+@@ -165,2 +165,3 @@
+-  switch (handle->type) {
+-  case UV_NAMED_PIPE:
++  switch (handle->type) {
++#ifndef __ospab__
++  case UV_NAMED_PIPE:
+@@ -180,3 +181,4 @@
+-    break;
+-
+-  case UV_PREPARE:
++    break;
++#endif
++
++  case UV_PREPARE:
+@@ -201,2 +203,3 @@
+-
+-  case UV_PROCESS:
++
++#ifndef __ospab__
++  case UV_PROCESS:
+@@ -217,3 +220,4 @@
+-    break;
+-
+-  case UV_POLL:
++    break;
++#endif
++
++  case UV_POLL:
+@@ -222,2 +226,3 @@
+-
+-  case UV_FS_POLL:
++
++#ifndef __ospab__
++  case UV_FS_POLL:
+@@ -231,3 +236,4 @@
+-    break;
+-
+-  default:
++    break;
++#endif
++
++  default:
+@@ -305,2 +311,4 @@
+-static void uv__finish_close(uv_handle_t* handle) {
+-  uv_signal_t* sh;
++static void uv__finish_close(uv_handle_t* handle) {
++#ifndef __ospab__
++  uv_signal_t* sh;
++#endif
+@@ -329,2 +337,3 @@
+-
+-    case UV_SIGNAL:
++
++#ifndef __ospab__
++    case UV_SIGNAL:
+@@ -352,3 +361,4 @@
+-      break;
+-
+-    default:
++      break;
++#endif
++
++    default:
+--- a/src/unix/loop.c
++++ b/src/unix/loop.c
+@@ -83,1 +83,2 @@
+-  uv__signal_global_once_init();
++#ifndef __ospab__
++  uv__signal_global_once_init();
+@@ -86,2 +87,3 @@
+-    goto fail_signal_init;
+-  uv__queue_init(&loop->process_handles);
++    goto fail_signal_init;
++#endif
++  uv__queue_init(&loop->process_handles);
+@@ -97,1 +99,2 @@
+-  err = uv_async_init(loop, &loop->wq_async, uv__work_done);
++#ifndef __ospab__
++  err = uv_async_init(loop, &loop->wq_async, uv__work_done);
+@@ -108,2 +111,7 @@
+-
+-fail_mutex_init:
++
++#else
++  /* No work queue until the native libc can create worker threads. */
++  return 0;
++#endif
++
++fail_mutex_init:
+@@ -113,3 +121,5 @@
+-  uv__signal_loop_cleanup(loop);
+-
+-fail_signal_init:
++#ifndef __ospab__
++  uv__signal_loop_cleanup(loop);
++
++fail_signal_init:
++#endif
+@@ -134,1 +144,5 @@
+-int uv_loop_fork(uv_loop_t* loop) {
++int uv_loop_fork(uv_loop_t* loop) {
++#ifdef __ospab__
++  (void) loop;
++  return UV_ENOSYS;
++#else
+@@ -165,5 +179,6 @@
+-  return 0;
+-}
+-
+-
+-void uv__loop_close(uv_loop_t* loop) {
++  return 0;
++#endif
++}
++
++
++void uv__loop_close(uv_loop_t* loop) {
+@@ -172,2 +187,4 @@
+-  uv__signal_loop_cleanup(loop);
+-  uv__platform_loop_delete(loop);
++#ifndef __ospab__
++  uv__signal_loop_cleanup(loop);
++#endif
++  uv__platform_loop_delete(loop);
+@@ -231,2 +248,5 @@
+-
+-  if (option != UV_LOOP_BLOCK_SIGNAL)
++
++#ifdef __ospab__
++  return UV_ENOSYS;
++#else
++  if (option != UV_LOOP_BLOCK_SIGNAL)
+@@ -237,2 +257,3 @@
+-  return 0;
+-}
++  return 0;
++#endif
++}
+--- a/src/unix/poll.c
++++ b/src/unix/poll.c
+@@ -119,3 +119,9 @@
+-  int events;
+-
+-  assert((pevents & ~(UV_READABLE | UV_WRITABLE | UV_DISCONNECT |
++  int events;
++#ifdef __ospab__
++  int err;
++
++  if (pevents & (UV_DISCONNECT | UV_PRIORITIZED))
++    return UV_ENOTSUP;
++#endif
++
++  assert((pevents & ~(UV_READABLE | UV_WRITABLE | UV_DISCONNECT |
+@@ -151,1 +157,9 @@
+-  uv__io_start(handle->loop, &handle->io_watcher, events);
++#ifdef __ospab__
++  err = uv__io_start(handle->loop, &handle->io_watcher, events);
++  if (err) {
++    uv__poll_stop(handle);
++    return err;
++  }
++#else
++  uv__io_start(handle->loop, &handle->io_watcher, events);
++#endif
+--- a/src/unix/posix-poll.c
++++ b/src/unix/posix-poll.c
+@@ -151,4 +151,10 @@
+-  if (loop->nfds == 0) {
+-    assert(uv__queue_empty(&loop->watcher_queue));
+-    return;
+-  }
++#ifdef __ospab__
++  /* Native poll supports a finite timeout with zero descriptors. */
++  if (loop->nfds == 0 && timeout <= 0)
++    return;
++#else
++  if (loop->nfds == 0) {
++    assert(uv__queue_empty(&loop->watcher_queue));
++    return;
++  }
++#endif
+@@ -289,1 +295,9 @@
+-      pe->revents &= w->pevents | POLLERR | POLLHUP;
++#ifdef __ospab__
++      if (pe->revents & POLLNVAL)
++        pe->revents = POLLERR;
++      if (pe->revents & POLLHUP) {
++        pe->revents &= ~POLLHUP;
++        pe->revents |= w->pevents & POLLIN ? POLLIN : POLLERR;
++      }
++#endif
++      pe->revents &= w->pevents | POLLERR | POLLHUP;
+--- a/src/uv-common.c
++++ b/src/uv-common.c
+@@ -970,14 +970,18 @@
++#ifdef __ospab__
++  /* This build has no process-title state, signals or worker pool. */
++#else
+   static int was_shutdown;
+ 
+   if (uv__exchange_int_relaxed(&was_shutdown, 1))
+     return;
+ 
+   uv__process_title_cleanup();
+   uv__signal_cleanup();
+ #ifdef __MVS__
+   /* TODO(itodorov) - zos: revisit when Woz compiler is available. */
+   uv__os390_cleanup();
+ #else
+   uv__threadpool_cleanup();
+ #endif
++#endif
+ }
