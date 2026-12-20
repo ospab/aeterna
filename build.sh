@@ -35,8 +35,7 @@ BUILD_IMAGE=false
 # User-configurable: specify which packages from apps/dist/ to bundle into the ISO.
 # Example: ISO_PACKAGES="desktop testbox ostp" (or a file name: desktop-0.2.0.tmt).
 # Leave empty ("") to build an ISO without bundled packages.
-ISO_PACKAGES="${ISO_PACKAGES-desktop ostp surf sysmon testbox tomato-gui c-examples lua drv-e1000 drv-rtl8139 tcc calc drift}"
-export ISO_PACKAGES
+if [ "${ISO_PACKAGES+x}" = x ]; then export ISO_PACKAGES; fi
 
 # --- Auto-increment ISO number ---
 mkdir -p "$ISOS_DIR"
@@ -99,7 +98,7 @@ else
 fi
 
 # --- Build apps & packaging for ISO (apps/, target x86_64-unknown-oos) ---
-if [ "$BUILD_ISO" = true ] && [ -n "$ISO_PACKAGES" ]; then
+if [ "$BUILD_ISO" = true ] && [ -n "${ISO_PACKAGES-all}" ]; then
     echo "--- Building apps and updating ISO packages ---"
     ( cd "$PROJECT_ROOT/apps" && env -u RUSTFLAGS cargo +$NIGHTLY build --release ) || {
         echo "WARN: some apps failed to build; proceeding with existing packages in apps/dist"

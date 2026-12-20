@@ -209,7 +209,7 @@ VMware NAT it is the PC's address on the NAT network (VMnet8). Your firewall mus
 0
 ```
 
-(`curl -o FILE URL` writes the body to a file, up to 512 KiB.)
+(`curl -o FILE URL` writes the body to a file, up to 64 MiB.)
 
 `tomato install` treats a target that ends in `.tmt` or contains `/` as a local file. It checks the
 checksum stored in the file. It does not check a signature: a local file is trusted because you

@@ -52,9 +52,9 @@ ISO_PACKAGES="desktop testbox ostp" ./build.sh
 ISO_PACKAGES="" ./build.sh          # no packages
 ```
 
-- The ISO carries all selected application packages in one boot module. There is no 13-package
-  limit; the size of the boot medium, the EFI image and available RAM still matter.
-- The host `tmt` tool compresses that catalog when it helps fit the small EFI image. Package
+- By default, the ISO takes the application packages in `apps/dist/`. It carries them as one
+  boot module in the ISO9660 tree. The catalog takes space on the medium and in RAM.
+- The host `tmt` tool compresses the catalog. Package
   bytes and checksums are unchanged after unpacking. This is not package signing.
 - A requested package that is not in `apps/dist/` stops the build. System-update packages are
   not boot application packages.

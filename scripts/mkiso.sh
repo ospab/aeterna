@@ -72,7 +72,7 @@ fi
 # EFI system image: FAT16 (firmware reads FAT12/16/32 on removable media), payload + 4 MiB, at least
 # 16 MiB. It must stay below 32 MiB: the El Torito sector count is 16 bits (65535 sectors) and
 # some firmware (OVMF) refuses a FAT volume larger than that.
-PAYLOAD_KB=$(du -sk "$STAGE/root" | cut -f1)
+PAYLOAD_KB=$(du -skc "$STAGE/root/boot" "$STAGE/root/EFI" | tail -n 1 | cut -f1)
 IMG_MB=$(( PAYLOAD_KB / 1024 + 4 ))
 [ "$IMG_MB" -lt 16 ] && IMG_MB=16
 [ "$IMG_MB" -gt 31 ] && { echo "payload too big for the 31 MiB EFI image ($PAYLOAD_KB KiB)" >&2; exit 1; }
@@ -81,10 +81,6 @@ dd if=/dev/zero of="$IMG" bs=1M count="$IMG_MB" status=none
 mkfs.vfat -F 16 -n OSPAB "$IMG" >/dev/null
 export MTOOLS_SKIP_CHECK=1
 mmd -i "$IMG" ::/EFI ::/EFI/BOOT ::/EFI/OSPAB ::/boot
-if [ -d "$STAGE/root/packages" ]; then
-    mmd -i "$IMG" ::/packages
-    mcopy -i "$IMG" "$STAGE/root/packages/pkgset.tpa" ::/packages/pkgset.tpa
-fi
 mcopy -i "$IMG" "$STAGE/root/EFI/BOOT/BOOTX64.EFI"   ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$IMG" "$STAGE/root/EFI/OSPAB/OSPABLDR.EFI" ::/EFI/OSPAB/OSPABLDR.EFI
 mcopy -i "$IMG" "$STAGE/root/boot/KERNEL"            ::/boot/KERNEL

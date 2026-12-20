@@ -721,7 +721,7 @@ fn decode_chunked(data: &[u8]) -> alloc::vec::Vec<u8> {
 }
 
 /// Upper bound on a buffered HTTP response.
-const MAX_RESPONSE: usize = 512 * 1024;
+const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 
 /// True once `acc` holds a complete HTTP response (by Content-Length, the
 /// final chunk, or headers-only for HEAD / bodiless statuses). Used to stop
@@ -929,17 +929,19 @@ pub fn cmd_curl(args: &[alloc::string::String]) {
                     if check_ctrl_c() { dim("\n[interrupted]\n"); tls.close(); return; }
                     match tls.recv(&mut buf, 1000) {
                         Ok(0)  => break,
-                        Ok(n)  => acc.extend_from_slice(&buf[..n]),
+                        Ok(n) if n <= MAX_RESPONSE - acc.len() && acc.try_reserve(n).is_ok() => {
+                            acc.extend_from_slice(&buf[..n]);
+                        }
+                        Ok(_) => {
+                            if !silent { err("curl: response exceeds the buffer or available memory\n"); }
+                            tls.close();
+                            return;
+                        }
                         Err(e) => {
                             if !silent { err("curl: "); err(e); err(" (response may be incomplete)\n"); }
                             tls.close();
                             return;
                         }
-                    }
-                    if acc.len() > MAX_RESPONSE {
-                        if !silent { err("curl: response truncated at 512 KiB\n"); }
-                        tls.close();
-                        return;
                     }
                     if http_response_complete(&acc, head_only) { break; }
                 }
@@ -961,17 +963,19 @@ pub fn cmd_curl(args: &[alloc::string::String]) {
                     }
                     match crate::userspace::net::tcp::tcp_recv(conn, &mut buf, 1000) {
                         Ok(0) => break,
-                        Ok(n) => acc.extend_from_slice(&buf[..n]),
+                        Ok(n) if n <= MAX_RESPONSE - acc.len() && acc.try_reserve(n).is_ok() => {
+                            acc.extend_from_slice(&buf[..n]);
+                        }
+                        Ok(_) => {
+                            if !silent { err("curl: response exceeds the buffer or available memory\n"); }
+                            crate::userspace::net::tcp::tcp_close(conn);
+                            return;
+                        }
                         Err(e) => {
                             if !silent { err("curl: recv: "); err(e.as_str()); err(" (response may be incomplete)\n"); }
                             crate::userspace::net::tcp::tcp_close(conn);
                             return;
                         }
-                    }
-                    if acc.len() > MAX_RESPONSE {
-                        if !silent { err("curl: response truncated at 512 KiB\n"); }
-                        crate::userspace::net::tcp::tcp_close(conn);
-                        return;
                     }
                     if http_response_complete(&acc, head_only) { break; }
                 }
@@ -1062,10 +1066,12 @@ pub fn cmd_curl(args: &[alloc::string::String]) {
         }
 
         // ── Decode body ───────────────────────────────────────────────────────
+        let decoded_body;
         let body = if is_chunked {
-            decode_chunked(body_raw)
+            decoded_body = decode_chunked(body_raw);
+            decoded_body.as_slice()
         } else {
-            body_raw.to_vec()
+            body_raw
         };
 
         // ── Display based on mode ─────────────────────────────────────────────
