@@ -19,12 +19,14 @@ extern crate std;
 pub mod browser;
 pub mod charset;
 pub mod css;
+pub mod dom_edit;
 pub mod html;
 pub mod i18n;
 pub mod inflate;
 pub mod png;
 pub mod profile;
 pub mod layout;
+pub mod script_document;
 pub mod url;
 
 pub use browser::{Doc, Fetcher, Nav, Response};
