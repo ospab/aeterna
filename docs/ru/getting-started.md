@@ -56,8 +56,9 @@ qemu-system-x86_64 -cdrom isos/ospab-os-v2-N.iso -m 512M -serial stdio
 [ FAIL ] ...
 ```
 
-`--` значит, что необязательного устройства нет, и это нормально. Загрузка заканчивается строками
-`[  OK  ] Ring 3 self-test: N checks passed` и `[  OK  ] Console: ready`.
+`--` значит, что необязательного устройства нет, и это нормально. Перед запуском консоли ядро
+пишет `[  OK  ] Ring 3 self-test: N checks passed`. Дождитесь приглашения оболочки или входа
+в систему, а не только сообщения о запуске оболочки.
 
 ## Первые команды
 
@@ -67,7 +68,7 @@ qemu-system-x86_64 -cdrom isos/ospab-os-v2-N.iso -m 512M -serial stdio
 # uname -a             версия ядра и номер сборки
 # date                 местное время; date -e — секунды с 2012-08-09
 # ip addr              сетевой адрес
-# curl ipinfo.io       настоящий HTTPS-запрос
+# curl https://ipinfo.io    запрос по HTTPS
 # tomato update           синхронизировать репозиторий пакетов
 # install              установить на диск
 # shutdown             выключить через ACPI

@@ -1,0 +1,15 @@
+name = "tomato-gui"
+version = "0.2.1"
+description = "Self-test of the Packages window of the desktop"
+arch = "x86_64"
+gui = true
+depends = []
+rights = ["session"]
+
+[[files]]
+src = "../target/x86_64-unknown-oos/release/tomato-gui"
+dest = "/usr/bin/tomato-gui"
+
+[[files]]
+src = "tomato.desktop"
+dest = "/usr/share/applications/tomato.desktop"

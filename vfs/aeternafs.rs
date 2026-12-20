@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ::aeternafs::{BlockDevice, Error, Fs, FsckReport, IoError, BLOCK_SIZE};
 
-use super::{DirEntry, FileSystem, NodeType};
+use super::{DirEntry, FileSystem, NodeType, Times};
 use crate::core::sync::Mutex;
 
 type AResult<T> = core::result::Result<T, Error>;
@@ -225,7 +225,8 @@ impl AeFs {
         };
         let v = match g.0.as_mut() { Some(v) => v, None => return false };
         if !self.dirty.load(Ordering::Acquire) { return true; }
-        if super::disk_sync::is_read_only() { return false; }
+        // `persist=ro` is about the files of the system, not about disks the user mounts.
+        if self.is_root && super::disk_sync::is_read_only() { return false; }
         v.set_time(crate::time::now());
         match v.commit() {
             Ok(()) => {
@@ -299,7 +300,23 @@ impl AeFs {
         self.run(false, |v| v.snapshot_list())
     }
 
-    /// Give the device back (unmount). Commits first.
+    /// Give the device back (unmount). Commits first; false: that failed, the volume stays.
+    pub fn close(&'static self) -> bool {
+        if !self.commit(true) { return false; }
+        let gone = {
+            let mut g = self.vol.lock();
+            // A change that came in after the commit.
+            if let (true, Some(v)) = (self.is_dirty(), g.0.as_mut()) {
+                if v.commit().is_err() { return false; }
+            }
+            self.dirty.store(false, Ordering::Release);
+            g.0.take()
+        };
+        drop(gone);
+        VOLS.lock().retain(|v| !core::ptr::eq(*v, self));
+        true
+    }
+
     pub fn disk_index(&self) -> usize {
         self.disk
     }
@@ -450,6 +467,31 @@ impl FileSystem for AeFs {
         }).ok()
     }
 
+    fn truncate(&self, path: &str, size: usize) -> bool {
+        let p = norm(path);
+        self.run(true, |v| {
+            let i = v.resolve(&p)?;
+            v.truncate(i, size as u64)
+        }).is_ok()
+    }
+
+    fn times(&self, path: &str) -> Option<Times> {
+        let p = norm(path);
+        self.run(false, |v| {
+            let i = v.resolve(&p)?;
+            let st = v.stat(i)?;
+            Ok(Times { atime: st.atime, mtime: st.mtime, ctime: st.ctime })
+        }).ok()
+    }
+
+    fn set_times(&self, path: &str, atime: i64, mtime: i64) -> bool {
+        let p = norm(path);
+        self.run(true, |v| {
+            let i = v.resolve(&p)?;
+            v.set_times(i, atime, mtime)
+        }).is_ok()
+    }
+
     fn remove(&self, path: &str) -> bool {
         let p = norm(path);
         if p == "/" { return false; }
@@ -550,8 +592,9 @@ pub fn tick() {
 /// Before reboot or power-off, also from the power-button interrupt: commit what can be
 /// committed without waiting for a lock that the interrupted code may hold.
 pub fn flush_for_power() {
-    if super::disk_sync::is_read_only() { return; }
+    super::volumes::flush_for_power();
     for v in volumes() {
+        if v.is_root && super::disk_sync::is_read_only() { continue; }
         if v.is_dirty() && !v.commit(false) {
             log("[AeternaFS] power: volume busy or commit failed, last changes may be lost\r\n");
         }

@@ -60,9 +60,15 @@ pub fn last_snapshot_bytes() -> usize {
     super::aeternafs::root_volume_info().map_or(0, |i| ((i.total_blocks - i.free_blocks) * 4096) as usize)
 }
 
-/// Choose the primary persistence disk: prefer AHCI, else first disk.
+/// Choose the primary persistence disk: one with an AETERNA partition (another disk that was
+/// added must not hide the installed system), else AHCI, else the first disk.
 pub fn select_disk() -> Option<(usize, crate::drivers::DiskKind, usize)> {
     let total = crate::drivers::disk_count();
+    let ahci_last = |i: &usize| crate::drivers::disk_info(*i).map_or(true, |d| d.kind != crate::drivers::DiskKind::Ahci);
+    if let Some(i) = (0..total).filter(|&i| area(i).is_some_and(|a| a.gpt)).min_by_key(ahci_last) {
+        let kind = crate::drivers::disk_info(i)?.kind;
+        return Some((i, kind, crate::drivers::disk_info_count_before(i, kind)));
+    }
     for i in 0..total {
         if let Some(info) = crate::drivers::disk_info(i) {
             if info.kind == crate::drivers::DiskKind::Ahci {
@@ -269,15 +275,17 @@ pub fn is_read_only() -> bool {
 /// Are there changes that are not committed to disk yet?
 #[inline]
 pub fn is_dirty() -> bool {
-    super::aeternafs::any_dirty()
+    super::aeternafs::any_dirty() || super::volumes::any_dirty()
 }
 
-/// Commit the persistent volume now (`sync`). Returns true when nothing is left uncommitted.
+/// Commit every volume now (`sync`). Returns true when nothing is left uncommitted.
 pub fn sync_filesystem() -> bool {
-    super::aeternafs::sync_all()
+    let fat = super::volumes::sync_all();
+    super::aeternafs::sync_all() && fat
 }
 
 /// Time-based commit. Called from the shell idle loop and from the commit thread.
 pub fn deferred_tick() {
     super::aeternafs::tick();
+    super::volumes::tick();
 }

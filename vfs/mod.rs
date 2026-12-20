@@ -28,6 +28,7 @@ pub mod cow;
 pub mod aeternafs;
 pub mod persist;
 pub mod procfs;
+pub mod volumes;
 
 // Re-export RamNode for disk_sync (old snapshot reader)
 pub use ramfs::RamNode;
@@ -82,6 +83,14 @@ pub struct DirEntry {
     pub size: usize,
 }
 
+/// When something was read, changed and (its entry) changed, in nanoseconds of `crate::time`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Times {
+    pub atime: i64,
+    pub mtime: i64,
+    pub ctime: i64,
+}
+
 // ─── Filesystem trait ───────────────────────────────────────────────────────
 
 /// Trait that every filesystem implementation must provide.
@@ -130,6 +139,20 @@ pub trait FileSystem: Send + Sync {
 
     /// Rename/move a file or directory. Returns true on success.
     fn rename(&self, _from: &str, _to: &str) -> bool { false }
+
+    /// Cut a file to `size` bytes or extend it with zeros. The file must exist.
+    fn truncate(&self, path: &str, size: usize) -> bool {
+        let Some(mut data) = self.read_file(path) else { return false };
+        if size > data.len() && data.try_reserve_exact(size - data.len()).is_err() { return false; }
+        data.resize(size, 0);
+        self.write_file(path, &data)
+    }
+
+    /// The times of a path. None: this filesystem does not know them.
+    fn times(&self, _path: &str) -> Option<Times> { None }
+
+    /// Set the time of the last access and of the last change.
+    fn set_times(&self, _path: &str, _atime: i64, _mtime: i64) -> bool { false }
 }
 
 // ─── Userspace FS Proxy ──────────────────────────────────────────────────────
@@ -257,6 +280,22 @@ pub fn mount(path: &str, fs: &'static dyn FileSystem) -> bool {
     true
 }
 
+/// Take a filesystem out of the tree. It is given back; nothing is written here
+/// (vfs/volumes.rs does that).
+pub fn unmount(path: &str) -> Option<&'static dyn FileSystem> {
+    let gone = {
+        let mut mounts = MOUNTS.lock();
+        let i = mounts.iter().position(|m| m.path == path && path != "/")?;
+        mounts.remove(i)
+    };
+    Some(gone.fs)
+}
+
+/// Every path where something is mounted.
+pub fn mounts() -> Vec<String> {
+    MOUNTS.lock().iter().map(|m| m.path.clone()).collect()
+}
+
 /// Register a userspace process as a filesystem server for a given path.
 pub fn register_userspace_fs(path: &str, server_pid: u32, channel_id: u32) -> bool {
     let name = alloc::format!("userfs-{}", server_pid);
@@ -297,9 +336,16 @@ fn resolve(path: &str) -> Option<(&'static dyn FileSystem, String)> {
 }
 
 // ─── Public VFS operations ──────────────────────────────────────────────────
+//
+// They obey the user whose session the current task belongs to (core/rights.rs, `allowed`). A
+// path that is closed to this user behaves like one that cannot be read or written; `exists` and
+// `stat` still see it.
+
+use crate::core::rights::allowed;
 
 /// Read the entire contents of a file. Returns None if not found.
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
+    if !allowed(path, false) { return None; }
     let (fs, rel) = resolve(path)?;
     fs.read_file(&rel)
 }
@@ -307,6 +353,7 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
 /// Write data to a file (overwrite). Returns true on success.
 /// Special path: /dev/audio → routed directly to HDA DMA ring buffer.
 pub fn write_file(path: &str, data: &[u8]) -> bool {
+    if !allowed(path, true) { return false; }
     // /dev/audio: bypass RamFS, stream directly to audio driver
     if path == "/dev/audio" {
         crate::drivers::audio::write_pcm(data);
@@ -320,6 +367,7 @@ pub fn write_file(path: &str, data: &[u8]) -> bool {
 
 /// Append data to a file. Returns true on success.
 pub fn append_file(path: &str, data: &[u8]) -> bool {
+    if !allowed(path, true) { return false; }
     match resolve(path) {
         Some((fs, rel)) => fs.append_file(&rel, data),
         None => false,
@@ -328,12 +376,14 @@ pub fn append_file(path: &str, data: &[u8]) -> bool {
 
 /// List directory entries. Returns None if directory not found.
 pub fn readdir(path: &str) -> Option<Vec<DirEntry>> {
+    if !allowed(path, false) { return None; }
     let (fs, rel) = resolve(path)?;
     fs.readdir(&rel)
 }
 
 /// Create a directory. Returns true on success.
 pub fn mkdir(path: &str) -> bool {
+    if !allowed(path, true) { return false; }
     match resolve(path) {
         Some((fs, rel)) => fs.mkdir(&rel),
         None => false,
@@ -342,6 +392,7 @@ pub fn mkdir(path: &str) -> bool {
 
 /// Create an empty file (touch). Returns true on success.
 pub fn touch(path: &str) -> bool {
+    if !allowed(path, true) { return false; }
     match resolve(path) {
         Some((fs, rel)) => fs.touch(&rel),
         None => false,
@@ -362,8 +413,35 @@ pub fn stat(path: &str) -> Option<DirEntry> {
     fs.stat(&rel)
 }
 
+/// The times of a path. Where the filesystem has none: the start of the system.
+pub fn times(path: &str) -> Option<Times> {
+    let (fs, rel) = resolve(path)?;
+    fs.times(&rel).or_else(|| {
+        let boot = crate::time::now().saturating_sub(crate::time::monotonic_ns() as i64);
+        fs.exists(&rel).then_some(Times { atime: boot, mtime: boot, ctime: boot })
+    })
+}
+
+/// Set the times of a path. False: not allowed, or the filesystem does not keep them.
+pub fn set_times(path: &str, atime: i64, mtime: i64) -> bool {
+    if !allowed(path, true) { return false; }
+    resolve(path).map_or(false, |(fs, rel)| fs.set_times(&rel, atime, mtime))
+}
+
+/// Cut a file to `size` bytes or extend it with zeros.
+pub fn truncate(path: &str, size: usize) -> bool {
+    if !allowed(path, true) { return false; }
+    truncate_open(path, size)
+}
+
+/// [`truncate`] for a file that is open for writing: the right was checked then.
+pub fn truncate_open(path: &str, size: usize) -> bool {
+    resolve(path).map_or(false, |(fs, rel)| fs.truncate(&rel, size))
+}
+
 /// Remove a file
 pub fn remove(path: &str) -> bool {
+    if !allowed(path, true) { return false; }
     match resolve(path) {
         Some((fs, rel)) => fs.remove(&rel),
         None => false,
@@ -372,12 +450,13 @@ pub fn remove(path: &str) -> bool {
 
 /// Rename/move a file or directory
 pub fn rename(from: &str, to: &str) -> bool {
+    if !allowed(from, true) || !allowed(to, true) { return false; }
     match resolve(from) {
         Some((fs, rel_from)) => {
-            // Compute relative 'to' path within the same mount
+            // Only within one filesystem; a move to another one is a copy (mv does it).
             let rel_to = match resolve(to) {
-                Some((_, rel)) => rel,
-                None => return false,
+                Some((fs_to, rel)) if core::ptr::addr_eq(fs as *const _, fs_to as *const _) => rel,
+                _ => return false,
             };
             fs.rename(&rel_from, &rel_to)
         }
@@ -387,12 +466,17 @@ pub fn rename(from: &str, to: &str) -> bool {
 
 // ─── File descriptor operations ─────────────────────────────────────────────
 //
-// The table belongs to the calling task (core/fd.rs, in its control block). fd 0, 1, 2 are
-// the standard streams and are handled by the syscall layer; files start at fd 3. The table
-// is touched only briefly under the scheduler lock; the file I/O itself runs without a lock.
+// The table belongs to the calling task (core/fd.rs, in its control block). The system calls
+// (core/syscall) look up the open-file object of a descriptor and call `file_read`,
+// `file_write` and `file_seek` on it. The `sys_*` functions below are the in-kernel API for
+// kernel threads (the console, DOOM): they use descriptors from 3 up and return -1 on any
+// error. The table is touched only briefly under the scheduler lock; the file I/O itself
+// runs without a lock. Objects are never dropped under that lock (core/fd.rs).
 
-use crate::core::fd::OpenFile;
+use crate::core::fd::{Kind, Ofd, VfsFile};
 use crate::core::scheduler::with_current_fds;
+use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
 
 /// Open a file for the current task, returning a file descriptor number.
 /// flags: 0 = read, 1 = write, 2 = read+write
@@ -406,57 +490,148 @@ pub const OPEN_READ_WRITE: u64 = 2;
 /// With a write mode: start at the end of the file and keep its contents.
 pub const OPEN_APPEND: u64 = 4;
 
-pub fn sys_open(path: &str, flags: u64) -> i64 {
+pub fn open_file(path: &str, flags: u64) -> Option<Arc<Ofd>> {
     let mode = flags & 3;
     let append = flags & OPEN_APPEND != 0;
     if mode == 3 || flags & !7 != 0 {
-        return -1;
+        return None;
     }
     let readable = mode == OPEN_READ || mode == OPEN_READ_WRITE;
     let writable = mode != OPEN_READ;
+    if readable && !allowed(path, false) || writable && !allowed(path, true) {
+        return None;
+    }
 
     if !exists(path) {
         if !writable || !touch(path) {
-            return -1;
+            return None;
         }
     } else if mode == OPEN_WRITE && !append {
         if !write_file(path, &[]) {
-            return -1;
+            return None;
         }
     }
 
     let offset = if append { stat(path).map_or(0, |e| e.size) } else { 0 };
-    let file = OpenFile { path: String::from(path), offset, readable, writable, dirty: false };
-    match with_current_fds(|t| t.alloc(file)) {
+    Some(Ofd::file(path, offset, readable, writable))
+}
+
+/// Open a file and install it in the current task's table at the lowest free descriptor
+/// from `min`. None on error or when the table is full.
+pub fn open_into_table(path: &str, flags: u64, min: usize, cloexec: bool) -> Option<usize> {
+    // open_file can create or truncate a file. Check for space before that I/O.
+    // There is one thread per process, so only this caller can change its table.
+    let slot = with_current_fds(|t| t.lowest_free_from(min))?;
+    let ofd = open_file(path, flags)?;
+    // On failure the object comes back out of the closure inside the Option and is dropped
+    // here, outside the lock.
+    let (fd, rejected) = with_current_fds(|t| match t.alloc_from(slot, ofd.clone(), cloexec) {
+        Some(fd) => (Some(fd), None),
+        None => (None, Some(ofd)),
+    });
+    drop(rejected);
+    fd
+}
+
+pub fn sys_open(path: &str, flags: u64) -> i64 {
+    match open_into_table(path, flags, 3, false) {
         Some(fd) => fd as i64,
-        None => -1, // No FDs available
+        None => -1,
     }
+}
+
+/// The open-file object behind descriptor `fd` of the current task.
+pub fn current_ofd(fd: usize) -> Option<Arc<Ofd>> {
+    with_current_fds(|t| t.get(fd))
+}
+
+/// A borrowed open-file object that holds no reference of its own.
+///
+/// A system call that sleeps (pipe read or write) must not keep an `Arc` on its kernel
+/// stack: if the process is killed while asleep, the stack is freed without running
+/// destructors and the reference would leak, keeping a pipe end open for ever. The table
+/// of the calling process keeps the object alive instead. That is sound because a process
+/// has one thread: nobody can close or replace its descriptors while it sleeps in a call,
+/// and its table is dropped only after the process is dead.
+pub struct OfdRef(*const Ofd);
+
+impl core::ops::Deref for OfdRef {
+    type Target = Ofd;
+    fn deref(&self) -> &Ofd {
+        // SAFETY: see the type's documentation.
+        unsafe { &*self.0 }
+    }
+}
+
+/// Like `current_ofd`, without taking a reference.
+pub fn current_ofd_ref(fd: usize) -> Option<OfdRef> {
+    let a = with_current_fds(|t| t.get(fd))?;
+    let p = Arc::as_ptr(&a);
+    drop(a); // the table still holds one
+    Some(OfdRef(p))
+}
+
+/// Read from an open file at its shared offset. Returns bytes read (0 at the end), -1 on error.
+pub fn file_read(f: &VfsFile, buf: &mut [u8]) -> i64 {
+    if !f.readable {
+        return -1;
+    }
+    let (fs, rel_path) = match resolve(&f.path) {
+        Some(res) => res,
+        None => return -1,
+    };
+    let offset = f.offset.load(Ordering::Relaxed);
+    match fs.read_at(&rel_path, offset, buf) {
+        Some(n) => {
+            f.offset.store(offset + n, Ordering::Relaxed);
+            n as i64
+        }
+        None => -1,
+    }
+}
+
+/// Write to an open file at its shared offset. Returns bytes written, -1 on error.
+pub fn file_write(f: &VfsFile, data: &[u8]) -> i64 {
+    if !f.writable {
+        return -1;
+    }
+    let (fs, rel_path) = match resolve(&f.path) {
+        Some(res) => res,
+        None => return -1,
+    };
+    let offset = f.offset.load(Ordering::Relaxed);
+    if fs.write_at(&rel_path, offset, data) {
+        f.offset.store(offset + data.len(), Ordering::Relaxed);
+        f.dirty.store(true, Ordering::Relaxed);
+        data.len() as i64
+    } else {
+        -1
+    }
+}
+
+/// Move the offset of an open file. whence: 0 = SEEK_SET, 1 = SEEK_CUR, 2 = SEEK_END.
+/// Returns the new offset or -1.
+pub fn file_seek(f: &VfsFile, offset: i64, whence: i32) -> i64 {
+    let new_pos = match whence {
+        0 => offset,
+        1 => f.offset.load(Ordering::Relaxed) as i64 + offset,
+        2 => stat(&f.path).map_or(0i64, |e| e.size as i64) + offset,
+        _ => return -1,
+    };
+    if new_pos < 0 {
+        return -1;
+    }
+    f.offset.store(new_pos as usize, Ordering::Relaxed);
+    new_pos
 }
 
 /// Read from a file descriptor into a buffer. Returns bytes read.
 pub fn sys_read(fd: usize, buf: &mut [u8]) -> i64 {
-    let (path, offset) = match with_current_fds(|t| {
-        t.get(fd).filter(|f| f.readable).map(|f| (f.path.clone(), f.offset))
-    }) {
-        Some(x) => x,
-        None => return -1,
-    };
-
-    // Resolve absolute VFS path to (filesystem, RelativePath)
-    let (fs, rel_path) = match resolve(&path) {
-        Some(res) => res,
-        None => return -1,
-    };
-
-    match fs.read_at(&rel_path, offset, buf) {
-        Some(n) => {
-            with_current_fds(|t| {
-                if let Some(f) = t.get_mut(fd) {
-                    f.offset = offset + n;
-                }
-            });
-            n as i64
-        }
+    match current_ofd(fd) {
+        Some(o) => match &o.kind {
+            Kind::File(f) => file_read(f, buf),
+            _ => -1,
+        },
         None => -1,
     }
 }
@@ -472,29 +647,12 @@ pub fn sys_write(fd: usize, data: &[u8]) -> i64 {
         return data.len() as i64;
     }
 
-    let (path, offset) = match with_current_fds(|t| {
-        t.get(fd).filter(|f| f.writable).map(|f| (f.path.clone(), f.offset))
-    }) {
-        Some(x) => x,
-        None => return -1,
-    };
-
-    // Resolve absolute VFS path to (filesystem, RelativePath)
-    let (fs, rel_path) = match resolve(&path) {
-        Some(res) => res,
-        None => return -1,
-    };
-
-    if fs.write_at(&rel_path, offset, data) {
-        with_current_fds(|t| {
-            if let Some(f) = t.get_mut(fd) {
-                f.offset = offset + data.len();
-                f.dirty = true;
-            }
-        });
-        data.len() as i64
-    } else {
-        -1
+    match current_ofd(fd) {
+        Some(o) => match &o.kind {
+            Kind::File(f) => file_write(f, data),
+            _ => -1,
+        },
+        None => -1,
     }
 }
 
@@ -503,44 +661,27 @@ pub fn sys_write(fd: usize, data: &[u8]) -> i64 {
 /// when the previous session exited via longjmp (bypassing fclose).
 pub fn close_all_vfs_fds() {
     // No forced sync here — deferred_tick() will flush within ~10 s.
-    with_current_fds(|t| t.close_files());
+    let closed = with_current_fds(|t| t.close_from(3));
+    drop(closed); // outside the table's lock
 }
 
 /// Close a file descriptor of the current task.
 pub fn sys_close(fd: usize) -> i64 {
     // The deferred timer in the terminal idle loop flushes to disk ~10 s after the last
     // write. No blocking sync here.
-    if with_current_fds(|t| t.close(fd)) { 0 } else { -1 }
+    let closed = with_current_fds(|t| t.close(fd));
+    if closed.is_some() { 0 } else { -1 }
 }
 
 /// Seek within a file descriptor.
 /// whence: 0 = SEEK_SET, 1 = SEEK_CUR, 2 = SEEK_END.
 /// Returns new offset or -1 on error.
 pub fn sys_seek(fd: usize, offset: i64, whence: i32) -> i64 {
-    let (path, cur) = match with_current_fds(|t| t.get(fd).map(|f| (f.path.clone(), f.offset))) {
-        Some(x) => x,
-        None => return -1,
-    };
-
-    // File size for SEEK_END
-    let file_size = if whence == 2 {
-        stat(&path).map_or(0i64, |e| e.size as i64)
-    } else {
-        0
-    };
-
-    let new_pos = match whence {
-        0 => offset,                // SEEK_SET
-        1 => cur as i64 + offset,   // SEEK_CUR
-        2 => file_size + offset,    // SEEK_END
-        _ => return -1,
-    };
-
-    if new_pos < 0 { return -1; }
-    with_current_fds(|t| {
-        if let Some(f) = t.get_mut(fd) {
-            f.offset = new_pos as usize;
-        }
-    });
-    new_pos
+    match current_ofd(fd) {
+        Some(o) => match &o.kind {
+            Kind::File(f) => file_seek(f, offset, whence),
+            _ => -1,
+        },
+        None => -1,
+    }
 }

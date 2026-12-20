@@ -74,8 +74,11 @@ fn run_inner(n: &Node) -> i32 {
             run_node(b)
         }
         Node::Background(inner) => {
-            io::note("plum: background jobs are not supported yet; running in the foreground\n");
-            run_node(inner)
+            let prev = shell().background;
+            shell().background = true;
+            let st = run_node(inner);
+            shell().background = prev;
+            st
         }
         Node::If { branches, else_body } => {
             for (cond, body) in branches {
@@ -516,13 +519,18 @@ pub fn run_argv(argv: &[String]) -> i32 {
         return st;
     }
 
-    // 3. axon coreutils
+    // 3. program on $PATH (ELF executables installed via tomato / userland packages)
+    if let Some(path) = find_in_path(name) {
+        return exec_file(name, &path, args);
+    }
+
+    // 4. axon coreutils
     io::begin_command();
     if crate::userspace::axon::run(name, args) {
         return io::end_command();
     }
 
-    // 4. path to a script
+    // 5. path to a script
     if name.contains('/') {
         let path = super::resolve_path(name);
         return match crate::fs::stat(&path) {
@@ -542,7 +550,7 @@ pub fn run_argv(argv: &[String]) -> i32 {
         };
     }
 
-    // 5. console commands (help, date, ...)
+    // 6. console commands (help, date, ...)
     if super::CONSOLE_COMMANDS.contains(&name) {
         if let Some(handler) = super::external_handler() {
             let mut joined = String::new();
@@ -563,11 +571,6 @@ pub fn run_argv(argv: &[String]) -> i32 {
         io::err(name);
         io::err(": built into the console; it cannot be used inside pipelines, scripts or with redirections yet\n");
         return 126;
-    }
-
-    // 6. program on $PATH (ELF executables are run as ring-3 processes)
-    if let Some(path) = find_in_path(name) {
-        return exec_file(name, &path, args);
     }
 
     io::err("plum: ");
@@ -595,7 +598,7 @@ fn find_in_path(name: &str) -> Option<String> {
 fn exec_file(name: &str, path: &str, args: &[String]) -> i32 {
     let data = crate::fs::read_file(path).unwrap_or_default();
     if data.starts_with(b"\x7FELF") {
-        run_elf(name, &data, args)
+        run_elf(name, path, &data, args)
     } else {
         super::builtins::run_script(path, args)
     }
@@ -604,14 +607,36 @@ fn exec_file(name: &str, path: &str, args: &[String]) -> i32 {
 /// Spawn an ELF program, wait for it and return its exit code. Ctrl+C kills it.
 /// The program's stdout and stderr go to the console (and the serial port); its stdin is the
 /// console line discipline (core/stdin.rs). Output is not yet capturable by pipes.
-fn run_elf(name: &str, image: &[u8], args: &[String]) -> i32 {
+fn run_elf(name: &str, path: &str, image: &[u8], args: &[String]) -> i32 {
     use crate::core::scheduler::{self, Capability};
     let mut argv: Vec<&str> = Vec::with_capacity(args.len() + 1);
     argv.push(name);
     for a in args { argv.push(a.as_str()); }
     let prog = name.rsplit('/').next().unwrap_or(name);
-    let caps = alloc::vec![Capability::Serial, Capability::FsRead, Capability::FsWrite, Capability::Framebuf];
-    let pid = match crate::core::elf::spawn(prog, image, &argv, caps) {
+    // Spawn lets the program start children (posix_spawn); they get the same capabilities at most.
+    let caps = alloc::vec![Capability::Serial, Capability::FsRead, Capability::FsWrite, Capability::Framebuf, Capability::Net, Capability::Spawn];
+    // The shell's variables become the program's environment. Its descriptors 0, 1 and 2 are
+    // the console, whose output the shell routes (screen, pipe or redirection).
+    let env_strings: Vec<String> = shell()
+        .env
+        .iter()
+        .filter(|(k, v)| k.len() + v.len() < 256)
+        .take(48)
+        .map(|(k, v)| alloc::format!("{}={}", k, v))
+        .collect();
+    let envp: Vec<&str> = env_strings.iter().map(|s| s.as_str()).collect();
+    let spawned = crate::core::elf::spawn_ex(crate::core::elf::SpawnOpts {
+        name: prog,
+        image,
+        args: &argv,
+        envp: &envp,
+        caps,
+        rights: crate::core::rights::for_program(path, &argv, &envp),
+        handles: &[],
+        fds: None,
+        ppid: None,
+    });
+    let pid = match spawned {
         Ok(pid) => pid,
         Err(e) => {
             io::err("plum: ");
@@ -622,14 +647,21 @@ fn run_elf(name: &str, image: &[u8], args: &[String]) -> i32 {
             return 126;
         }
     };
-    // Wait; Ctrl+C (flagged by the keyboard IRQ) kills the process.
+    if shell().background {
+        io::out(&alloc::format!("[1] {}\n", pid));
+        return 0;
+    }
+    // Wait; Ctrl+C (flagged by the keyboard IRQ) kills the process, unless it is a superprogram
+    // (core/superprogram.rs) or the keyboard belongs to a program it started.
     let mut killed = false;
     while scheduler::task_alive(pid) {
-        if io::poll_interrupt() {
+        if io::poll_interrupt() && crate::arch::x86_64::keyboard::interrupt_is_for(pid)
+            || crate::core::superprogram::take_force_end(pid) {
             scheduler::signal_pid(pid, 9);
             killed = true;
             break;
         }
+        rights_question();
         scheduler::sys_yield();
     }
     let code = scheduler::wait_pid(pid);
@@ -644,6 +676,41 @@ fn run_elf(name: &str, image: &[u8], args: &[String]) -> i32 {
         Some(c) => (c & 0xFF) as i32,
         None => 0,
     }
+}
+
+/// A program wants something its command did not give it (core/rights.rs): ask the user.
+/// Not while a program has the screen or the keyboard: the desktop asks then.
+fn rights_question() {
+    use crate::arch::x86_64::{framebuffer, idt, keyboard};
+    use crate::core::rights::{self, Answer, Approval};
+    if framebuffer::screen_owner() != 0 || keyboard::raw_owner() != 0 { return; }
+    let Some(q) = rights::take_question(rights::Taker::Shell) else { return };
+    let (id, prog, what) = (q.id, q.prog, q.what);
+    if let Some(Approval::Password(_)) = q.system {
+        // The system dialog of the kernel console.
+        match super::account::approve_at_console(&prog, &what) {
+            Some(by) => { let _ = rights::answer_system_at_console(id, &by); }
+            None => { rights::answer(id, Answer::No); }
+        }
+        return;
+    }
+    io::echo(&alloc::format!("\n{} wants to {}.  [o] this time  [a] always  [n] no: ", prog, what));
+    // What was typed for the program before the question appeared is not an answer.
+    let shown = idt::timer_ticks();
+    let answer = loop {
+        if !rights::question_open(id) { break Answer::No; }
+        match keyboard::try_read_key() {
+            Some(_) if idt::timer_ticks() < shown + 40 => {}
+            Some('o' | 'O') => break Answer::Once,
+            Some('a' | 'A') => break Answer::Always,
+            Some('n' | 'N' | '\n' | '\x1b' | '\x03') => break Answer::No,
+            _ if io::poll_interrupt() => break Answer::No,
+            Some(_) => {}
+            None => unsafe { core::arch::asm!("hlt"); },
+        }
+    };
+    io::echo(match answer { Answer::Once => "this time\n", Answer::Always => "always\n", Answer::No => "no\n" });
+    rights::answer(id, answer);
 }
 
 fn call_function(name: &str, body: &Rc<Node>, args: &[String]) -> i32 {

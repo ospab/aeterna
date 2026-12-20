@@ -384,7 +384,7 @@ fn eval_expression(expr: &Expression, env: &mut Environment) -> Object {
                 }
                 Object::Error("File::write_to_string args must be strings".to_string())
             } else if class_name == "Command" && method_name == "run" {
-                Object::Error("Command::run failed: running other programs is not available to programs yet".to_string())
+                Object::Error("Command::run failed: starting other programs is not implemented in this olang port".to_string())
             } else if class_name == "TcpListener" && method_name == "bind" {
                 Object::Error(format!("TcpListener::bind failed: {}", NO_NET))
             } else {

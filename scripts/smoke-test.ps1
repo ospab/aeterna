@@ -3,7 +3,7 @@
     One-command headless smoke test for an ospab.os-v2 ISO in QEMU.
 
 .DESCRIPTION
-    Boots the ISO headless, waits for "[  OK  ] Console: ready" in the serial log,
+    Boots the ISO headless, waits for the Plum prompt or ring-3 shell startup in the serial log,
     types shell commands through the QEMU monitor (sendkey), takes a PNG screendump,
     and with -Shutdown types `shutdown` and expects QEMU to exit. Prints the guest's
     status lines and a PASS/FAIL verdict. Outputs go to
@@ -62,7 +62,8 @@ $QemuImg         = if ($env:OSPAB_QEMU_IMG) { $env:OSPAB_QEMU_IMG } else { Join-
 $PflashFw        = if ($env:OSPAB_UEFI_FW) { $env:OSPAB_UEFI_FW } else { Join-Path (Split-Path $QemuExe) 'share\edk2-x86_64-code.fd' }
 $RepoRoot        = Split-Path -Parent $PSScriptRoot
 $OutRoot         = if ($env:OSPAB_SMOKE_OUT) { $env:OSPAB_SMOKE_OUT } else { Join-Path $RepoRoot 'target\smoke' }
-$ReadyLine       = '[  OK  ] Console: ready'
+$PlumPromptLine  = '[TERM] prompt drawn, reading line'
+$Ring3StartLine  = '[CONSOLE] ring-3 console is up'
 $KeyDelayMs      = 60     # gap between keystrokes
 $CommandGapMs    = 1500   # time for the shell to run each typed command
 $ShutdownWaitSec = 20
@@ -208,16 +209,27 @@ try {
     if (-not $Mon) { throw 'could not connect to the QEMU monitor' }
     Send-Monitor 'info version' | Out-Null
 
-    # Wait for the console-ready marker.
+    # The ring-3 startup marker confirms spawn, not completion of the shell login.
+    # Neither console uses the old early boot status: the shell engine alone is not enough.
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $deadline) {
-        if ((Read-SharedText $SerialLog).Contains($ReadyLine)) { $ready = $true; break }
+        $serialText = Read-SharedText $SerialLog
+        if ($serialText.Contains($PlumPromptLine)) {
+            Write-Host 'smoke: Plum prompt drawn'
+            $ready = $true
+            break
+        }
+        if ($serialText.Contains($Ring3StartLine)) {
+            Write-Host 'smoke: ring-3 shell started; check the screenshot for the command output'
+            $ready = $true
+            break
+        }
         if ($Proc.HasExited) { break }
         Start-Sleep -Milliseconds 300
     }
 
     if ($ready) {
-        Write-Host 'smoke: console ready, typing commands'
+        Write-Host 'smoke: typing commands'
         Start-Sleep -Milliseconds 1000
         foreach ($cmd in $Commands) {
             Write-Host "smoke: type: $cmd"

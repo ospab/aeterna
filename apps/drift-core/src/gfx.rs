@@ -364,6 +364,9 @@ pub fn glyph_bits(ch: char) -> &'static [u8; 8] {
 }
 
 /// 8x8 bitmap font, ASCII 32..126, bit 0 is the leftmost pixel.
+/// Printable ASCII subset of Daniel Hepper's `font8x8_basic.h` (Public Domain).
+/// Upstream credits Marcel Sondaar and IBM's VGA fonts.
+/// Source: https://github.com/dhepper/font8x8/blob/master/font8x8_basic.h
 static FONT: [[u8; 8]; 95] = [
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
     [0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00],

@@ -18,7 +18,7 @@ use alloc::collections::BTreeMap;
 use ospab_os::fs::ramfs::RamNode;
 
 /// Largest image the kernel reads back (vfs/disk_sync.rs MAX_FS_BYTES).
-pub const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_STORE_BYTES: usize = preflight::LEGACY_STORE_LIMIT;
 /// Sectors skipped at the start of the AETERNA partition (identity record and spare).
 pub const STORE_OFFSET: u64 = 8;
 const SUPER_MAGIC: u64 = 0x41455445524E41;
@@ -83,17 +83,17 @@ pub fn base_tree(cfg: &Config) -> BTreeMap<String, RamNode> {
 
     file(&mut t, "/etc/hostname", &format!("{}\n", cfg.hostname()));
 
-    let mut salt = [0u8; 16];
-    ospab_os::plum::account::random_bytes(&mut salt);
-    let hash = ospab_os::plum::account::make_hash_field(cfg.pass.text(), &salt);
+    let hash = ospab_os::plum::account::make_hash_field(cfg.pass.text());
     let acct = ospab_os::plum::account::Account {
         name: String::from(user),
         hash,
         uid: ospab_os::plum::account::FIRST_UID,
         home: format!("/home/{}", user),
         shell: String::from(ospab_os::plum::account::SHELL_PATH),
+        admin: true,
     };
     file(&mut t, "/etc/passwd", &ospab_os::plum::account::passwd_line(&acct));
+    file(&mut t, "/etc/shadow", &ospab_os::plum::account::shadow_line(&acct));
     file(&mut t, "/etc/login.conf", &format!("# console login\nautologin = {}\nuser = {}\n",
         if cfg.autologin { "yes" } else { "no" }, user));
     file(&mut t, "/etc/locale", &format!("LANG={}\n", LOCALES[cfg.locale]));
@@ -124,12 +124,15 @@ pub fn add_packages(cfg: &Config, img: &Images, tree: &mut BTreeMap<String, RamN
         };
         let source = format!("/packages/{}", p.file);
         slog("[INSTALLER] preinstall "); slog(&p.file); slog("\r\n");
+        let rec_path = format!("/var/lib/tomato/local/{}", hdr.name);
+        // The live system may have installed it already at boot (install_bundled_live): then
+        // only copy its files and leave them in the live system.
+        let pre = ospab_os::fs::exists(&rec_path);
         // tomato writes into the live file system; nothing of it must reach the live disk copy.
-        if !ospab_os::userspace::tomato::install_package_bytes(p.data, &source) {
+        if !pre && !ospab_os::userspace::tomato::install_package_bytes(p.data, &source) {
             bad.push(format!("{}: tomato refused it", p.file));
             continue;
         }
-        let rec_path = format!("/var/lib/tomato/local/{}", hdr.name);
         let rec = ospab_os::fs::read_file(&rec_path).unwrap_or_default();
         let mut paths: Vec<String> = Vec::new();
         for line in core::str::from_utf8(&rec).unwrap_or("").lines() {
@@ -149,9 +152,11 @@ pub fn add_packages(cfg: &Config, img: &Images, tree: &mut BTreeMap<String, RamN
         tree.insert(rec_path.clone(), RamNode::File(rec));
         if ok { done.push(format!("{} {}", hdr.name, hdr.pkg_version)); }
         else { bad.push(format!("{}: some files could not be read back", p.file)); }
-        // Undo in the live system
-        for path in &paths { ospab_os::fs::remove(path); }
-        ospab_os::fs::remove(&rec_path);
+        // Undo in the live system (only what was installed here)
+        if !pre {
+            for path in &paths { ospab_os::fs::remove(path); }
+            ospab_os::fs::remove(&rec_path);
+        }
     }
     io::truncate(depth);
     (done, bad)
@@ -183,9 +188,44 @@ pub fn serialize(tree: &BTreeMap<String, RamNode>) -> Vec<u8> {
     b
 }
 
+pub const PACKAGE_STAGING_REFUSAL: &str = "Boot Installer with no disk mounts to preinstall packages.";
+
+pub fn can_stage_packages() -> bool {
+    use ospab_os::fs;
+    // Pausing background commits alone does not stop filesystem writes.
+    // Only the fresh Installer's RAM overlay may receive temporary package files.
+    let installer_boot = ospab_os::arch::x86_64::boot::cmdline_get("mode") == "installer";
+    let mounts = fs::mounts();
+    let other_mount = !fs::volumes::mounted().is_empty()
+        || mounts.len() != 2 || !mounts.iter().any(|p| p == "/") || !mounts.iter().any(|p| p == "/proc");
+    preflight::package_staging_allowed(installer_boot, fs::persist::is_active(), other_mount)
+}
+
+/// Prepare the initial image in RAM before any target or ESP writes.
+pub fn prepare_store(cfg: &Config, img: &Images, tree: &mut BTreeMap<String, RamNode>, log_prefix: &str)
+    -> Result<(Vec<u8>, usize), String> {
+    let selected = cfg.pkgs.iter().any(|p| *p);
+    if selected && !can_stage_packages() {
+        return Err(String::from(PACKAGE_STAGING_REFUSAL));
+    }
+    // Installing packages temporarily in the Live tree must never persist it.
+    ospab_os::fs::disk_sync::set_read_only(true);
+    slog(log_prefix); slog(" building the persistent layer\r\n");
+    let installed = if selected {
+        let (done, problems) = add_packages(cfg, img, tree);
+        for p in &problems { slog(log_prefix); slog(" package problem: "); slog(p); slog("\r\n"); }
+        done.len()
+    } else { 0 };
+    let image = serialize(tree);
+    if !preflight::legacy_store_fits(image.len()) {
+        return Err(format!("{}: {} / {} B", tr("Saved layer exceeds limit"), image.len(), MAX_STORE_BYTES));
+    }
+    Ok((image, installed))
+}
+
 /// Write the image at `lba` with `write(lba, data)` in chunks of 64 sectors.
 pub fn write_store(lba: u64, image: &[u8], write: &mut dyn FnMut(u64, &[u8]) -> bool) -> bool {
-    if image.len() > MAX_STORE_BYTES { return false; }
+    if !preflight::legacy_store_fits(image.len()) { return false; }
     let mut off = 0usize;
     while off < image.len() {
         let n = (image.len() - off).min(64 * 512);

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=System Monitor
+Exec=/usr/bin/sysmon
+Icon=Activity
+Categories=System;Monitor;

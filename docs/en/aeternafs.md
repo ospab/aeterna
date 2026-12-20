@@ -224,7 +224,8 @@ them durable and atomic.
 - `reboot`, `shutdown` and the power button commit first (`acpi::reboot`,
   `acpi::shutdown`). The power-button path cannot wait for a lock, so it
   commits only if the volume is free.
-- The installer and `persist=ro` set the volume read-only: nothing is committed.
+- The installer and `persist=ro` set the volume of `/` read-only: nothing is committed
+  there. Volumes mounted with `mount` are not affected.
 
 After power loss the volume mounts at the last commit. Changes after it are lost.
 
@@ -255,10 +256,7 @@ older volume is handled the same way.
 
 - `df`: rows for the volume (size, used, available) and for disks without a
   volume.
-- `mount` without arguments lists the volumes. `mount <device> <dir>` mounts
-  another v2 volume (`/dev/sdaN`, `/dev/vdaN`, `/dev/nvme0n1pN`).
-- `mkfs <device> [label]` formats a partition with a v2 volume (not the one that
-  holds `/`).
+- `mount`, `umount`, `mkfs` and `parted` work with other volumes: [Disks](disks.md).
 - `fsck [--deep]` commits, then checks the volume of `/` with the crate's
   `fsck`. `--deep` reads every data page.
 - `snap create|list|delete <name>` manage snapshots of the volume of `/`.

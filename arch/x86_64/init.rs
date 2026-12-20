@@ -162,12 +162,18 @@ fn setup_xsave(xcr0: u32) {
 /// Full arch init: SSE, Limine check, GDT, IDT, PIC, serial, framebuffer.
 pub fn init() {
     disable_interrupts();
+    boot::postcode::mark(boot::postcode::SSE);
     enable_sse();
 
-    serial::init();
+    boot::postcode::mark(boot::postcode::SERIAL);
+    // `serial=off`: no COM1 port access at all (machines where probing a missing UART hangs).
+    if boot::cmdline_get("serial") != "off" {
+        serial::init();
+    }
     serial::write_str("[BOOT] Serial COM1 ready\r\n");
 
     // Screen first (see init_framebuffer); then every step is visible before it runs.
+    boot::postcode::mark(boot::postcode::FRAMEBUFFER);
     init_framebuffer();
     step("CPU: AVX / XSAVE");
     enable_avx();
@@ -183,6 +189,9 @@ pub fn init() {
 
     step("CPU: GDT and TSS");
     gdt_simple::init();
+    // Per-CPU block of the boot CPU: GS.base (the GDT reload above reset it). The APIC id is
+    // filled in once the local APIC is up (smp::init).
+    super::percpu::init_cpu(0, 0);
     serial::write_str("[CPU] GDT + TSS loaded\r\n");
 
     step("CPU: IDT");

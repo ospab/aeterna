@@ -148,7 +148,9 @@ dest = "/usr/bin/wordcount"
   publish.
 
 Anything else in the manifest is rejected: `tmt` knows only `name`, `version`, `description`,
-`arch` (`any`, `x86_64`, `aarch64`), `depends`, `kind` and `[[files]]` with `src` and `dest`.
+`arch` (`any`, `x86_64`, `aarch64`), `depends`, `kind`, `gui` (whether the package has a
+graphical version, for example `"both"`), `[[files]]` with `src` and `dest`, and the
+[`[driver]` table](drivers.md).
 
 ## 4. Pack
 
@@ -207,7 +209,7 @@ VMware NAT it is the PC's address on the NAT network (VMnet8). Your firewall mus
 0
 ```
 
-(`curl -o FILE URL` works although the `curl` usage text does not list `-o`.)
+(`curl -o FILE URL` writes the body to a file, up to 512 KiB.)
 
 `tomato install` treats a target that ends in `.tmt` or contains `/` as a local file. It checks the
 checksum stored in the file. It does not check a signature: a local file is trusted because you
@@ -255,14 +257,14 @@ maintainers (see [Contributing](../../../CONTRIBUTIONS.md)).
   | 0 | success, or whatever your `main` returned |
   | 101 | Rust panic. The message is printed as `panic: ...` before the exit. |
   | 130 | Ctrl+C |
-  | 139 | the kernel killed the process after a fault. The shell prints `terminated by the kernel (fault)` and the serial log has a line `[CRITICAL] Process N name at 0x.... Terminating.` with the faulting address. |
+  | 139 | the kernel killed the process after a fault. The shell prints `terminated by the kernel (fault)` and the serial log has a line `[CRITICAL] Process N name at 0x... (rip 0x... rsp 0x... error 0x...). Terminating.` with the faulting address, the instruction, the stack pointer and the error code. |
   | 126 | the file is not a loadable program; the shell says why |
   | 127 | command not found |
 
   The shell keeps only the low 8 bits of the status.
 - **Faults.** A bad pointer in a system call returns an error (-10), it does not kill you. A bad
   access in your own code (null pointer, stack overflow, writing read-only memory) is a page fault
-  and ends the process. The user stack is 64 KiB: do not put large arrays on it, use `Vec` or
+  and ends the process. The user stack is 1 MiB: do not put large arrays on it, use `Vec` or
   `Box`.
 - **Hangs.** Ctrl+C stops a program that is blocked in a call or in the shell's wait loop. A
   program that owns the screen or the raw keyboard is stopped at its next `key_event`,

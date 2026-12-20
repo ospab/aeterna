@@ -45,6 +45,7 @@ impl Session {
 
     /// Deliver messages, update, tick and render every application.
     pub fn pump(&mut self, now: u64, text: &mut TextEngine, theme: &Theme) {
+        self.desktop.tick(now);
         for _round in 0..3 {
             self.desktop.apply(&mut self.bus, theme);
             let mut out = VecDeque::new();
@@ -81,6 +82,19 @@ impl Session {
         self.bus.to_server.extend(out);
         self.desktop.apply(&mut self.bus, theme);
         self.apps.retain(|a| a.alive());
+    }
+
+    /// Repaint every open window in the colours of `to`.
+    pub fn retheme(&mut self, from: &Theme, to: &Theme) {
+        for app in self.apps.iter_mut() {
+            for id in app.window_ids() {
+                if let Some(w) = app.window_mut(id) {
+                    w.ui.retheme(&from.color, &to.color);
+                    w.invalidate_all();
+                }
+            }
+        }
+        self.desktop.invalidate_all();
     }
 
     /// Pump and composite. Returns the screen rectangles to present.

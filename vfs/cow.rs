@@ -14,7 +14,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use super::{FileSystem, DirEntry, NodeType};
+use super::{FileSystem, DirEntry, NodeType, Times};
 
 const WHITEOUT_FILE: &str = "/.cow_whiteouts";
 
@@ -247,6 +247,26 @@ impl FileSystem for CowFs {
         } else {
             None
         }
+    }
+
+    fn truncate(&self, path: &str, size: usize) -> bool {
+        if self.is_dir(path) || !self.exists(path) { return false; }
+        if !self.upper.exists(path) && !self.copy_up(path) { return false; }
+        self.upper.truncate(path, size)
+    }
+
+    fn times(&self, path: &str) -> Option<Times> {
+        if self.upper.exists(path) { self.upper.times(path) } else { self.base.times(path) }
+    }
+
+    fn set_times(&self, path: &str, atime: i64, mtime: i64) -> bool {
+        if !self.exists(path) { return false; }
+        if !self.upper.exists(path) {
+            // A directory goes up without its contents: they stay visible from the base.
+            let up = if self.is_dir(path) { self.upper.mkdir(path) } else { self.copy_up(path) };
+            if !up { return false; }
+        }
+        self.upper.set_times(path, atime, mtime)
     }
 
     fn remove(&self, path: &str) -> bool {

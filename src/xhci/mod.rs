@@ -1,7 +1,8 @@
 /*
 SPDX-License-Identifier: AGPL-3.0-only
 Copyright (c) 2026 ospab
-xHCI (USB 3) host controller driver: HID boot keyboards and mice.
+xHCI (USB 3) host controller driver: HID boot keyboards and mice, USB network adapters
+(phone tethering, usbnet.rs).
 
   1. PCI scan (class 0C/03/30), BAR0 through the HHDM, BIOS->OS handoff (USBLEGSUP)
   2. Halt + reset, DCBAA (+ scratchpad), command ring, event ring, run
@@ -9,6 +10,8 @@ xHCI (USB 3) host controller driver: HID boot keyboards and mice.
   4. Hubs (one or more levels): power, reset and enumerate downstream ports
   5. HID boot protocol (SET_PROTOCOL 0, SET_IDLE 0), interrupt IN endpoint,
      a few Normal TRBs kept queued per endpoint
+  6. Network functions (RNDIS, CDC-NCM, CDC-ECM): bulk IN/OUT, see usbnet.rs
+  7. Root-port connect/disconnect after boot, handled in `poll(true)`
 
 There is no IRQ plumbing: `poll()` drains the event ring from the keyboard and
 mouse read paths (arch/x86_64/keyboard.rs and mouse.rs). It is cheap (one
@@ -41,6 +44,8 @@ macro_rules! xlog {
         serial::write_str("\r\n");
     }};
 }
+
+pub mod usbnet;
 
 // ─── constants ──────────────────────────────────────────────────────────────
 
@@ -344,6 +349,21 @@ fn irq_restore(flags: u64) {
     }
 }
 
+/// Take the controller (the same flag `poll` uses), waiting up to `limit_us`.
+/// Used by the network adapter path, which must not skip its work like `poll` does.
+fn lock(limit_us: u64) -> bool {
+    if !AVAILABLE.load(Ordering::Acquire) {
+        return false;
+    }
+    wait_until(limit_us, || {
+        POLLING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    })
+}
+
+fn unlock() {
+    POLLING.store(false, Ordering::Release);
+}
+
 // ─── context accessors ──────────────────────────────────────────────────────
 //
 // Input context:  index 0 = control, 1 = slot, 1+dci = endpoint dci.
@@ -419,7 +439,7 @@ impl Hc {
                     if t.p == self.ctl_wait || (cc != CC_SUCCESS && cc != CC_SHORT) {
                         self.ctl_done = Some(cc);
                     }
-                } else {
+                } else if !usbnet::event(slot, dci, cc, t.s & 0xFF_FFFF) {
                     self.hid_event(slot, dci, t.p, cc, t.s & 0xFF_FFFF);
                 }
             }
@@ -1036,7 +1056,7 @@ fn enumerate_device(h: &mut Hc, root_port: u8, route: u32, depth: u8, speed: u8,
         return;
     }
     let total = (u16::from_le_bytes([h.data(2), h.data(3)]) as usize).min(512);
-    let cfg_value = h.data(5);
+    let mut cfg_value = h.data(5);
     if total < 9 || !h.control(slot, 0x80, 6, 0x0200, 0, total as u16) {
         xlog!("[XHCI] slot {}: cannot read full configuration descriptor", slot);
         disable_slot(h, slot);
@@ -1092,13 +1112,54 @@ fn enumerate_device(h: &mut Hc, root_port: u8, route: u32, depth: u8, speed: u8,
         off += len;
     }
 
-    xlog!("[XHCI] slot {}: {:04x}:{:04x} class {} {} speed, port {} route {:#x}{}{}",
+    // Network function (phone tethering, USB Ethernet). Phones may put it in another
+    // configuration than the first one.
+    let mut net = usbnet::find(&cfg[..total]);
+    let nconf = dd[17];
+    if ncand == 0 && !is_hub && net.is_none() && nconf > 1 {
+        for ci in 1..nconf.min(4) {
+            if !h.control(slot, 0x80, 6, 0x0200 | ci as u16, 0, 9) {
+                continue;
+            }
+            let t = (u16::from_le_bytes([h.data(2), h.data(3)]) as usize).min(512);
+            let v = h.data(5);
+            if t < 9 || !h.control(slot, 0x80, 6, 0x0200 | ci as u16, 0, t as u16) {
+                continue;
+            }
+            let mut other = [0u8; 512];
+            h.data_copy(&mut other[..t]);
+            if let Some(c) = usbnet::find(&other[..t]) {
+                net = Some(c);
+                cfg_value = v;
+                break;
+            }
+        }
+    }
+
+    xlog!("[XHCI] slot {}: {:04x}:{:04x} class {} {} speed, port {} route {:#x}{}{}{}{}",
         slot, vid, pid, dev_class, speed_name(speed), root_port, route,
         if is_hub { ", hub" } else { "" },
-        if ncand > 0 { ", HID boot" } else { "" });
+        if ncand > 0 { ", HID boot" } else { "" },
+        if net.is_some() { ", network " } else { "" },
+        match net { Some(c) => usbnet::proto_name(c.proto), None => "" });
 
-    if ncand == 0 && !is_hub {
-        // Nothing we drive (storage, tablet without boot protocol, ...). Release the slot.
+    if ncand == 0 && !is_hub && net.is_none() {
+        // Nothing we drive (storage, phone without tethering, ...). List its interfaces
+        // (class/subclass/protocol) for the log, then release the slot.
+        let mut off = 0usize;
+        let mut n = 0;
+        while off + 9 <= total && n < 8 {
+            let len = cfg[off] as usize;
+            if len < 2 {
+                break;
+            }
+            if cfg[off + 1] == 4 && cfg[off + 3] == 0 {
+                xlog!("[XHCI] slot {}: interface {} class {:02x}/{:02x}/{:02x} (not driven)",
+                    slot, cfg[off + 2], cfg[off + 5], cfg[off + 6], cfg[off + 7]);
+                n += 1;
+            }
+            off += len;
+        }
         disable_slot(h, slot);
         return;
     }
@@ -1111,6 +1172,11 @@ fn enumerate_device(h: &mut Hc, root_port: u8, route: u32, depth: u8, speed: u8,
 
     if ncand > 0 {
         setup_hid(h, slot, &cands, ncand);
+    }
+    if let Some(c) = net {
+        if !usbnet::setup(h, slot, &c) {
+            xlog!("[USB-NET] slot {}: set-up failed", slot);
+        }
     }
     if is_hub {
         setup_hub(h, slot, depth, speed);
@@ -1357,6 +1423,12 @@ pub fn poll(allow_repeat: bool) {
     }
     let h = hc();
     h.pump();
+    if allow_repeat && h.port_change && !h.broken {
+        // Plug and unplug on root ports. Only from callers that may wait (console
+        // input): enumerating a device takes tens of milliseconds.
+        h.port_change = false;
+        hotplug(h);
+    }
     if !h.broken && h.hid.iter().any(|e| e.used && e.need_recover) {
         h.hid_recover();
     }
@@ -1369,6 +1441,60 @@ pub fn poll(allow_repeat: bool) {
         }
     }
     POLLING.store(false, Ordering::Release);
+    if allow_repeat && usbnet::take_link_event() {
+        // A USB network adapter came or went: let the stack switch to it (DHCP).
+        crate::net::usb_link_changed();
+    }
+}
+
+/// Handle connect / disconnect on the root ports. Devices behind hubs are set up at
+/// boot only.
+fn hotplug(h: &mut Hc) {
+    for p in 0..h.max_ports {
+        let reg = port_reg(h, p);
+        let sc = rd32(reg);
+        if sc & PS_CHANGES == 0 {
+            continue;
+        }
+        wr32(reg, (sc & PS_PRESERVE) | PS_CHANGES);
+        let connected = sc & PS_CCS != 0;
+        let had = h.slots.iter().any(|s| s.used && s.root_port == p + 1);
+        if had && (sc & PS_CSC != 0 || !connected) {
+            xlog!("[XHCI] port {} disconnected", p + 1);
+            detach_port(h, p + 1);
+        }
+        if connected && sc & PS_CSC != 0 {
+            delay_ms(100); // debounce
+            if rd32(reg) & PS_CCS != 0 {
+                xlog!("[XHCI] port {} connected, PORTSC={:#010x}", p + 1, rd32(reg));
+                enumerate_root_port(h, p);
+            }
+        }
+    }
+}
+
+/// Forget every device on a root port (the device itself and anything behind its hubs).
+fn detach_port(h: &mut Hc, port: u8) {
+    for s in 1..=MAX_SLOTS {
+        if !h.slots[s].used || h.slots[s].root_port != port {
+            continue;
+        }
+        let slot = s as u8;
+        usbnet::slot_gone(slot);
+        for i in 0..MAX_HID {
+            if h.hid[i].slot != slot {
+                continue;
+            }
+            if h.hid[i].used {
+                match h.hid[i].kind {
+                    KIND_KBD => h.kbd_count = h.kbd_count.saturating_sub(1),
+                    _ => h.mouse_count = h.mouse_count.saturating_sub(1),
+                }
+            }
+            h.hid[i] = HidEp::EMPTY;
+        }
+        disable_slot(h, slot);
+    }
 }
 
 /// Virtual window for the controller registers, mapped uncached (the HHDM maps

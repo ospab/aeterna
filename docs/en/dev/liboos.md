@@ -34,7 +34,11 @@ fn main(args: liboos::Args) -> i32 {
 | `ipc` | handles, rights, channels, notifications, processes |
 | `mem` | shared memory regions |
 | `hw` | interrupts, I/O ports, DMA (drivers only) |
-| `sys` | raw `syscall0`..`syscall3`, call numbers (`sys::nr`), error codes (`sys::err`) |
+| `process` | pipes, descriptors, starting and waiting for programs |
+| `fs` | whole files, directories, `stat`, rename, delete |
+| `net` | UDP and TCP sockets, name resolution, Unix time, random bytes |
+| `http` | HTTP and HTTPS fetch through the kernel |
+| `sys` | raw `syscall0`..`syscall5`, call numbers (`sys::nr`), error codes (`sys::err`), `proc_signal` |
 
 Names to be aware of: `sleep_ms` and `clock_ns` are in `liboos::screen`, not at the crate root,
 and there is no `std::thread`, `std::time` or `std::env`.
@@ -67,6 +71,8 @@ Error codes (the kernel negates them):
 | -13 | PeerClosed | `PEER_CLOSED` | `PeerClosed` | The other side is gone. |
 | -14 | TableFull | `TABLE_FULL` | `TableFull` | Handle table (256) or sound streams (4) full. |
 | -15 | Timeout | `TIMEOUT` | `Timeout` | A timed wait expired. |
+| -16 | WouldBlock | `WOULD_BLOCK` | `Other(-16)` | A non-blocking pipe call could not proceed. |
+| -17 | NoChild | `NO_CHILD` | `Other(-17)` | `wait` without such a child. |
 
 ## Process
 
@@ -97,10 +103,11 @@ pub fn uptime_ticks() -> u64;
 - `uptime_ticks` counts 100 Hz ticks since boot (10 ms resolution). For finer time use
   `screen::clock_ns`.
 
-Not available: environment variables (the kernel passes an empty `envp`), a working directory,
-starting other programs (no `spawn`, `exec`, `fork`; `sys::nr::WAITPID` exists but has no
-wrapper and nothing to wait for), threads, signals. A program started from the shell gets the
-capabilities Serial, FsRead, FsWrite and Framebuf. It has no Net, so there are no sockets.
+`args.env()` lists the environment strings ("NAME=value") the parent passed and
+`args.getenv("NAME")` looks one up. Starting other programs is in "Processes and pipes" below.
+
+Not available: a working directory, `exec`/`fork`, threads, signals. A program started from the
+shell gets the capabilities Serial, FsRead, FsWrite, Framebuf, Net and Spawn.
 
 ## Console output and input
 
@@ -155,7 +162,7 @@ pub fn seek(fd: u64, offset: i64, whence: u64) -> i64;
 pub fn close(fd: u64) -> i64;
 ```
 
-`open` returns a descriptor of 3 or more, or a negative value. The calls work on the same virtual
+`open` returns the lowest free descriptor, or a negative value. The calls work on the same virtual
 filesystem the shell uses (`/`, `/tmp`, `/home`, the saved upper layer, mounted disks).
 
 | `flags` | Constant | Meaning |
@@ -171,15 +178,29 @@ Any other value is refused with -3. Flag 2 needs both FsRead and FsWrite.
   the new offset, or -3. There are no named constants.
 - Paths are absolute. A process has no working directory, and relative paths are not resolved
   against the shell's directory.
-- At most 64 descriptors per process, three of them (0, 1, 2) taken by the standard streams,
-  and 0, 1, 2 cannot be closed. The table is private to the process and freed at exit.
-- `read` and `write` move at most 64 KiB per call. `read` returns 0 at end of file. Both return -1
-  on a bad or wrong-mode descriptor.
-- Each descriptor has its own offset.
+- At most 64 descriptors per process, including the standard streams 0, 1 and 2. These can be
+  closed and replaced like any other. The table is private to the process and freed at exit.
+- `read` and `write` move at most 64 KiB per call. `read` returns 0 at end of file. A bad or
+  wrong-mode descriptor gives -11 (BadHandle).
+- Each `open` has its own offset. Descriptors made by `dup` or passed by `spawn` share it
+  ("Processes and pipes").
 - Files written to the RAM layer reach the disk after a short delay (about 10 seconds) or at
   `sync`. A program cannot force it.
-- There is no way to list a directory, get a file's size without `seek(fd, 0, 2)`, create a
-  directory, rename or delete from ring 3. These calls do not exist yet.
+
+Directories and whole files are in `liboos::fs`:
+
+```rust
+pub struct FileStat { pub size: u64, pub is_dir: bool }
+pub struct DirEntry { pub name: String, pub is_dir: bool, pub size: u64 }
+
+pub fn read_file(path: &str) -> Option<Vec<u8>>;
+pub fn write_file(path: &str, data: &[u8]) -> bool;     // creates or replaces
+pub fn mkdir(path: &str) -> bool;
+pub fn remove(path: &str) -> bool;
+pub fn rename(from: &str, to: &str) -> bool;
+pub fn stat(path: &str) -> Option<FileStat>;
+pub fn read_dir(path: &str) -> Option<Vec<DirEntry>>;   // the listing is cut at 16 KiB
+```
 
 ```rust
 fn write_all(fd: u64, mut data: &[u8]) -> bool {
@@ -242,7 +263,8 @@ pub fn liboos::screen::sleep_ms(ms: u64);
 ```
 
 - `clock_ns` is monotonic. It comes from the TSC when it is calibrated, otherwise from the
-  100 Hz tick. It is not wall-clock time: a ring 3 program cannot read the date.
+  100 Hz tick. It is not wall-clock time: `liboos::net::unix_secs()` gives seconds since
+  1970-01-01 UTC. liboos has no time zone functions.
 - `sleep_ms` really sleeps: other tasks and the shell run. It wakes on the 100 Hz tick, so
   it is at least `ms` and up to 10 ms late, and a request is capped at 60 000 ms per call.
   For a delay under 12 ms, spin on `clock_ns` with `core::hint::spin_loop()`.
@@ -278,6 +300,12 @@ impl Framebuffer {
 pub fn acquire() -> Result<Framebuffer, i64>;
 pub fn release() -> i64;
 pub fn flush() -> i64;
+pub fn flush_rect(x: u32, y: u32, w: u32, h: u32) -> i64;   // show one rectangle
+pub fn wait_vblank() -> i64;                                // AMD DCN 2.1 only, else negative
+
+pub struct MousePacket { pub dx: i32, pub dy: i32, pub abs_x: u32, pub abs_y: u32,
+                         pub buttons: u8, pub is_absolute: u8, pub scroll: i8, /* padding */ }
+pub fn mouse_poll() -> Option<MousePacket>;                 // the caller must own the screen
 ```
 
 - `acquire` maps the boot framebuffer into the program and stops the kernel console from drawing.
@@ -288,7 +316,7 @@ pub fn flush() -> i64;
   use `rgb()`, or convert.
 - `pitch` can be larger than `width * 4`. Index with `y * stride() + x`.
 - `pixels()` is `unsafe` because it hands out a `&'static mut` slice. Take it once and keep it.
-- The mapping is uncached device memory. Writing is fine, but reading from it is slow. Draw into
+- The mapping is write-combining device memory. Writing is fast, reading is very slow. Draw into
   a buffer in ordinary memory and copy it to the screen with `copy_from_slice`, row by row.
 - The resolution is whatever the boot mode is (the `display` command changes it). Read
   `width` and `height`; do not hard-code them.
@@ -351,6 +379,9 @@ pub struct KeyEvent {
   cannot use Ctrl+C as a game key. The screen, keyboard and sound are released for you.
 - A program that never calls `key_event`, `flush` or `sleep_ms` cannot be stopped by Ctrl+C.
   Call at least one of them in the main loop.
+- `screen::superprogram(true)` is for a program that is the session itself, such as the desktop:
+  Ctrl+C becomes an ordinary key for it. Its children are still ended by Ctrl+C. There is one
+  superprogram at a time (-5 if another one is alive). Ctrl+Alt+Backspace ends it by force.
 
 ```rust
 liboos::screen::kbd_raw(true);
@@ -494,12 +525,12 @@ impl Process {
 }
 ```
 
-**What you can use today.** A program started from the shell has no bootstrap handles, and it
-cannot start another process or pass a handle to one. There is also no name service. So channels
-between two programs cannot be set up yet. These APIs run today inside one process (the example
-below), in the kernel's boot self-tests (`user/ipcsrv`, `user/ipcclient`, `user/memtest`,
-`user/uartdrv`, started with `selftest=ipc` or `selftest=mem`) and in whatever `seed` will start
-in stage 3 of the [ROADMAP](../../../ROADMAP.md).
+**What you can use today.** A program started from the shell has no bootstrap handles.
+`process::spawn` passes descriptors, not handles. There is also no name service. So channels
+between two ordinary programs cannot be set up yet. These APIs run today inside one process (the
+example below), in the kernel's boot self-tests (`user/ipcsrv`, `user/ipcclient`,
+`user/memtest`, `user/uartdrv`, started with `selftest=ipc` or `selftest=mem`) and in `devmgr`,
+which passes handles to the drivers it starts ([Drivers in ring 3](drivers.md)).
 
 ## Shared memory (`mem`)
 
@@ -581,23 +612,102 @@ pub struct Resource(pub Handle);       // DMA authority for MemoryRegion::create
 An MMIO range arrives as a `MemoryRegion` handle of kind `MmioRegion` and is mapped uncached with
 the same `map` call. `user/uartdrv` is a complete ring 3 driver for COM2 and the best example.
 
+## Processes and pipes (`process`)
+
+`liboos::process` wraps system calls 400 to 406
+([System call ABI](../syscall-abi.md), "Processes and descriptors"). Errors are the kernel's
+negative codes (`sys::err`, including `WOULD_BLOCK` and `NO_CHILD`).
+
+```rust
+pub struct Fd;                                  // owned descriptor, closed on drop
+impl Fd {
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize>;      // Ok(0) = end of input
+    pub fn write(&self, buf: &[u8]) -> Result<usize>;
+    pub fn write_all(&self, buf: &[u8]) -> Result<()>;
+    pub fn read_to_end(&self) -> Result<Vec<u8>>;
+    pub fn try_clone(&self) -> Result<Fd>;                    // dup
+    pub fn set_cloexec(&self, on: bool) -> Result<()>;
+    pub fn set_nonblocking(&self, on: bool) -> Result<()>;
+    pub fn kind(&self) -> Result<i64>;                        // 1 console, 2 file, 3/4 pipe end
+}
+pub fn open(path: &str, flags: u64) -> Result<Fd>;
+pub fn pipe() -> Result<(Fd, Fd)>;                            // (read end, write end)
+pub fn dup2(old: i32, new: i32) -> Result<i32>;
+pub fn dup3(old: i32, new: i32, cloexec: bool) -> Result<i32>;
+pub fn getppid() -> u32;
+
+pub fn spawn(path: &str, args: &[&str]) -> Result<u32>;       // console on 0, 1, 2
+pub fn spawn_with(o: &SpawnOptions) -> Result<u32>;           // explicit descriptor map, env, caps
+pub fn wait(pid: Option<u32>, nohang: bool) -> Result<Option<(u32, Status)>>;
+pub fn wait_pid(pid: u32) -> Result<Status>;
+pub struct Status;  // code() -> Option<i32>, signal() -> Option<i32>, success()
+
+pub struct Command;  // new(path), arg, env, stdin, stdout, stderr, fd, clear_fds, caps, spawn
+pub struct Child;    // pid; wait(), try_wait()
+```
+
+```rust
+let (r, w) = process::pipe()?;
+let child = process::Command::new("/usr/bin/c-cat").stdin(&r).spawn()?; // 1 and 2: the console
+drop(r);                  // only the child reads
+w.write_all(b"hello\n")?;
+drop(w);                  // end of input
+let status = child.wait()?;
+```
+
+- `Command` gives the child its descriptors by reference: `stdin(&fd)` makes the child's 0 a
+  copy of `fd`. By default the child has the caller's 0, 1 and 2; `clear_fds` removes them.
+- Close the ends you do not use. The other side sees end of input only when every write end,
+  in every process, is closed. `Fd` closes on drop, so `drop(w)` is the way.
+- `spawn` needs the Spawn capability, which programs started from the shell have.
+
+## Network (`net`)
+
+Sockets are system calls 340 to 354 ([System call ABI](../syscall-abi.md), "Sockets"). IPv4
+only. Programs need the Net capability; the shell gives it.
+
+```rust
+pub struct Addr;                                   // Addr::new([127, 0, 0, 1], 1089)
+impl Socket {                                      // closed on drop
+    pub fn udp() -> Result<Socket, i64>;
+    pub fn tcp() -> Result<Socket, i64>;
+    pub fn bind(&self, addr: Addr) -> Result<(), i64>;
+    pub fn connect(&self, addr: Addr) -> Result<(), i64>;
+    pub fn listen(&self) -> Result<(), i64>;
+    pub fn accept(&self, timeout_ms: u64) -> Result<(Socket, Addr), i64>;
+    pub fn send(&self, data: &[u8]) -> Result<usize, i64>;
+    pub fn send_nonblocking(&self, data: &[u8]) -> Result<usize, i64>;
+    pub fn send_to(&self, data: &[u8], to: Addr) -> Result<usize, i64>;
+    pub fn recv(&self, buf: &mut [u8], timeout_ms: u64) -> Result<usize, i64>;
+    pub fn recv_from(&self, buf: &mut [u8], timeout_ms: u64) -> Result<(usize, Addr), i64>;
+    pub fn info(&self) -> Result<Info, i64>;
+}
+pub fn poll(fds: &mut [PollFd], timeout_ms: u64) -> Result<usize, i64>;
+pub fn resolve(host: &str) -> Result<[u8; 4], i64>;
+pub fn unix_secs() -> u64;
+pub fn getrandom(buf: &mut [u8]) -> Result<(), i64>;   // NOT_SUPPORTED without RDRAND
+```
+
+## HTTP (`http`)
+
+`http::http_get(url, max_bytes)` and `http::http_fetch(url, max_bytes)` fetch HTTP and HTTPS
+with the kernel's client (system call 280; limits 512 KiB and 1 MiB). `http::http_fetch_why` also
+gives the reason of an error in words. It uses the system proxy
+of `/etc/proxy.conf` if there is one.
+
 ## Raw system calls (`sys`)
 
-`sys::syscall0` to `sys::syscall3` issue `SYSCALL` with up to three arguments, `sys::nr` has
-the numbers and `sys::err` the error codes. Four and five argument forms do not exist in
-liboos. The kernel's dispatch table (`core/syscall/mod.rs`) is the reference. Some numbers in
-`sys::nr` have no wrapper, for example `WAITPID`, and the kernel has calls that `sys::nr` does not
-list (`spawn` 23, `sysinfo` 50, `cap_delegate` 70). A program started from the shell lacks the
-capabilities for most of them. To add a call, see [Kernel hacking](kernel-hacking.md).
+`sys::syscall0` to `sys::syscall5` issue `SYSCALL` with up to five arguments, `sys::nr` has
+the numbers and `sys::err` the error codes. The kernel's dispatch table (`core/syscall/mod.rs`)
+is the reference. Some numbers in `sys::nr` have no wrapper, for example `WAITPID`, and the
+kernel has calls that `sys::nr` does not list (`spawn` 23, `sysinfo` 50, `cap_delegate` 70).
+To add a call, see [Kernel hacking](kernel-hacking.md).
 
 ## What does not exist yet
 
-- Environment variables and a working directory.
-- Directory listing, `stat`, `mkdir`, `unlink`, `rename` from ring 3.
-- Sockets and any network access.
-- `spawn`, `exec`, `wait` for other programs; threads; signals.
-- Wall-clock time and time zones.
+- A working directory in the kernel. Paths are absolute.
+- `exec` and `fork`; threads; signals (`sys::proc_signal` ends a process).
+- Time zones.
 - `std`, `eprintln!`, floating point math functions such as `sin` and `sqrt` (arithmetic on
   `f32` and `f64` works, with SSE2; write the functions or use a `no_std` crate such as `libm`).
-- Mouse input. Only the keyboard has a ring 3 interface.
-- A way to pass handles to a new process from ring 3.
+- A way to pass handles to a new process with `process::spawn`.

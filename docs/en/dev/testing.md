@@ -130,12 +130,26 @@ selected entry for one boot. Other parameters: `selftest=mem|sched|all` and `ses
 Speed: `-accel tcg,tb-size=256` is accurate and slow. `-accel whpx` (Windows) or `-accel kvm`
 (Linux) are fast. A game that is smooth in VMware may be slow in TCG.
 
+## Ring 3 console with one and two CPUs
+
+Boot the same ISO in QEMU once with `-smp 1` and once with `-smp 2`. Use a visible display,
+`-nic none`, no disk and a separate `-serial file:<log>` for each run. In the boot menu, select
+the Live entry and use `e` to add `shell=ring3 selftest=sched persist=ro` for that boot.
+
+In each serial log, check that the `sync` and `sched stress` checks pass and that the kernel
+reports `[CONSOLE] ring-3 console is up`. This confirms that the shell process started, not
+that the prompt accepts input. The run fails if the kernel falls back to its own console.
+In the guest shell, type `echo ring3-seed-ok | cat` and check for `ring3-seed-ok` on its own
+output line. Save the serial log and a screenshot of the output for each run. Repeat the
+console check in VMware Workstation and record its result separately.
+
 ## The smoke test
 
-`scripts/smoke-test.ps1` (PowerShell 7) boots an ISO headless in QEMU, waits for the line
-`[  OK  ] Console: ready` on the serial port, types commands by `sendkey` through the monitor,
-takes a screenshot, optionally types `shutdown`, and decides PASS or FAIL. It does not build the
-ISO. Exit code 0 means PASS.
+`scripts/smoke-test.ps1` (PowerShell 7) boots an ISO headless in QEMU and waits for
+`[TERM] prompt drawn, reading line` (Plum) or `[CONSOLE] ring-3 console is up` (ring 3) on
+the serial port. It types commands by `sendkey`, takes a screenshot, optionally types
+`shutdown`, and decides PASS or FAIL. In ring 3, check the screenshot for command output.
+The script does not build the ISO. Exit code 0 means PASS.
 
 ```powershell
 & scripts\smoke-test.ps1                                     # newest ISO, BIOS, no disk
@@ -175,8 +189,14 @@ and read the screenshot and the log.
 
 Every boot runs ring 3 checks and prints `[  OK  ] Ring 3 self-test: N checks passed`:
 a process round trip, two tasks with blocking calls, user pointer validation, AVX state, an ELF
-program and a check that no frames leaked after the processes exit. More groups are opt-in,
-by kernel parameter:
+program and a check that no frames leaked after the processes exit. The process model has its
+own always-on check, `process model (pipes, spawn, wait, seed)`: `user/proctest` runs fourteen
+steps (pipes and end of input, a write with no reader, `dup`/`dup2`/`dup3`/`fcntl`, a shared file
+offset, `spawn` with an exact descriptor map, inheritance and close-on-exec, arguments and
+environment, 100 KB through a pipe to a child, exit codes and signals, killing a child that
+sleeps in a pipe read, orphans, 120 spawn/exit cycles, and `seed` restarting a service). Afterwards
+the kernel checks that no frames, kernel objects, pipes or process-table entries are left
+(`[PROC]` line on the serial port). More groups are opt-in, by kernel parameter:
 
 | Parameter | Runs |
 |---|---|
@@ -185,9 +205,22 @@ by kernel parameter:
 | `selftest=sched` | lock rules and tasks with their own descriptor tables (`core/selftest.rs`) |
 | `selftest=all` | all of them; groups can be combined: `selftest=ipc,mem` |
 
-Shell commands that test things from inside the running system: `ring3test`, `testmode` (shows
-the panic and fault screens without crashing), `verify_mem`, `verify_sched`, `verify_net`,
-`verify_audio`, `soundtest`, `bench`.
+Tests of the running system are in the `testbox` package (`tomato install testbox`), not in the
+shell. It is a ring 3 program:
+
+```
+testbox list           test names
+testbox <test>         run one: ring3 mem fs kheap sched net audio netdiag bench [iters]
+testbox all            ring3, mem, fs, kheap, sched, bench
+```
+
+`ring3`, `mem`, `fs` and `bench` run entirely in ring 3 through `liboos`. `kheap`, `sched`,
+`net`, `audio` and `netdiag` need kernel internals, so testbox calls the hidden `selftest`
+syscall (360, arguments: test id, parameter). It runs the check in the kernel, prints the
+details to the console. Checks return 0 for pass and 1 for fail. `netdiag` prints diagnostics;
+completion does not imply the network works. Testbox rejects invalid benchmark counts.
+`soundtest` stays in the shell: it is a user tool (driver status
+and a test tone).
 
 When you add a feature that a ring 3 program can reach, add a case to the self-tests or a small
 test program in `apps/` (see [Kernel hacking](kernel-hacking.md)).

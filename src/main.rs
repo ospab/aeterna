@@ -99,13 +99,17 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     // ══════════════════════════════════════════════
     ospab_os::arch::x86_64::init();
     boot_banner();
-    klog::boot("AETERNA started");
+    klog::boot("æterna (ÆTERNA) started");
     if ospab_os::arch::x86_64::boot::cmdline_get("debug") == "1" {
         DEBUG.store(true, core::sync::atomic::Ordering::Relaxed);
         serial_line!("[DEBUG] verbose boot log on screen and serial, cmdline: {}",
             ospab_os::arch::x86_64::boot::kernel_cmdline());
     }
-    if ospab_os::arch::x86_64::boot::cmdline_get("persist") == "ro" {
+    let boot_mode = ospab_os::arch::x86_64::boot::cmdline_get("mode");
+    if boot_mode == "installer" {
+        ospab_os::fs::disk_sync::set_read_only(true);
+        boot_log!(Status::Info, "Persistence", "disabled in installer mode");
+    } else if ospab_os::arch::x86_64::boot::cmdline_get("persist") == "ro" {
         ospab_os::fs::disk_sync::set_read_only(true);
         boot_log!(Status::Info, "Persistence", "read-only (persist=ro): nothing is written to disk");
     }
@@ -156,6 +160,7 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
         if pmm_ok { "" } else { ", SELF-TEST FAILED" });
 
     if ospab_os::mm::heap::is_initialized() {
+        framebuffer::shadow_enable();
         boot_log!(Status::Ok, "Kernel heap", "{} MiB", ospab_os::mm::heap::heap_size() >> 20);
         klog::memory("Heap allocator initialized");
     } else {
@@ -211,6 +216,21 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     boot_log!(if nx { Status::Ok } else { Status::Warn }, "Memory protection",
         "NX {}, SMEP {}, SMAP {}", on(nx), on(smep), on(smap));
 
+    // Application processors (smp=off / nosmp keeps one CPU)
+    boot_step("CPUs");
+    {
+        use ospab_os::arch::x86_64::smp;
+        let online = smp::init();
+        let listed = smp::listed();
+        if smp::disabled_by_cmdline() {
+            boot_log!(Status::Info, "CPUs", "1 online (smp=off)");
+        } else if online >= listed.max(1) {
+            boot_log!(Status::Ok, "CPUs", "{} online", online);
+        } else {
+            boot_log!(Status::Warn, "CPUs", "{} of {} online", online, listed);
+        }
+    }
+
     // ══════════════════════════════════════════════
     // Phase 3.2: Virtual Filesystem + RamFS + CowFS
     // ══════════════════════════════════════════════
@@ -243,19 +263,21 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
             }
         }
 
-        // Persistent writable layer: AeternaFS v2 on the AETERNA partition (vfs/persist.rs
-        // mounts it, migrates the old RAM snapshot, or formats a new volume).
-        boot_step("Persistence");
-        let report = ospab_os::fs::persist::init(upper_switch, upper_ramfs);
-        let status = match report.level {
-            ospab_os::fs::persist::Level::Ok => Status::Ok,
-            ospab_os::fs::persist::Level::Info => Status::Info,
-            ospab_os::fs::persist::Level::Warn => Status::Warn,
-        };
-        boot_log!(status, "Persistence", "{}", report.text);
-        if ospab_os::fs::persist::is_active() {
-            klog::boot("Filesystem mounted from disk");
-            ospab_os::fs::persist::start_committer();
+        // The installer enumerates disks but leaves their contents alone until confirmation.
+        // Normal boot may mount, migrate, or format the persistent AeternaFS writable layer.
+        if boot_mode != "installer" {
+            boot_step("Persistence");
+            let report = ospab_os::fs::persist::init(upper_switch, upper_ramfs);
+            let status = match report.level {
+                ospab_os::fs::persist::Level::Ok => Status::Ok,
+                ospab_os::fs::persist::Level::Info => Status::Info,
+                ospab_os::fs::persist::Level::Warn => Status::Warn,
+            };
+            boot_log!(status, "Persistence", "{}", report.text);
+            if ospab_os::fs::persist::is_active() {
+                klog::boot("Filesystem mounted from disk");
+                ospab_os::fs::persist::start_committer();
+            }
         }
     } else {
         boot_log!(Status::Absent, "Storage", "no ATA/AHCI/NVMe/virtio disks");
@@ -265,12 +287,31 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
     // Phase 3.4: Optional devices
     // ══════════════════════════════════════════════
     boot_step("GPU");
-    if ospab_os::drivers::registry::try_init_driver("GPU (VMware SVGA II)", || {
-        ospab_os::drivers::gpu::init()
-    }) {
-        boot_log!(Status::Ok, "GPU", "VMware SVGA II, VMMouse");
-    } else {
-        boot_log!(Status::Absent, "GPU", "no VMware SVGA II, using the boot framebuffer");
+    let mut gpu_found = false;
+    if ospab_os::drivers::gpu::amdgpu::probe() {
+        if ospab_os::drivers::registry::try_init_driver("GPU (AMD)", || {
+            ospab_os::drivers::gpu::amdgpu::init()
+        }) {
+            boot_log!(Status::Ok, "GPU", "AMD {} (detected; vblank {}; boot framebuffer)",
+                ospab_os::drivers::gpu::amdgpu::chip_name(),
+                if ospab_os::drivers::gpu::amdgpu::vblank_available() { "on" } else { "off" });
+            gpu_found = true;
+        }
+    }
+    if !gpu_found {
+        if ospab_os::drivers::registry::try_init_driver("GPU (VMware SVGA II)", || {
+            let svga = ospab_os::drivers::gpu::vmware_svga::init();
+            if svga {
+                ospab_os::drivers::gpu::vmmouse::init();
+            }
+            svga
+        }) {
+            boot_log!(Status::Ok, "GPU", "VMware SVGA II, VMMouse");
+            gpu_found = true;
+        }
+    }
+    if !gpu_found {
+        boot_log!(Status::Absent, "GPU", "no accelerated GPU, using boot framebuffer");
     }
 
     boot_step("Audio");
@@ -295,18 +336,17 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
 
     boot_step("NVMe");
     if ospab_os::drivers::nvme::is_initialized() {
-        let mut nvme_disk = ospab_os::drivers::block::NvmeDisk::new();
-        let gpt_parts = ospab_os::drivers::gpt::parse(&mut nvme_disk).unwrap_or(0);
-        ospab_os::drivers::block::register_devices();
-
-        if gpt_parts > 0 {
-            boot_log!(Status::Ok, "NVMe", "{} GPT partitions", gpt_parts);
+        let parts = ospab_os::drivers::parttab::find("nvme0n1")
+            .map_or(0, |(disk, _)| ospab_os::drivers::parttab::table(disk).parts.len());
+        if parts > 0 {
+            boot_log!(Status::Ok, "NVMe", "{} partitions", parts);
         } else {
-            boot_log!(Status::Ok, "NVMe", "no partition table (use `fdisk`, then `mkfs`)");
+            boot_log!(Status::Ok, "NVMe", "no partitions (see `parted`)");
         }
     } else {
         boot_log!(Status::Absent, "NVMe", "no controller");
     }
+    ospab_os::drivers::block::register_devices();
 
     // /sys/status: boot-time task snapshot (`ps` refreshes it); /dev/audio: writes go to the sound card
     ospab_os::fs::mkdir("/sys");
@@ -332,19 +372,35 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
         // List what is there so an unsupported NIC is visible on serial
         ospab_os::net::diag::dump_pci_nics();
     }
+    ospab_os::core::syscall::net::start_timer();
 
     // ══════════════════════════════════════════════
     // Phase 4.5: Userland
     // ══════════════════════════════════════════════
+    // Packages on the boot medium (ISO): usable in the live system right away. The installer
+    // entry leaves them to the installer, which copies them to the disk.
+    if boot_mode != "installer" {
+        let installer::LivePackages { installed: ok, failed: bad, archive_low_memory } = installer::install_bundled_live();
+        if archive_low_memory {
+            boot_log!(Status::Warn, "Package archive", "not loaded: insufficient available RAM");
+        }
+        if bad > 0 {
+            boot_log!(Status::Warn, "Packages", "{} from the boot medium installed, {} failed", ok, bad);
+        } else if ok > 0 {
+            boot_log!(Status::Ok, "Packages", "{} from the boot medium installed", ok);
+        }
+    }
+    boot_phase("Shell core");
     ospab_os::userspace::seed::init();
     ospab_os::plum::init();
-    boot_log!(Status::Ok, "Shell", "plum");
+    boot_log!(Status::Ok, "Shell core", "Plum initialized");
 
     // ══════════════════════════════════════════════
     // Phase 5: Installer or console (cmdline `mode=`)
     // ══════════════════════════════════════════════
-    let boot_mode = ospab_os::arch::x86_64::boot::cmdline_get("mode");
     serial_line!("[BOOT] mode={}", boot_mode);
+    let mut ring3_console = false;
+    let mut seed_pid: Option<u32> = None;
 
     if boot_mode == "installer" {
         boot_log!(Status::Ok, "Installer", "starting");
@@ -353,12 +409,22 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
         crate::installer::run();
         // Leaving the installer drops to the normal console.
         framebuffer::clear(COLOR_BG);
+    } else if boot_mode == "recovery" {
+        // The menu runs before the console stack: it must work when the rest does not.
+        boot_log!(Status::Ok, "Recovery", "starting");
+        klog::boot("Entering recovery");
+        ospab_os::recovery::run();
+        // "Console": the plain kernel console, logged in as `live`.
+        framebuffer::clear(COLOR_BG);
     } else {
+        // The console stack is written first so the process self-test can run /bin/sh.
+        boot_phase("Console files");
+        ring3_console = install_console_stack();
+        boot_log!(Status::Info, "Console target", "{}", if ring3_console { "ring 3" } else { "Plum" });
         ring3_self_test();
         start_devmgr();
-        boot_log!(Status::Ok, "Console", "ready");
-        framebuffer::draw_char('\n', COLOR_WHITE, COLOR_BG);
-        // System update: the console is up, so tell the loader this kernel started well.
+        seed_pid = start_seed();
+        // Keep the existing update checkpoint here; console startup is checked separately.
         if ospab_os::arch::x86_64::boot::cmdline_get("update_fallback") == "1" {
             boot_log!(Status::Warn, "System update", "the updated kernel failed to start; running the previous kernel");
         }
@@ -366,14 +432,170 @@ pub extern "C" fn _start(boot_arg0: u64, boot_arg1: u64, boot_arg2: u64) -> ! {
             serial_line!("[UPDATE] {}", m);
         }
     }
+    if ring3_console {
+        supervise_console(seed_pid);
+    }
+    boot_phase("Plum console");
     klog::boot("Entering terminal");
     terminal::run();
+}
+
+/// Names under which /bin holds a copy of the `coreutils` program (docs/en/shell.md).
+#[cfg(all(user_console, user_seed))]
+const COREUTILS_NAMES: &[&str] = &[
+    "coreutils", "kcmd", "ls", "cat", "echo", "mkdir", "rmdir", "rm", "cp", "mv", "touch", "stat", "head", "tail",
+    "wc", "sort", "uniq", "cut", "tr", "grep", "egrep", "tee", "xargs", "seq", "printf", "yes", "sleep", "true",
+    "false", "env", "pwd", "basename", "dirname", "rev", "nl", "ps",
+    // Commands that run in the kernel and are reached through the bridge.
+    "du", "df", "tree", "find", "xxd", "diff", "awk", "kill", "netstat", "clip", "display", "ping",
+    "traceroute", "ip", "curl", "nslookup", "lspci", "irqstat", "fdisk", "lsblk", "parted", "mkfs", "fsck", "snap", "mount", "umount", "unmount",
+    "help", "version", "uname", "whoami", "hostname", "date", "free", "lsmem", "uptime", "dmesg", "ntpdate", "netconsole",
+    "soundtest", "vol", "mute", "sync", "dump_disk", "changelog", "reboot", "shutdown", "poweroff", "halt",
+    "tomato", "seed", "rights", "trace", "grape", "doom", "top", "install", "tutor",
+];
+
+/// Rewrite the `consoled` line of /etc/seed.conf: `Some(line)` sets it, `None` removes it.
+#[cfg(all(user_console, user_seed))]
+fn set_console_service(line: Option<&str>) {
+    let old = ospab_os::fs::read_file("/etc/seed.conf")
+        .map(|d| alloc::string::String::from_utf8_lossy(&d).into_owned())
+        .unwrap_or_default();
+    let mut text = alloc::string::String::new();
+    for l in old.lines() {
+        if l.split_whitespace().next() != Some("consoled") {
+            text.push_str(l);
+            text.push('\n');
+        }
+    }
+    if let Some(l) = line {
+        text.push_str(l);
+        text.push('\n');
+    }
+    if text != old {
+        ospab_os::fs::write_file("/etc/seed.conf", text.as_bytes());
+    }
+}
+
+/// Put the ring-3 console in place: install consoled, /bin/sh and the commands, and list
+/// consoled in /etc/seed.conf so seed starts and restarts it. Returns false (the kernel
+/// console runs, as before) with `shell=kernel` and without these programs or seed in the image.
+fn install_console_stack() -> bool {
+    #[cfg(all(user_console, user_seed))]
+    {
+        static CONSOLED: &[u8] = include_bytes!(env!("OOS_USER_CONSOLED"));
+        static SH: &[u8] = include_bytes!(env!("OOS_USER_SH"));
+        static COREUTILS: &[u8] = include_bytes!(env!("OOS_USER_COREUTILS"));
+        for d in ["/usr", "/usr/sbin", "/etc", "/bin", "/tmp"] {
+            if !ospab_os::fs::exists(d) {
+                ospab_os::fs::mkdir(d);
+            }
+        }
+        let put = |path: &str, data: &[u8]| {
+            if ospab_os::fs::read_file(path).map_or(true, |d| d.len() != data.len()) {
+                ospab_os::fs::write_file(path, data);
+            }
+        };
+        // /bin/sh and its commands are always there (C system()/popen, Lua os.execute, the
+        // boot self-test). The commands go to /usr/lib/sh/bin, which sh searches last, so they
+        // do not shadow plum's own commands; the ring-3 console also puts them in /bin.
+        put("/bin/sh", SH);
+        for d in ["/usr/lib", "/usr/lib/sh", "/usr/lib/sh/bin"] {
+            if !ospab_os::fs::exists(d) {
+                ospab_os::fs::mkdir(d);
+            }
+        }
+        for n in COREUTILS_NAMES {
+            put(&alloc::format!("/usr/lib/sh/bin/{}", n), COREUTILS);
+        }
+        // The console is plum (kernel) unless `shell=ring3` asks for consoled + /bin/sh.
+        let cmd = ospab_os::arch::x86_64::boot::cmdline_get("shell");
+        if cmd != "ring3" || ospab_os::arch::x86_64::boot::cmdline_get("seed") == "off" {
+            serial_line!("[CONSOLE] kernel console, plum (shell=ring3 selects the ring-3 console)");
+            set_console_service(None);
+            return false;
+        }
+        terminal::prepare_ring3_console();
+        put("/usr/sbin/consoled", CONSOLED);
+        for n in COREUTILS_NAMES {
+            put(&alloc::format!("/bin/{}", n), COREUTILS);
+        }
+        set_console_service(Some("consoled restart /usr/sbin/consoled"));
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// PID 0 does not run the shell when consoled does. It waits for the console to come up and
+/// watches it; if consoled or the shell cannot be started, or consoled is gone for good,
+/// it returns and the kernel console takes over (with a warning).
+fn supervise_console(seed_pid: Option<u32>) {
+    use ospab_os::core::{scheduler, tty};
+    use ospab_os::arch::x86_64::idt::timer_ticks;
+    let wait = |ticks: u64| {
+        let end = timer_ticks() + ticks;
+        while timer_ticks() < end {
+            scheduler::sys_yield();
+            unsafe { core::arch::asm!("sti", "hlt") };
+        }
+    };
+    let give_up = |why: &str| {
+        serial_line!("[CONSOLE] warning: {}; falling back to the kernel console", why);
+        if let Some(p) = seed_pid {
+            scheduler::signal_pid(p, 9);
+        }
+        let c = tty::console_pid();
+        if c != 0 {
+            scheduler::signal_pid(c, 9);
+        }
+        tty::reset_console();
+        wait(30);
+        framebuffer::clear(COLOR_BG);
+        framebuffer::set_cursor_pos(0, 0);
+        boot_log!(Status::Warn, "Ring-3 console", "{}; falling back to Plum", why);
+    };
+    // Start-up: the shell must be running within 10 s.
+    let start = timer_ticks();
+    let mut spinner = BootSpinner::start();
+    while !tty::console_ready() {
+        let elapsed = timer_ticks() - start;
+        if elapsed > 1000 {
+            give_up("shell startup timed out after 10 s");
+            return;
+        }
+        spinner.tick(elapsed);
+        wait(5);
+    }
+    // consoled owns the screen and has spawned sh, but sh may still be logging in.
+    serial::write_str("[  OK  ] Ring-3 shell: process started\r\n");
+    serial_line!("[CONSOLE] ring-3 console is up (consoled pid {})", tty::console_pid());
+    // Running: if consoled dies, seed restarts it; give it a few seconds.
+    loop {
+        wait(20);
+        let pid = tty::console_pid();
+        if pid != 0 && scheduler::task_alive(pid) {
+            continue;
+        }
+        let gone = timer_ticks();
+        loop {
+            wait(10);
+            let p = tty::console_pid();
+            if p != 0 && p != pid && scheduler::task_alive(p) && tty::console_ready() {
+                break;
+            }
+            if timer_ticks() - gone > 1500 {
+                give_up("consoled is gone");
+                return;
+            }
+        }
+    }
 }
 
 /// Start the device manager (user/devmgr): the one process that may list PCI functions and
 /// claim them for ring-3 drivers (docs/en/dev/drivers.md). The same program is installed
 /// as /usr/bin/devctl. Boot with `devmgr=off` to skip it.
 fn start_devmgr() {
+    boot_phase("Device manager");
     #[cfg(user_devmgr)]
     {
         use ospab_os::core::object::{self, resource, rights};
@@ -381,6 +603,7 @@ fn start_devmgr() {
         static DEVMGR: &[u8] = include_bytes!(env!("OOS_USER_DEVMGR"));
         if ospab_os::arch::x86_64::boot::cmdline_get("devmgr") == "off" {
             serial_line!("[DEVMGR] disabled by devmgr=off");
+            boot_log!(Status::Info, "Device manager", "disabled by devmgr=off");
             return;
         }
         for d in ["/usr", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib/drivers", "/run"] {
@@ -392,17 +615,137 @@ fn start_devmgr() {
         ospab_os::fs::write_file("/usr/sbin/devmgr", DEVMGR);
         let res = match object::kernel_new_resource(resource::PCI) {
             Some(r) => r,
-            None => return,
+            None => {
+                boot_log!(Status::Warn, "Device manager", "could not allocate PCI resource");
+                return;
+            }
         };
         let caps = alloc::vec![Capability::Serial, Capability::FsRead, Capability::FsWrite, Capability::Spawn];
         match ospab_os::core::elf::spawn_with_handles(
             "devmgr", DEVMGR, &["devmgr"], caps,
             &[(res, rights::READ | rights::WRITE)],
         ) {
-            Ok(pid) => serial_line!("[DEVMGR] started, pid {}", pid),
-            Err(e) => serial_line!("[DEVMGR] cannot start: {}", e.as_str()),
+            Ok(pid) => {
+                serial_line!("[DEVMGR] started, pid {}", pid);
+                boot_log!(Status::Ok, "Device manager", "process started (pid {})", pid);
+            }
+            Err(e) => {
+                serial_line!("[DEVMGR] cannot start: {}", e.as_str());
+                boot_log!(Status::Warn, "Device manager", "could not start: {}", e.as_str());
+            }
         }
     }
+    #[cfg(not(user_devmgr))]
+    boot_log!(Status::Info, "Device manager", "not in the boot image");
+}
+
+/// Start seed (user/seed), the first service process: it reads /etc/seed.conf, starts the
+/// services listed there and restarts the ones marked `restart`. It adopts orphans. Started
+/// after the boot self-tests. Without seed in the image the system boots as before.
+fn start_seed() -> Option<u32> {
+    boot_phase("Seed");
+    #[cfg(user_seed)]
+    {
+        use ospab_os::core::scheduler::Capability;
+        static SEED: &[u8] = include_bytes!(env!("OOS_USER_SEED"));
+        if ospab_os::arch::x86_64::boot::cmdline_get("seed") == "off" {
+            serial_line!("[SEED] disabled by seed=off");
+            boot_log!(Status::Info, "Seed", "disabled by seed=off");
+            return None;
+        }
+        for d in ["/usr", "/usr/sbin", "/etc"] {
+            if !ospab_os::fs::exists(d) {
+                ospab_os::fs::mkdir(d);
+            }
+        }
+        ospab_os::fs::write_file("/usr/sbin/seed", SEED);
+        if !ospab_os::fs::exists("/etc/seed.conf") {
+            ospab_os::fs::write_file(
+                "/etc/seed.conf",
+                b"# Services started by seed at boot (docs/en/architecture.md, \"Processes\").\n\
+# name  policy  path  [arguments...]      policy: once | restart | restart:N\n",
+            );
+        }
+        let caps = alloc::vec![
+            Capability::Serial, Capability::FsRead, Capability::FsWrite,
+            Capability::Spawn, Capability::Framebuf, Capability::Net,
+        ];
+        match ospab_os::core::elf::spawn("seed", SEED, &["/usr/sbin/seed"], caps) {
+            Ok(pid) => {
+                // It adopts the children of processes that exit.
+                ospab_os::core::proc::set_subreaper(pid);
+                serial_line!("[SEED] started, pid {}", pid);
+                boot_log!(Status::Ok, "Seed", "process started (pid {})", pid);
+                return Some(pid);
+            }
+            Err(e) => {
+                serial_line!("[SEED] warning: cannot start seed: {}", e.as_str());
+                boot_log!(Status::Warn, "Seed", "could not start: {}", e.as_str());
+            }
+        }
+    }
+    #[cfg(not(user_seed))]
+    {
+        serial_line!("[SEED] warning: seed is not in the boot image; booting without it");
+        boot_log!(Status::Warn, "Seed", "not in the boot image");
+    }
+    None
+}
+
+/// Boot test of the process model (user/proctest): runs the program, then checks that no
+/// frames, kernel objects, pipes or process-table entries were left behind. Returns whether
+/// everything passed. Prints the details to serial as [PROC].
+#[cfg(user_proctest)]
+fn proc_self_test() -> bool {
+    use ospab_os::core::scheduler::{self, Capability};
+    static PROCTEST: &[u8] = include_bytes!(env!("OOS_USER_PROCTEST"));
+    static SEED: &[u8] = include_bytes!(env!("OOS_USER_SEED"));
+    if !ospab_os::fs::exists("/tmp") {
+        ospab_os::fs::mkdir("/tmp");
+    }
+    ospab_os::fs::write_file("/tmp/proctest", PROCTEST);
+    // In a system directory: there a program has the rights of the one that starts it.
+    for d in ["/usr", "/usr/sbin"] {
+        if !ospab_os::fs::exists(d) { ospab_os::fs::mkdir(d); }
+    }
+    ospab_os::fs::write_file("/usr/sbin/seed-test", SEED);
+    let settle = || {
+        for _ in 0..20 {
+            scheduler::sys_yield();
+        }
+    };
+    settle();
+    let frames0 = ospab_os::mm::physical::frames_free();
+    let objs0 = ospab_os::core::object::live_objects();
+    let pipes0 = ospab_os::core::pipe::live_pipes();
+    let procs0 = ospab_os::core::proc::entries();
+    let caps = alloc::vec![
+        Capability::Serial, Capability::FsRead, Capability::FsWrite,
+        Capability::Spawn, Capability::Framebuf,
+    ];
+    // proctest kills a child on purpose ("exit codes, signals"): keep that off the screen.
+    ospab_os::arch::x86_64::panic::set_quiet_process_faults(true);
+    let code = match ospab_os::core::elf::spawn("proctest", PROCTEST, &["/tmp/proctest"], caps) {
+        Ok(pid) => scheduler::wait_pid_timeout(pid, 3000),
+        Err(e) => {
+            ospab_os::arch::x86_64::panic::set_quiet_process_faults(false);
+            serial_line!("[PROC] cannot start proctest: {}", e.as_str());
+            return false;
+        }
+    };
+    ospab_os::arch::x86_64::panic::set_quiet_process_faults(false);
+    settle();
+    ospab_os::fs::remove("/tmp/proctest");
+    ospab_os::fs::remove("/usr/sbin/seed-test");
+    let frames_lost = frames0 as i64 - ospab_os::mm::physical::frames_free() as i64;
+    let objs = ospab_os::core::object::live_objects() as i64 - objs0 as i64;
+    let pipes = ospab_os::core::pipe::live_pipes() as i64 - pipes0 as i64;
+    let procs = ospab_os::core::proc::entries() as i64 - procs0 as i64;
+    serial_line!(
+        "[PROC] proctest exit {:?}; left over: {} frames, {} objects, {} pipes, {} process entries",
+        code, frames_lost, objs, pipes, procs
+    );
+    code == Some(0) && frames_lost == 0 && objs == 0 && pipes == 0 && procs == 0
 }
 
 /// Run the boot-time ring-3 programs and check their exit codes and that every
@@ -420,7 +763,7 @@ fn ring3_self_test() {
             .any(|g| g == group || g == "all")
     };
 
-    boot_step("Ring 3 self-test");
+    boot_phase("Ring 3 self-test");
     let frames_before = ospab_os::mm::physical::frames_free();
     let objects_before = ospab_os::core::object::live_objects();
     let mut passed = 0u32;
@@ -458,6 +801,22 @@ fn ring3_self_test() {
         Some((a, b)) => check("avx (XSAVE)", wait_pid(a) == Some(a as i64) && wait_pid(b) == Some(b as i64)),
         None => serial_line!("[RING3] avx (XSAVE): skipped (no AVX)"),
     }
+    // SMP (more than one CPU online): busy tasks spread over the CPUs, spawn/exit across CPUs,
+    // TLB shootdown IPIs. Skipped with one CPU (smp=off, or a single-CPU machine).
+    match ospab_os::core::selftest::smp_busy() {
+        Some((ok, _cpus)) => check("smp: busy tasks ran on 2+ CPUs", ok),
+        None => serial_line!("[RING3] smp: skipped (one CPU online)"),
+    }
+    if let Some(ok) = ospab_os::core::selftest::smp_spawn_stress() {
+        check("smp: spawn/exit stress", ok);
+    }
+    if let Some(ok) = ospab_os::core::selftest::smp_tlb() {
+        check("smp: TLB shootdown", ok);
+    }
+    if let Some((ok, _moved)) = ospab_os::core::selftest::smp_migrate() {
+        check("smp: legacy calls run on the boot CPU", ok);
+    }
+    ospab_os::core::selftest::smp_report();
     // First real program: an ELF built with liboos (user/hello), exits 0
     #[cfg(user_hello)]
     {
@@ -475,6 +834,10 @@ fn ring3_self_test() {
             }
         }
     }
+
+    // Process model: pipes, dup, spawn, wait, inheritance, seed (user/proctest).
+    #[cfg(user_proctest)]
+    check("process model (pipes, spawn, wait, seed)", proc_self_test());
 
     // IPC: an echo server and a client, both ELF programs built with liboos. The client
     // checks messages, notifications, handle transfer both ways, rights and error codes,
@@ -670,6 +1033,7 @@ fn ring3_self_test() {
     if selftest("sched") {
         check("sync", ospab_os::core::selftest::sync_basic());
         check("sched stress", ospab_os::core::selftest::sched_stress());
+        check("procfs: complete process snapshot", ospab_os::fs::procfs::selftest_process_capacity());
     } else {
         serial_line!("[RING3] sched tests: skipped (boot with selftest=sched to run them)");
     }
@@ -777,13 +1141,13 @@ const COLOR_BG: u32    = 0x00000000;
 fn boot_banner() {
     serial::write_str("\r\n[BOOT] ospab.os ");
     serial::write_str(version::VERSION_STR);
-    serial::write_str(", AETERNA kernel ");
+    serial::write_str(", æterna (ÆTERNA) kernel ");
     serial::write_str(version::KERNEL_BUILD);
     serial::write_str("\r\n");
     if framebuffer::is_initialized() {
         framebuffer::draw_string("ospab.os ", COLOR_WHITE, COLOR_BG);
         framebuffer::draw_string(version::VERSION_STR, COLOR_WHITE, COLOR_BG);
-        framebuffer::draw_string("  AETERNA kernel ", COLOR_DIM, COLOR_BG);
+        framebuffer::draw_string("  æterna kernel ", COLOR_DIM, COLOR_BG);
         framebuffer::draw_string(version::KERNEL_BUILD, COLOR_DIM, COLOR_BG);
         framebuffer::draw_string("\n\n", COLOR_DIM, COLOR_BG);
     }
@@ -793,6 +1157,62 @@ fn boot_step(subject: &str) {
     serial::write_str("[ .... ] ");
     serial::write_str(subject);
     serial::write_str("\r\n");
+}
+
+/// Make the next phase visible before work that may not return.
+fn boot_phase(subject: &str) {
+    boot_step(subject);
+    if framebuffer::is_initialized() && framebuffer::screen_owner() == 0 {
+        framebuffer::draw_string("[ ... ] ", COLOR_DIM, COLOR_BG);
+        framebuffer::draw_string(subject, COLOR_WHITE, COLOR_BG);
+        framebuffer::draw_char('\n', COLOR_WHITE, COLOR_BG);
+    }
+}
+
+/// Paint a single character only from the bounded console startup poll.
+/// A stopped kernel leaves the phase on screen instead of showing fake progress.
+struct BootSpinner {
+    origin: Option<(u64, u64)>,
+    scrolls: u64,
+    cell: (u64, u64),
+    frame: usize,
+}
+
+impl BootSpinner {
+    fn start() -> Self {
+        boot_step("Ring-3 shell: waiting for startup");
+        let cell = (framebuffer::cell_w(), framebuffer::cell_h());
+        let mut origin = None;
+        if framebuffer::is_initialized() && framebuffer::screen_owner() == 0 {
+            let (x, _) = framebuffer::cursor_pos();
+            framebuffer::draw_string("[ | ] Ring-3 shell: waiting for startup", COLOR_DIM, COLOR_BG);
+            framebuffer::draw_char('\n', COLOR_WHITE, COLOR_BG);
+            let (_, next_y) = framebuffer::cursor_pos();
+            if x == 0 {
+                // Use the row after the newline, accounting for a scroll at the bottom.
+                origin = next_y.checked_sub(cell.1).map(|y| (2 * cell.0, y));
+            }
+        }
+        Self { origin, scrolls: framebuffer::scroll_count(), cell, frame: 0 }
+    }
+
+    fn tick(&mut self, elapsed: u64) {
+        const FRAMES: [char; 4] = ['|', '/', '-', '\\'];
+        // The boot clock is 100 Hz. Do not redraw more than about eight times per second.
+        let frame = (elapsed / 12 % FRAMES.len() as u64) as usize;
+        if frame == self.frame {
+            return;
+        }
+        self.frame = frame;
+        if framebuffer::screen_owner() == 0
+            && framebuffer::scroll_count() == self.scrolls
+            && (framebuffer::cell_w(), framebuffer::cell_h()) == self.cell
+        {
+            if let Some((x, y)) = self.origin {
+                framebuffer::draw_char_at(x, y, FRAMES[frame], COLOR_DIM, COLOR_BG);
+            }
+        }
+    }
 }
 
 fn boot_line(st: Status, subject: &str, detail: &str) {

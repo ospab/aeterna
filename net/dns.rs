@@ -13,7 +13,7 @@
  * No QEMU / SLIRP assumptions — pure RFC 1035 over real UDP.
  */
 
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 // ─── DNS RX buffer — written by UDP handler, read by dns code ────────────
 static DNS_RX: super::Mailbox<512> = super::Mailbox::new("DNS.rx");
@@ -309,7 +309,10 @@ pub struct DnsAnswer {
     pub cached: bool,
 }
 
-/// Servers in the order they are tried: /etc/resolv.conf, then the
+/// The server that answered last, 0 for none.
+static LAST_GOOD: AtomicU32 = AtomicU32::new(0);
+
+/// Servers in the order they are tried (before them the one that answered last): /etc/resolv.conf, then the
 /// DHCP-provided server, then public fallbacks.
 pub fn servers(out: &mut [[u8; 4]; 6]) -> usize {
     collect_dns_servers(out)
@@ -317,7 +320,7 @@ pub fn servers(out: &mut [[u8; 4]; 6]) -> usize {
 
 /// Resolve a hostname to an IPv4 address via DNS (A record).
 ///
-/// Each server gets two attempts (1.5 s, then 3 s). A definite answer
+/// All servers are asked one after the other with 1 s each, then again with 3 s. A definite answer
 /// (address, NXDOMAIN, or "no A record") stops the search; only timeouts and
 /// server failures move on to the next server.
 pub fn query(name: &str) -> Result<DnsAnswer, DnsError> {
@@ -332,10 +335,14 @@ pub fn query(name: &str) -> Result<DnsAnswer, DnsError> {
 
     let mut qbuf = [0u8; 512];
 
-    for si in 0..server_count {
-        let dns_ip = servers[si];
-        for attempt in 0u8..2 {
-            let timeout = if attempt == 0 { 150u64 } else { 300u64 };
+    // A network may block the first servers of the list: begin with the one that answered.
+    let good = LAST_GOOD.load(Ordering::Relaxed).to_be_bytes();
+    if let Some(i) = servers[..server_count].iter().position(|s| *s == good) {
+        servers[..=i].rotate_right(1);
+    }
+
+    for timeout in [100u64, 300] {
+        for &dns_ip in &servers[..server_count] {
 
             // Fresh ID and source port per attempt so late replies to an
             // earlier attempt cannot be confused with this one.
@@ -350,12 +357,15 @@ pub fn query(name: &str) -> Result<DnsAnswer, DnsError> {
             super::udp::send_udp(dns_ip, src_port, 53, &qbuf[..qlen]);
 
             let start = crate::arch::x86_64::idt::timer_ticks();
-            let mut server_failed = false;
             loop {
                 super::poll_rx();
                 if let Some(pkt) = DNS_RX.take() {
                     let data = &pkt[..];
-                    match parse_response(data, query_id) {
+                    let answer = parse_response(data, query_id);
+                    if !matches!(answer, None | Some(Parsed::ServerFail)) {
+                        LAST_GOOD.store(u32::from_be_bytes(dns_ip), Ordering::Relaxed);
+                    }
+                    match answer {
                         Some(Parsed::Addr(ip)) => {
                             DNS_SRC_PORT.store(0, Ordering::Relaxed);
                             cache_insert(name, ip);
@@ -369,7 +379,7 @@ pub fn query(name: &str) -> Result<DnsAnswer, DnsError> {
                             DNS_SRC_PORT.store(0, Ordering::Relaxed);
                             return Err(DnsError::NoAddress { server: dns_ip });
                         }
-                        Some(Parsed::ServerFail) => { server_failed = true; break; }
+                        Some(Parsed::ServerFail) => break, // next server
                         None => {} // not ours, keep waiting
                     }
                 }
@@ -377,7 +387,6 @@ pub fn query(name: &str) -> Result<DnsAnswer, DnsError> {
                 if now.saturating_sub(start) >= timeout { break; }
                 unsafe { core::arch::asm!("sti; hlt", options(nostack)); }
             }
-            if server_failed { break; } // next server
         }
     }
 

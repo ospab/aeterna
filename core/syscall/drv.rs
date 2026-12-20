@@ -187,6 +187,10 @@ pub fn proc_spawn(req_ptr: u64) -> i64 {
         Ok(o) => o,
         Err(e) => return e,
     };
+    let path = crate::core::rights::clean(&path);
+    if !crate::core::rights::run(&path) {
+        return E::PermissionDenied as i64;
+    }
     let image = match crate::fs::read_file(&path) {
         Some(i) => i,
         None => return E::NotFound as i64,
@@ -196,7 +200,11 @@ pub fn proc_spawn(req_ptr: u64) -> i64 {
     }
     let name = path.rsplit('/').next().unwrap_or("driver");
     let caps = alloc::vec![Capability::Serial];
-    let pid = match crate::core::elf::spawn_with_handles(name, &image, &args, caps, &objs) {
+    let pid = match crate::core::elf::spawn_ex(crate::core::elf::SpawnOpts {
+        name, image: &image, args: &args, envp: &[], caps,
+        rights: crate::core::rights::for_program(&path, &args, &[]),
+        handles: &objs, fds: None, ppid: None,
+    }) {
         Ok(p) => p,
         Err(_) => return E::OutOfMemory as i64,
     };
@@ -222,9 +230,12 @@ pub fn fs_readdir(path: u64, plen: u64, buf: u64, blen: u64) -> i64 {
         return E::PermissionDenied as i64;
     }
     let p = match usercopy::read_user_str(path, plen as usize, 256) {
-        Ok(p) => p,
+        Ok(p) => crate::core::rights::clean(&p),
         Err(e) => return uerr(e),
     };
+    if !crate::core::rights::read(&p) {
+        return E::PermissionDenied as i64;
+    }
     let entries = match crate::fs::readdir(&p) {
         Some(e) => e,
         None => return E::NotFound as i64,

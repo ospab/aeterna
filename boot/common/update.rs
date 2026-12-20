@@ -18,6 +18,7 @@ state file UPDATE.ST (next to ospab.cfg) with `pending=1 tries=2`. The state fil
     old=/boot/KERNEL.OLD      path of the previous kernel
     version=1.1.0.191         new version
     previous=1.1.0.190        previous version
+    boots=0                   boots of an installed system that have not reached the console
 
 Loader, on every start:
   - `pending=1 tries>0`: booting an entry whose kernel is `kernel=` counts one try (tries-1, written
@@ -27,6 +28,12 @@ Loader, on every start:
   - `failed=1`: same fallback, until the next update replaces the state.
 The kernel clears `pending` (tries=0) once its console is ready, but only when it was started with
 `update_try=1`, so booting the previous kernel by hand never confirms the new one.
+
+Recovery: every boot of an `ospab` entry except `mode=recovery|live|installer` adds one to
+`boots` before the jump, and the kernel sets it to 0 when its console is ready (and creates the
+file on the first good boot of an installed system). With `boots >= MAX_BOOTS` the loader
+preselects the entry with `mode=recovery` and says why. Fallback to the previous kernel sets
+`boots=0`, so the previous kernel gets its own tries first.
 */
 use alloc::string::{String, ToString};
 
@@ -45,6 +52,7 @@ pub struct State {
     pub old: String,
     pub version: String,
     pub previous: String,
+    pub boots: u32,
 }
 
 /// Directory part of a config path plus the state file name: "/boot/ospab.cfg" -> "/boot/UPDATE.ST".
@@ -73,6 +81,7 @@ pub fn parse(raw: &[u8]) -> Option<State> {
         old: String::new(),
         version: String::new(),
         previous: String::new(),
+        boots: 0,
     };
     for l in lines {
         let Some((k, v)) = l.split_once('=') else { continue };
@@ -85,10 +94,11 @@ pub fn parse(raw: &[u8]) -> Option<State> {
             "old" => s.old = v.to_string(),
             "version" => s.version = v.to_string(),
             "previous" => s.previous = v.to_string(),
+            "boots" => s.boots = v.parse().ok()?,
             _ => {}
         }
     }
-    if !s.kernel.starts_with('/') || !s.old.starts_with('/') || s.tries > 9 {
+    if !s.kernel.starts_with('/') || !s.old.starts_with('/') || s.tries > 9 || s.boots > 9 {
         return None;
     }
     Some(s)
@@ -97,8 +107,8 @@ pub fn parse(raw: &[u8]) -> Option<State> {
 /// The 512 bytes to store. `None` when the text does not fit.
 pub fn encode(s: &State) -> Option<[u8; STATE_SIZE]> {
     let text = alloc::format!(
-        "{}\npending={}\ntries={}\nfailed={}\nkernel={}\nold={}\nversion={}\nprevious={}\n",
-        MAGIC, s.pending as u8, s.tries, s.failed as u8, s.kernel, s.old, s.version, s.previous
+        "{}\npending={}\ntries={}\nfailed={}\nkernel={}\nold={}\nversion={}\nprevious={}\nboots={}\n",
+        MAGIC, s.pending as u8, s.tries, s.failed as u8, s.kernel, s.old, s.version, s.previous, s.boots
     );
     if text.len() >= STATE_SIZE {
         return None;
@@ -116,6 +126,9 @@ pub struct Outcome {
     pub write: Option<State>,
     /// The state, as it is after this step.
     pub state: State,
+    /// The system did not start `MAX_BOOTS` times: `cfg.default` is the Recovery entry now, and
+    /// the menu has to be shown with it selected (not the remembered entry).
+    pub recovery: bool,
 }
 
 fn append_cmdline(cmdline: &mut String, extra: &str) {
@@ -128,12 +141,47 @@ fn append_cmdline(cmdline: &mut String, extra: &str) {
 }
 
 /// Apply the state to the configuration: after a failed update every entry that boots the new
-/// kernel boots the previous one. `old_exists` tells whether the previous kernel file is there.
-pub fn evaluate(cfg: &mut Config, mut st: State, old_exists: bool) -> Outcome {
+/// kernel boots the previous one; after `MAX_BOOTS` boots that did not reach the console the
+/// Recovery entry is preselected. `old_exists` tells whether the previous kernel file is there.
+pub fn evaluate(cfg: &mut Config, st: State, old_exists: bool) -> Outcome {
+    let mut out = evaluate_update(cfg, st, old_exists);
+    if out.state.pending || out.state.boots < MAX_BOOTS {
+        return out;
+    }
+    let Some(i) = cfg.entries.iter().position(|e| e.typ == EntryType::Ospab && is_recovery(&e.cmdline)) else {
+        return out;
+    };
+    cfg.default = i;
+    out.recovery = true;
+    let n = alloc::format!(
+        "ospab.os did not reach its console in the last {} boots. Recovery is selected.",
+        out.state.boots
+    );
+    out.notice = Some(match out.notice.take() {
+        Some(old) => alloc::format!("{} {}", old, n),
+        None => n,
+    });
+    out
+}
+
+/// After this many boots in a row that did not reach the console, Recovery is preselected.
+pub const MAX_BOOTS: u32 = 2;
+
+fn has_word(cmdline: &str, word: &str) -> bool {
+    cmdline.split_whitespace().any(|w| w == word)
+}
+
+fn is_recovery(cmdline: &str) -> bool {
+    has_word(cmdline, "mode=recovery")
+}
+
+fn evaluate_update(cfg: &mut Config, mut st: State, old_exists: bool) -> Outcome {
     let mut write = None;
     if st.pending && st.tries == 0 {
         st.pending = false;
         st.failed = true;
+        // The previous kernel gets its own tries before Recovery is chosen.
+        st.boots = 0;
         write = Some(st.clone());
     }
     if !st.failed {
@@ -145,14 +193,14 @@ pub fn evaluate(cfg: &mut Config, mut st: State, old_exists: bool) -> Outcome {
         } else {
             None
         };
-        return Outcome { notice, write, state: st };
+        return Outcome { notice, write, state: st, recovery: false };
     }
     if !old_exists {
         let notice = alloc::format!(
             "Update {} did not start, but the previous kernel {} is missing; trying the new one again.",
             st.version, st.old
         );
-        return Outcome { notice: Some(notice), write, state: st };
+        return Outcome { notice: Some(notice), write, state: st, recovery: false };
     }
     for e in cfg.entries.iter_mut().filter(|e| e.typ == EntryType::Ospab) {
         if !same_path(&e.kernel, &st.kernel) {
@@ -169,19 +217,23 @@ pub fn evaluate(cfg: &mut Config, mut st: State, old_exists: bool) -> Outcome {
         "System update {} failed to start {} times. Booting the previous kernel {} ({}). A new tomato upgrade tries again.",
         st.version, MAX_TRIES, st.previous, st.old
     );
-    Outcome { notice: Some(notice), write, state: st }
+    Outcome { notice: Some(notice), write, state: st, recovery: false }
 }
 
 pub const MAX_TRIES: u32 = 2;
 
-/// Called right before an `ospab` entry boots. When this boot is a trial of the new kernel,
-/// returns the state to store (one try used) and adds `update_try=1` to the command line.
-pub fn trial_boot(st: &State, kernel: &str, cmdline: &mut String) -> Option<State> {
-    if !st.pending || st.tries == 0 || !same_path(kernel, &st.kernel) {
-        return None;
-    }
-    append_cmdline(cmdline, "update_try=1");
+/// Called right before an `ospab` entry boots. Returns the state to store, if this boot changes
+/// it: a trial of the new kernel uses one try and adds `update_try=1` to the command line; a
+/// normal boot of the installed system adds one to `boots`.
+pub fn before_boot(st: &State, kernel: &str, cmdline: &mut String) -> Option<State> {
     let mut next = st.clone();
-    next.tries -= 1;
-    Some(next)
+    if st.pending && st.tries > 0 && same_path(kernel, &st.kernel) {
+        append_cmdline(cmdline, "update_try=1");
+        next.tries -= 1;
+    }
+    let counted = !["mode=recovery", "mode=live", "mode=installer"].iter().any(|w| has_word(cmdline, w));
+    if counted && next.boots < 9 {
+        next.boots += 1;
+    }
+    (next != *st).then_some(next)
 }

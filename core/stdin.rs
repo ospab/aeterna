@@ -35,20 +35,38 @@ static STATE: IrqSpinLock<State> = IrqSpinLock::new(
     State { owner: 0, edit: Vec::new(), ready: Vec::new(), pos: 0, eof: false },
 );
 
+/// The keyboard goes to the calling program from now on.
+fn claim() {
+    let me = crate::core::scheduler::current_task_id() as u32;
+    let mut s = STATE.lock();
+    if s.owner != me {
+        s.owner = me;
+        s.edit.clear();
+        s.ready.clear();
+        s.pos = 0;
+        s.eof = false;
+    }
+}
+
+/// Take the keys typed so far. True if `read_console` would return at once.
+pub fn ready() -> bool {
+    claim();
+    loop {
+        {
+            let s = STATE.lock();
+            if s.pos < s.ready.len() || s.eof { return true; }
+        }
+        match crate::arch::x86_64::keyboard::try_read_key() {
+            Some(ch) => feed(ch),
+            None => return false,
+        }
+    }
+}
+
 /// Fill `out` (at most `max` bytes) from the console. Blocks until data or end of input.
 /// Returns an empty vector at end of input.
 pub fn read_console(max: usize) -> Vec<u8> {
-    let me = crate::core::scheduler::current_task_id() as u32;
-    {
-        let mut s = STATE.lock();
-        if s.owner != me {
-            s.owner = me;
-            s.edit.clear();
-            s.ready.clear();
-            s.pos = 0;
-            s.eof = false;
-        }
-    }
+    claim();
     loop {
         {
             let mut s = STATE.lock();

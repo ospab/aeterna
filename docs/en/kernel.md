@@ -15,14 +15,17 @@ All primitives are in `core/sync.rs`.
 | `IrqCounter` | A counter or index shared with interrupt handlers. A plain relaxed atomic. |
 | `irq_save` / `irq_restore` / `without_interrupts` | A bare interrupt-off section, no data attached. |
 
-`static mut` is not used for shared state in `core/`, `mm/` and `vfs/`. What remains
-(driver register blocks, NIC rings, the TCP table) is touched only from one context, or
-under the `NET_BUSY` rule described below.
+`static mut` is not gone yet (ROADMAP item 6). Examples are the object tables in
+`core/object.rs` (reached under the OBJ lock), driver register blocks, NIC rings and the TCP
+table. They are touched only from one context, under a lock, or under the `NET_BUSY` rule
+described below. Code outside the scheduler, memory and object paths assumes one CPU and runs
+on the boot CPU only (see [SMP](#smp)).
 
 ### Rules
 
 1. A holder of an `IrqSpinLock` is never interrupted on its own CPU. An interrupt handler may
-   therefore take any lock that task code takes.
+   therefore take any lock that task code takes. The held ranks are tracked per CPU. A CPU
+   that spins on a lock also serves TLB flush requests (see [SMP](#smp)).
 2. Keep the section short. No I/O, no waiting, no `sys_yield`, no `park` with a lock held.
    The kernel panics if a task sleeps while holding a spinlock.
 3. Locks have a rank. Take them in increasing rank order. The kernel tracks the held ranks and
@@ -38,6 +41,8 @@ under the `NET_BUSY` rule described below.
 | Rank | Lock | Protects |
 |---|---|---|
 | 5 | OBJ | kernel objects and handle tables |
+| 6 | PIPE | one pipe's buffer and wait lists (`core/pipe.rs`; the number is set in that file) |
+| 7 | PROC | parent, child and exit-status table (`core/proc.rs`; set in that file) |
 | 10 | SCHED | task table, per-task file descriptor table |
 | 15 | VFS | mount table, disk-sync state |
 | 20 | DEV | state shared with interrupt handlers: keyboard paste ring, console stdin, ARP and DNS caches, UDP mailboxes |
@@ -58,10 +63,15 @@ that touches the rings or the TCP table raises the counter (`BusyGuard`, `poll_r
 receive ring while the counter is non-zero. Data that both a handler and a task read, such as
 the ARP and DNS caches and the UDP mailboxes, are behind `IrqSpinLock`.
 
+Sending never waits for ARP, so it may happen in the interrupt handler. A packet to a neighbour
+whose address is not known is held (16 packets, 3 seconds) and sent when the reply comes. An address
+older than 30 seconds stays in use while a new request is out.
+
 ## Scheduler
 
-`core/scheduler/mod.rs`. One run queue over a table of 64 task control blocks, preemptive,
-driven by the local APIC timer. Equal priorities are served round-robin.
+`core/scheduler/mod.rs`. One run queue over a table of task control blocks (16 slots for the idle
+tasks of the CPUs, 64 for the others), preemptive, driven by the local APIC timer of each CPU.
+Equal priorities are served round-robin. Several CPUs: see [SMP](#smp).
 
 A task is either a kernel thread (ring 0, created by `spawn_named`) or a ring-3 process
 (created by `spawn_user_task`). The ring never depends on the priority.
@@ -82,6 +92,119 @@ task control block, which closes every descriptor.
 
 `SCHED` is held only while the table is read or changed. Never call into the VFS or the
 allocator of another subsystem from inside `with_current_fds`.
+
+Descriptors (`core/fd.rs`) point to reference-counted open-file objects. The last reference to
+a pipe end closes the pipe end, which takes the pipe lock and wakes tasks (SCHED), so an object
+must never be dropped inside `with_current_fds`: `close`, `dup_to` and `close_from` return the
+removed entries and the caller drops them after the closure. A system call that sleeps (pipe
+read or write) must not keep an `Arc` on its stack, because a task killed while it sleeps never
+runs its destructors; `fs::current_ofd_ref` borrows the object from the task's table instead
+(`OfdRef`).
+
+The scheduler calls `proc::task_reaped(pid)` from `teardown` after it has dropped the dead task's
+descriptors. That turns the child into a zombie for its parent, adopts its children and wakes
+the parent if it sleeps in `wait`.
+
+## SMP
+
+Every CPU of the MADT runs tasks. Files: `arch/x86_64/smp.rs` (start-up, IPIs, TLB shootdown),
+`percpu.rs` (per-CPU block), `core/scheduler/mod.rs`. `smp=off` (or `nosmp`) on the kernel command
+line keeps one CPU; `smp=N` limits the count. The boot log shows `CPUs: N online`.
+
+### Start-up
+
+The boot CPU (BSP) starts the application processors (APs) with INIT and two SIPIs, one CPU at a
+time, after the scheduler, SYSCALL MSRs and memory protection are set up. Four pages below 1 MiB
+are reserved from the boot memory map: the real-mode trampoline (code, GDT, data) and a
+temporary PML4, PDPT and PD. The AP goes from real mode to long mode on those tables (identity map
+of the first 2 MiB plus the kernel half), copies CR0, CR4 and XCR0 from the BSP, and calls
+`ap_main` on its own 64 KiB stack. `ap_main` loads the kernel PML4, its own GDT and TSS, GS,
+the shared IDT, the SYSCALL MSRs, starts its local APIC timer (periodic, 1 kHz), creates its
+idle task and idles in `hlt`. An AP that does not report within 1.5 s is skipped with a warning
+and the boot continues. Only xAPIC is driven; a CPU with an APIC id above 254 is skipped.
+
+### Per-CPU data
+
+`PerCpu` (`percpu.rs`) is reached through GS. The GS rule is unchanged: kernel code runs with
+`GS.base` = the block of its CPU, `KERNEL_GS_BASE` holds the user value (0), every entry from
+ring 3 does `swapgs` and every return to ring 3 swaps back. Fields at fixed offsets are read by
+assembly: kernel stack (gs:0), user RSP scratch (gs:8), self pointer (gs:16), CPU id (gs:24).
+The block also holds the held-lock mask of the CPU (the lock rank check is per CPU), the slot of
+the running task, the loaded CR3 (for TLB shootdown) and the statistics shown in `/proc/stat`.
+Every CPU has its own GDT and TSS (and I/O permission bitmap). The IDT is shared.
+
+Time: the 100 Hz tick counter, the PIT and the audio hook belong to the BSP. The local APIC
+timer of the other CPUs only enters the scheduler.
+
+### Scheduling
+
+One run queue: the task table under `SCHED`. Each CPU has its own idle task in the slot that
+equals its number (slots 0 to 15; slot 0 is the boot task, which also runs the console); other
+tasks use slots 16 and up (64 of them). Rules:
+
+- A task runs on one CPU at a time. `on_cpu` is set when a CPU switches to it. It is cleared
+  by that CPU at its next scheduler entry (timer tick, IPI or system call), not at the switch,
+  because until the interrupt that switched away has returned, the CPU is still on the old
+  task's kernel stack. A dead task is reaped only when `on_cpu` is clear, so its stack is never
+  freed under a CPU.
+- `affinity` restricts a task to one CPU. Kernel threads and the boot task are pinned to the BSP.
+  Ring-3 tasks run anywhere. A task created with interrupts off (`elf::spawn_with_handles`
+  installs its handles that way) is pinned to the creating CPU until its first dispatch.
+- Waking a task, or creating one, sends a reschedule IPI (vector 0xF0) to an idle CPU that may
+  run it. Otherwise it is picked up at the next tick (at most 1 ms).
+- Only the BSP reaps dead tasks (teardown calls into legacy subsystems).
+
+### Legacy subsystems stay on the BSP
+
+The shell, VFS, network stack, drivers, framebuffer console, keyboard, audio and the ring-3
+driver interfaces use global state (`static mut`, port I/O pairs, rings shared with interrupt
+handlers) that is safe only on one CPU. All interrupts are routed to the BSP. Instead of a big
+kernel lock, which would not protect against the interrupt handlers, the kernel keeps all of that
+code on the BSP, so it sees exactly the concurrency it had on one CPU (preemption by other tasks
+and by interrupt handlers, nothing more):
+
+- kernel threads and the boot task are pinned to the BSP;
+- a ring-3 task that makes a system call that reaches a legacy subsystem moves itself to the BSP
+  first (`needs_boot_cpu` and `migrate_to_bsp`) and stays pinned there. Such calls are read,
+  write, open, close, seek, spawn, sleep, screen, keyboard, audio, driver and PCI calls, IRQ and
+  I/O port handles, and everything not listed next;
+- the calls that run on any CPU are: exit, yield, getpid, waitpid, preempt control, mmap, munmap,
+  sysinfo, uptime, get_tasks, capability and MED calls, clock, and the kernel object calls
+  (handles, channels, notifications, process and thread, memory regions: 200 to 245). They take
+  `SCHED`, `OBJ`, `PMM` and `VMM` only;
+- a fault in a ring-3 task on another CPU only logs on serial and kills the task (the screen
+  report is drawn by the BSP only).
+
+A program that only computes and uses IPC and shared memory therefore runs on every CPU. A program
+that prints runs on the BSP from its first `write`.
+
+### TLB shootdown
+
+A CPU that removes user mappings (`munmap`, `mem_unmap`) calls `vmm::tlb_shootdown(cr3)` before the
+frames are reused. Each CPU publishes the root it runs; the CPUs on that root get an IPI (vector
+0xF1), flush and acknowledge, and the caller waits. A CPU that spins on a lock with interrupts
+off serves pending flush requests in the spin loop, so a sender holding a lock cannot deadlock
+with it. Address space teardown needs no shootdown: the task is dead and not on any CPU.
+
+### Panic
+
+A panicking CPU sends a stop IPI (vector 0xF2) to the others before it prints the report. Serial
+output is serialized by a flag, so lines from different CPUs do not mix.
+
+### Checks
+
+At boot, with more than one CPU online, the ring-3 self-test runs busy tasks that report the APIC
+ids they ran on (`CPUID`), a spawn/exit stress across CPUs, and a TLB shootdown round trip. The
+frame and object leak checks at its end cover them. `/proc/stat` shows busy and idle ticks,
+switches, IPIs and TLB flushes per CPU, `/proc/cpuinfo` one block per CPU, `/proc/tasks` the CPU
+of each task.
+
+### Still single-CPU
+
+Anything under `drivers/`, `net/`, `fs/`, `src/` (terminal, installer, tomato, xhci) and the
+framebuffer keeps its `static mut` state and runs on the BSP only. Removing that restriction needs
+real locks in those subsystems; it is the rest of ROADMAP item 6. The IRQ handlers are not
+spread over CPUs either.
 
 ## Interrupts
 
@@ -116,39 +239,41 @@ allocator of another subsystem from inside `with_current_fds`.
   xHCI and HDA are polled and do not use interrupts. The PS/2 keyboard and mouse and the COM2
   ring-3 demo use ISA IRQs through the I/O APIC.
 - `irqstat` (and `/proc/interrupts`) lists vector, source (GSI, MSI or MSIX with the PCI
-  address), CPU (always 0, one CPU), count and name.
+  address), CPU (always 0: every interrupt is routed to the boot CPU), count and name.
 
 ## Objects and handles
 
 `core/object.rs`. Each process has a handle table of up to 256 entries. A handle is
 `(generation << 16) | (slot + 1)`, carries rights and refers to an object: Process, Thread,
-Channel, Notification, Reply, MemoryRegion, MmioRegion, Interrupt, IoPortRange or Resource.
+Channel, Notification, Reply, MemoryRegion, MmioRegion, Interrupt, IoPortRange, Resource or
+PciDevice.
 An object lives while a handle or an in-flight message refers to it. Process exit closes all
 its handles. Details and numbers: [System call ABI](syscall-abi.md).
 
 ## File descriptors
 
-`core/fd.rs`. Every task has its own table in its control block.
+`core/fd.rs`. Every task has its own table of at most 64 slots in its control block.
 
-- fd 0, 1, 2 are stdin, stdout and stderr. They always exist, are not stored in the table and
-  cannot be closed. The system call layer routes them to the console (or to the shell's pipe
-  or redirect).
-- fd 3 and up are VFS files. An entry holds the absolute path, the offset and the access mode.
-  The table holds at most 64 descriptors including the three standard ones.
-- `open`, `read`, `write`, `seek` and `close` in `vfs/mod.rs` look up the descriptor of the
-  calling task with `with_current_fds`, copy what they need, and do the file I/O after the
-  scheduler lock is released.
-- A new process starts with an empty table. A kernel thread has a table as well; DOOM uses
-  its own and closes leftovers with `close_all_vfs_fds`.
+- A slot points to a shared open-file object: stdin, stdout or stderr of the console, an open
+  VFS file, or one end of a pipe. The close-on-exec flag belongs to the slot.
+- A process started by the kernel without a descriptor map has the console in slots 0, 1 and 2.
+  They can be closed and replaced like any other. `spawn` (404) gives a child only the
+  descriptors the caller names.
+- A file object holds the absolute path, the offset and the access mode. `dup` and `spawn`
+  share the object, so they share the offset. Two separate `open` calls have separate offsets.
+- The system call layer looks up the object and calls `file_read`, `file_write` and
+  `file_seek` in `vfs/mod.rs`. The file I/O runs after the scheduler lock is released.
+- The `sys_*` functions in `vfs/mod.rs` are the in-kernel API for kernel threads (console,
+  DOOM). They use slots 3 and up; DOOM closes leftovers with `close_all_vfs_fds`.
 
-A descriptor does not survive its process: when the task is reaped, its table is dropped. The
-offset is per descriptor, so two processes reading the same file do not disturb each other.
+A table does not survive its process: when the task is reaped, it is dropped, and the last
+reference closes the object.
 
 ## Console input for ring-3 programs
 
-`read(0, ...)` in a program started by the shell goes through `syscall_read`:
+A `read` on the console stdin object goes through `console_read` in `core/syscall/mod.rs`:
 
-1. If the shell's stdin is a pipe or a here-string, the data comes from there. An exhausted
+1. If the shell's stdin is piped or redirected, the data comes from there. An exhausted
    source returns 0 (end of input).
 2. Otherwise `core/stdin.rs` runs a line discipline over the keyboard. The call sleeps
    (yielding the CPU) until a line is complete, then returns up to `len` bytes of it. The rest
@@ -175,10 +300,12 @@ returns to the program. The stdin state belongs to one pid and is cleared when a
 reads, so leftover input of a killed program is not given to the next one.
 
 When no ring-3 program is in the foreground, the shell reads the keyboard itself with its own
-line editor (history, completion, Ctrl+A/E/K/W). The two paths do not share state.
+line editor (history, completion, Ctrl+A/E/K/W). The two paths do not share state. The shell
+does not wait for a program started with `&` and does not kill it on Ctrl+C.
 
 ## Boot tests
 
 `core/selftest.rs` runs with the kernel parameter `selftest=sched` (or `selftest=all`). It checks
 the lock rules and runs several tasks on their own descriptor tables under preemption. The
 ring-3 tests in `src/main.rs` check that no frames stay allocated after the test processes exit.
+With more than one CPU online they also run the SMP checks (see [SMP](#smp)).

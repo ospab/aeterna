@@ -76,6 +76,29 @@ pub fn detach() {
     }
 }
 
+/// Let go of the device so a ring-3 driver can take it: reset the chip (no DMA, no
+/// interrupts), detach the interrupt. Called from the PCI claim table.
+pub fn release() -> bool {
+    unsafe {
+        if !INITIALIZED || DETACHED.load(core::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        DETACHED.store(true, core::sync::atomic::Ordering::SeqCst);
+        let io = IO_BASE;
+        outw(io + REG_IMR, 0);
+        outb(io + REG_CMD, 0x10);
+        for _ in 0..2_000_000u32 {
+            if inb(io + REG_CMD) & 0x10 == 0 { break; }
+            asm!("pause");
+        }
+        outw(io + REG_ISR, 0xFFFF);
+        if let Some(b) = crate::pci::find_by_vendor_device(RTL8139_VENDOR, RTL8139_DEVICE) {
+            crate::arch::x86_64::irq::release_device(b.bus, b.device, b.function);
+        }
+    }
+    true
+}
+
 /// Read a PCI config u32
 fn pci_read(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     let addr: u32 = 0x80000000

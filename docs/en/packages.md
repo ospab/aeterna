@@ -15,6 +15,34 @@
 The default repository is `https://tmt.ospab.org/x86_64/`. Add `repo=<url>` lines to
 `/etc/tomato.conf` to use another one (plain `http://` is allowed for local testing).
 
+## Packages in the source tree
+
+Versions are the ones in `apps/pkg/`. This list does not say what is uploaded to the repository.
+
+| Package | Version | Contents |
+|---|---|---|
+| `desktop` | 0.4.4 | the desktop and its applications ([GUI](gui.md)) |
+| `surf` | 0.4.2 | web browser ([Surf](surf.md)) |
+| `sysmon` | 0.2.2 | system monitor ([sysmon](sysmon.md)) |
+| `tomato-gui` | 0.2.1 | package list and installer, the Packages window of the desktop |
+| `ostp` | 0.2.1 | OSTP client and proxy ([Networking](networking.md)) |
+| `testbox` | 0.2.1 | tests and benchmark ([Testing](dev/testing.md)) |
+| `drv-e1000`, `drv-rtl8139` | 0.1.1 | ring-3 network drivers ([Drivers](dev/drivers.md)) |
+| `lua` | 5.4.7-1 | Lua interpreter, built from a recipe ([Port recipes](dev/ports.md)) |
+| `cpython` | 3.14.11 | static bootstrap Python interpreter, without `pip`, thread creation or dynamic extensions |
+| `curl`, `wget` | 8.24.0-1, 1.25.0-1 | upstream downloaders; depend on the shared CA package ([Port recipes](dev/ports.md)) |
+| `ca-certificates` | 2026.12.3 | shared TLS trust bundle in `/etc/ssl/cert.pem` |
+| `zlib`, `pngcheck` | 1.4, 4.0.1 | native static compression library and upstream PNG checking utility |
+| `libpng` | 1.6.59 | native static PNG library and headers; uses zlib |
+| `zstd` | 1.6.0 | single-threaded static Zstandard library, headers and pkg-config data |
+| `c-examples` | 0.2.1 | C example programs ([C programs](dev/c-programs.md)) |
+| `olang` | 0.1.1 | the `ol` interpreter ([olang](olang.md)) |
+| `drift` | 0.2.2 | game ([drift](drift.md)) |
+| `beeb` | 0.1.2 | BBC Micro emulator ([beeb](beeb.md)) |
+| `gfxtest`, `tone` | 0.1.0 | screen and sound tests |
+| `hello-tmt`, `cowsay`, `calc`, `hello-gui` | 0.1.0 | sample programs; `ospab-apps` 0.1.0 installs the first three |
+| `ospab-base` | kernel version and build number | the system itself (below) |
+
 ## How packages are checked
 
 - The index is signed with Ed25519. The public key is compiled into the system
@@ -127,6 +155,10 @@ depends = []
 src = "../target/x86_64-unknown-oos/release/calc"
 dest = "/usr/bin/calc"
 ```
+
+`rights` lists what the program may do without a question, for example
+`rights = ["net", "write ~/notes"]`. `tomato install` shows the list. An update that asks for
+more needs a yes. A program without this key may use its own files only. See [Rights](rights.md).
 
 Raise `version` for every change: published packages are cached as immutable.
 

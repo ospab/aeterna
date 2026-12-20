@@ -19,6 +19,9 @@ pub enum Icon {
     ChevronLeft,
     ChevronRight,
     ChevronDown,
+    /// Arrow with a shaft: the folder above.
+    ArrowUp,
+    Clock,
     Close,
     Minimize,
     Check,
@@ -28,12 +31,22 @@ pub enum Icon {
     Power,
     Grid,
     Logo,
+    Aet,
     Display,
     Network,
     Keyboard,
     Lock,
     Info,
     Sound,
+    Activity,
+    Palette,
+    Store,
+    Reload,
+    Home,
+    Star,
+    StarFilled,
+    Shield,
+    Menu,
 }
 
 /// Draw `icon` centred in `r` (designed for 16x16; scales with min(w, h)).
@@ -111,6 +124,13 @@ pub fn draw(c: &mut Canvas, icon: Icon, r: Rect, color: Color) {
         Icon::ChevronLeft => { line(c, (10.0, 3.5), (5.5, 8.0)); line(c, (5.5, 8.0), (10.0, 12.5)); }
         Icon::ChevronRight => { line(c, (6.0, 3.5), (10.5, 8.0)); line(c, (10.5, 8.0), (6.0, 12.5)); }
         Icon::ChevronDown => { line(c, (3.5, 6.0), (8.0, 10.5)); line(c, (8.0, 10.5), (12.5, 6.0)); }
+        Icon::ArrowUp => { line(c, (8.0, 3.0), (8.0, 13.0)); line(c, (4.0, 7.0), (8.0, 3.0)); line(c, (8.0, 3.0), (12.0, 7.0)); }
+        Icon::Clock => {
+            let (cx, cy) = p(8.0, 8.0);
+            c.stroke_circle(cx, cy, 6.5 * s, lw, color);
+            line(c, (8.0, 4.5), (8.0, 8.0));
+            line(c, (8.0, 8.0), (10.5, 9.5));
+        }
         Icon::Close => { line(c, (4.0, 4.0), (12.0, 12.0)); line(c, (12.0, 4.0), (4.0, 12.0)); }
         Icon::Minimize => { line(c, (4.0, 8.0), (12.0, 8.0)); }
         Icon::Check => { line(c, (3.5, 8.5), (6.5, 11.5)); line(c, (6.5, 11.5), (12.5, 4.5)); }
@@ -166,6 +186,21 @@ pub fn draw(c: &mut Canvas, icon: Icon, r: Rect, color: Color) {
             let (dx, dy) = p(12.6, 3.4);
             c.fill_circle(dx, dy, 2.0 * s, color);
         }
+        Icon::Aet => {
+            // Elegant ligature Æ (Aeterna / Aet key)
+            // Left diagonal leg of A
+            line(c, (1.5, 14.0), (6.5, 2.0));
+            // Shared vertical stem between A and E
+            line(c, (6.5, 2.0), (6.5, 14.0));
+            // Crossbar of A
+            line(c, (4.0, 8.5), (6.5, 8.5));
+            // Top bar of E
+            line(c, (6.5, 2.0), (14.5, 2.0));
+            // Middle bar of E
+            line(c, (6.5, 8.0), (12.5, 8.0));
+            // Bottom bar of E
+            line(c, (6.5, 14.0), (14.5, 14.0));
+        }
         Icon::Display => {
             rr(c, 1.0, 2.0, 14.0, 9.5, 2.0, false);
             line(c, (5.5, 14.0), (10.5, 14.0));
@@ -204,6 +239,72 @@ pub fn draw(c: &mut Canvas, icon: Icon, r: Rect, color: Color) {
             line(c, (8.0, 7.5), (8.0, 11.5));
             let (dx, dy) = p(8.0, 5.0);
             c.fill_circle(dx, dy, 1.0 * s, color);
+        }
+        Icon::Activity => {
+            line(c, (1.5, 8.5), (4.5, 8.5));
+            line(c, (4.5, 8.5), (6.0, 11.5));
+            line(c, (6.0, 11.5), (8.5, 3.5));
+            line(c, (8.5, 3.5), (10.5, 13.5));
+            line(c, (10.5, 13.5), (12.0, 8.5));
+            line(c, (12.0, 8.5), (14.5, 8.5));
+        }
+        Icon::Palette => {
+            let (cx, cy) = p(8.0, 8.0);
+            c.stroke_circle(cx, cy, 6.5 * s, lw, color);
+            for (x, y) in [(5.5, 6.0), (8.0, 5.0), (10.5, 6.0)] {
+                let (a, b) = p(x, y);
+                c.fill_circle(a, b, 1.0 * s, color);
+            }
+        }
+        Icon::Reload => {
+            // Most of a circle, clockwise, with the arrow at its end.
+            let at = |i: i32| { let a = (-20 + i * 30) as f32 * core::f32::consts::PI / 180.0; (8.0 + 5.5 * libm::cosf(a), 8.0 + 5.5 * libm::sinf(a)) };
+            for i in 1..10 { line(c, at(i), at(i + 1)); }
+            line(c, (13.4, 2.2), (13.4, 6.2));
+            line(c, (13.4, 6.2), (9.4, 6.2));
+            line(c, (13.4, 6.2), (11.4, 3.4));
+        }
+        Icon::Home => {
+            line(c, (1.8, 8.2), (8.0, 2.4));
+            line(c, (8.0, 2.4), (14.2, 8.2));
+            line(c, (3.6, 7.2), (3.6, 13.6));
+            line(c, (12.4, 7.2), (12.4, 13.6));
+            line(c, (3.6, 13.6), (12.4, 13.6));
+            line(c, (8.0, 10.0), (8.0, 13.6));
+        }
+        Icon::Star | Icon::StarFilled => {
+            let at = |i: i32| {
+                let a = (i * 36 - 90) as f32 * core::f32::consts::PI / 180.0;
+                let r = if i % 2 == 0 { 6.8 } else { 2.9 };
+                (8.0 + r * libm::cosf(a), 8.5 + r * libm::sinf(a))
+            };
+            for i in 0..10 { line(c, at(i), at(i + 1)); }
+            if icon == Icon::StarFilled {
+                let (cx, cy) = p(8.0, 8.5);
+                c.fill_circle(cx, cy, 3.6 * s, color);
+                for i in 0..5 {
+                    let (x, y) = at(i * 2);
+                    let (tx, ty) = p(8.0 + (x - 8.0) * 0.75, 8.5 + (y - 8.5) * 0.75);
+                    c.line(cx, cy, tx, ty, 2.8 * s, color);
+                }
+            }
+        }
+        Icon::Shield => {
+            line(c, (8.0, 1.6), (13.2, 3.6));
+            line(c, (13.2, 3.6), (13.2, 8.4));
+            line(c, (13.2, 8.4), (8.0, 14.4));
+            line(c, (8.0, 14.4), (2.8, 8.4));
+            line(c, (2.8, 8.4), (2.8, 3.6));
+            line(c, (2.8, 3.6), (8.0, 1.6));
+        }
+        Icon::Menu => for y in [4.0, 8.0, 12.0] { line(c, (2.5, y), (13.5, y)); },
+        Icon::Store => {
+            rr(c, 2.5, 5.0, 11.0, 9.5, 1.5, false);
+            let (cx, cy) = p(8.0, 5.0);
+            let saved = c.save();
+            c.clip_to(Rect::new(r.x, r.y, r.w, (cy - r.y as f32) as i32 + 1));
+            c.stroke_circle(cx, cy, 3.0 * s, lw, color);
+            c.restore(saved);
         }
     }
 }

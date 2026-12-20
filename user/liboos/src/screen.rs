@@ -15,6 +15,8 @@
 use crate::sys::{self, nr};
 
 /// The mapped framebuffer. Pixels are 32 bit; the colour channel positions are in `*_shift`.
+/// Writing is fast, reading is very slow (write-combining memory): draw into a buffer of your
+/// own and copy finished lines here.
 #[derive(Clone, Copy, Debug)]
 pub struct Framebuffer {
     pub addr: *mut u32,
@@ -76,15 +78,45 @@ pub fn release() -> i64 {
     unsafe { sys::syscall0(nr::SCREEN_RELEASE) }
 }
 
+/// The framebuffer is mapped write-combining: send what is still in the CPU's buffers.
+fn drain() {
+    // SAFETY: a store fence has no other effect.
+    unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+}
+
 /// Tell the display that pixels changed (needed on VMware SVGA, harmless elsewhere).
 pub fn flush() -> i64 {
+    drain();
     unsafe { sys::syscall0(nr::SCREEN_FLUSH) }
+}
+
+/// Like `flush`, for one changed rectangle only (much cheaper on VMware SVGA).
+pub fn flush_rect(x: u32, y: u32, w: u32, h: u32) -> i64 {
+    drain();
+    let xy = x as u64 | (y as u64) << 32;
+    let wh = w as u64 | (h as u64) << 32;
+    unsafe { sys::syscall2(nr::SCREEN_FLUSH_RECT, xy, wh) }
+}
+
+/// Wait for the next vertical blank (AMD DCN 2.1 only). 0 on success, negative (not supported)
+/// elsewhere: then keep software frame pacing.
+pub fn wait_vblank() -> i64 {
+    unsafe { sys::syscall0(nr::SCREEN_WAIT_VBLANK) }
 }
 
 /// Switch the keyboard between raw events (`true`) and the console line discipline.
 /// The kernel restores the line mode when the program exits. Ctrl+C still kills the program.
 pub fn kbd_raw(on: bool) -> i64 {
     unsafe { sys::syscall1(nr::KBD_MODE, on as u64) }
+}
+
+/// Become a superprogram (`true`) or an ordinary program again: Ctrl+C is a key like any other
+/// and does not end it. For a program that is the session, such as the desktop. Its children are
+/// ordinary programs. The user can still end it with Ctrl+Alt+Backspace. 0, -2 without the
+/// Framebuf capability, -5 if there is another superprogram.
+pub fn superprogram(on: bool) -> i64 {
+    // SAFETY: a plain value argument, no pointers.
+    unsafe { sys::syscall1(nr::SUPERPROGRAM, on as u64) }
 }
 
 /// One raw keyboard event (PC set-1 scancode).
@@ -108,6 +140,32 @@ pub fn key_event() -> Option<KeyEvent> {
         extended: r & 0x100 != 0,
         pressed: r & 0x200 == 0,
     })
+}
+
+/// Unified mouse packet for relative and absolute pointers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MousePacket {
+    pub dx: i32,
+    pub dy: i32,
+    pub abs_x: u32,
+    pub abs_y: u32,
+    pub buttons: u8,
+    pub is_absolute: u8,
+    pub scroll: i8,
+    pub _pad: u8,
+    pub _reserved: u32,
+}
+
+/// Poll for mouse movement, clicks, or scroll wheel events.
+pub fn mouse_poll() -> Option<MousePacket> {
+    let mut pkt = MousePacket::default();
+    let r = unsafe { sys::syscall1(nr::MOUSE_POLL, &mut pkt as *mut MousePacket as u64) };
+    if r > 0 {
+        Some(pkt)
+    } else {
+        None
+    }
 }
 
 /// Monotonic time in nanoseconds since boot.

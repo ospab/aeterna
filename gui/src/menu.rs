@@ -9,7 +9,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::canvas::Canvas;
-use crate::color::Color;
 use crate::event::{Event, Key, MouseButton};
 use crate::geom::Rect;
 use crate::icons::{self, Icon};
@@ -161,9 +160,8 @@ impl Menu {
     pub fn paint(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme, shadows: &mut ShadowCache) {
         let col = &theme.color;
         let r = self.rect;
-        let rad = theme.radius.lg - 2;
-        shadows.draw(c, r, rad, &Shadow { dx: 0, dy: 8, blur: 20, spread: 0, color: Color::black_a(110) }, Some(r.inset(rad)));
-        shadows.draw(c, r, rad, &Shadow { dx: 0, dy: 1, blur: 3, spread: 0, color: Color::black_a(90) }, Some(r.inset(rad)));
+        let rad = theme.radius.lg;
+        shadows.draw(c, r, rad, &Shadow { dx: 0, dy: 2, blur: 6, spread: 0, color: col.shadow }, Some(r.inset(rad)));
         c.fill_round_rect(r, rad, col.elevated);
         c.stroke_round_rect(r, rad, 1, col.hairline_strong);
         let has_icons = self.items.iter().any(|i| i.icon.is_some() || i.checked);

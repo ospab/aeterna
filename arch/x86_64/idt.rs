@@ -487,6 +487,13 @@ extern "C" fn apic_timer_dispatch(saved_state: *mut u8, fx_area: *mut u8) {
     // ACK the APIC *first* so the CPU can take the next interrupt.
     crate::arch::x86_64::apic::send_eoi();
 
+    // Application processors run the timer periodic and only drive the scheduler: the tick
+    // counter, the audio hook and the one-shot re-arm belong to the boot CPU.
+    if crate::arch::x86_64::percpu::cpu_id() != 0 {
+        crate::core::scheduler::on_timer_irq(saved_state as *mut u8, fx_area);
+        return;
+    }
+
     // Re-arm: fire again in 1 ms (gives 1 kHz preemption rate when idle,
     // but NIC IRQs will still land on separate PIC-routed vectors).
     if !crate::arch::x86_64::apic::is_periodic() {
@@ -494,22 +501,155 @@ extern "C" fn apic_timer_dispatch(saved_state: *mut u8, fx_area: *mut u8) {
     }
     crate::arch::x86_64::irq::count_timer();
 
-    // No PIT on this machine: keep the 100 Hz tick counter going from here.
+    // The PIT is off or absent: the 100 Hz tick counter goes on from here.
     if !PIT_ALIVE.load(core::sync::atomic::Ordering::Relaxed) {
+        use core::sync::atomic::Ordering::Relaxed;
         // Only the timer interrupt writes these, so load + store is enough.
-        let sub = APIC_SUBTICKS.load(core::sync::atomic::Ordering::Relaxed) + 1;
-        if sub >= 10 {
-            APIC_SUBTICKS.store(0, core::sync::atomic::Ordering::Relaxed);
-            TIMER_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let ticks = TIMER_TICKS.load(Relaxed);
+        let next = match crate::arch::x86_64::tsc::ticks_100hz() {
+            // By the clock and not by the number of interrupts: a virtual machine gets fewer
+            // of them than it asks for (a Windows host gives 64 a second to a hidden window).
+            Some(t) => {
+                if TICK_OFFSET.load(Relaxed) == u64::MAX {
+                    TICK_OFFSET.store(ticks.wrapping_sub(t) & (u64::MAX >> 1), Relaxed);
+                }
+                // 63 bits: the offset is never the mark for "not set".
+                t.wrapping_add(TICK_OFFSET.load(Relaxed)) & (u64::MAX >> 1)
+            }
+            None => {
+                let sub = (APIC_SUBTICKS.load(Relaxed) + 1) % 10;
+                APIC_SUBTICKS.store(sub, Relaxed);
+                ticks + (sub == 0) as u64
+            }
+        };
+        if next > ticks {
+            TIMER_TICKS.store(next, Relaxed);
             crate::drivers::audio::timer_tick();
-        } else {
-            APIC_SUBTICKS.store(sub, core::sync::atomic::Ordering::Relaxed);
         }
     }
 
     // Drive scheduler context switch — same interface as PIT handler.
     crate::core::scheduler::on_timer_irq(saved_state as *mut u8, fx_area);
 }
+
+// ── Inter-processor interrupts (smp.rs): same stub as the APIC timer, own dispatcher ──
+macro_rules! ipi_stub {
+    ($name:ident, $dispatch:ident) => {
+        #[unsafe(naked)]
+        pub extern "C" fn $name() {
+            naked_asm!(
+                "push 0",
+                "test qword ptr [rsp + 16], 3", // came from ring 3? (CS RPL)
+                "jz 7f",
+                "swapgs",
+                "7:",
+                "push rax",
+                "push rbx",
+                "push rcx",
+                "push rdx",
+                "push rsi",
+                "push rdi",
+                "push rbp",
+                "push r8",
+                "push r9",
+                "push r10",
+                "push r11",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                "mov rbp, rsp",
+                "mov rax, [rip + {xsz}]",
+                "sub rsp, rax",
+                "and rsp, -64",
+                "cmp byte ptr [rip + {xen}], 0",
+                "je 5f",
+                "mov qword ptr [rsp + 512], 0",
+                "mov qword ptr [rsp + 520], 0",
+                "mov qword ptr [rsp + 528], 0",
+                "mov qword ptr [rsp + 536], 0",
+                "mov qword ptr [rsp + 544], 0",
+                "mov qword ptr [rsp + 552], 0",
+                "mov qword ptr [rsp + 560], 0",
+                "mov qword ptr [rsp + 568], 0",
+                "mov eax, [rip + {xlo}]",
+                "mov edx, [rip + {xhi}]",
+                "xsave [rsp]",
+                "jmp 6f",
+                "5:",
+                "fxsave [rsp]",
+                "6:",
+                "mov rdi, rbp",
+                "mov rsi, rsp",
+                "call {disp}",
+                "cmp byte ptr [rip + {xen}], 0",
+                "je 3f",
+                "mov eax, [rip + {xlo}]",
+                "mov edx, [rip + {xhi}]",
+                "xrstor [rsp]",
+                "jmp 4f",
+                "3:",
+                "fxrstor [rsp]",
+                "4:",
+                "mov rsp, rbp",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop r11",
+                "pop r10",
+                "pop r9",
+                "pop r8",
+                "pop rbp",
+                "pop rdi",
+                "pop rsi",
+                "pop rdx",
+                "pop rcx",
+                "pop rbx",
+                "pop rax",
+                "add rsp, 8",
+                "test qword ptr [rsp + 8], 3",
+                "jz 8f",
+                "swapgs",
+                "8:",
+                "iretq",
+                disp = sym $dispatch,
+                xsz = sym crate::arch::x86_64::init::XSAVE_AREA_SIZE,
+                xen = sym crate::arch::x86_64::init::XSAVE_ENABLED,
+                xlo = sym crate::arch::x86_64::init::XSAVE_MASK_LO,
+                xhi = sym crate::arch::x86_64::init::XSAVE_MASK_HI,
+            );
+        }
+    };
+}
+
+ipi_stub!(ipi_resched_isr, ipi_resched_dispatch);
+ipi_stub!(ipi_tlb_isr, ipi_tlb_dispatch);
+ipi_stub!(ipi_stop_isr, ipi_stop_dispatch);
+
+/// Reschedule IPI: run a scheduler pass (a task became runnable for this CPU).
+extern "C" fn ipi_resched_dispatch(saved_state: *mut u8, fx_area: *mut u8) {
+    crate::arch::x86_64::apic::send_eoi();
+    crate::arch::x86_64::percpu::this().ipis.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::core::scheduler::on_ipi(saved_state, fx_area);
+}
+
+/// TLB shootdown IPI: flush this CPU's TLB and acknowledge.
+extern "C" fn ipi_tlb_dispatch(_saved_state: *mut u8, _fx_area: *mut u8) {
+    crate::arch::x86_64::apic::send_eoi();
+    crate::arch::x86_64::percpu::this().ipis.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::arch::x86_64::smp::poll_tlb();
+}
+
+/// Stop IPI (sent by a panicking CPU): halt this CPU for good.
+extern "C" fn ipi_stop_dispatch(_saved_state: *mut u8, _fx_area: *mut u8) {
+    crate::arch::x86_64::apic::send_eoi();
+    loop {
+        // SAFETY: parks the CPU.
+        unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+    }
+}
+
 irq_handler!(irq_com2, 3u64);
 irq_handler!(irq_com1, 4u64);
 irq_handler!(irq_lpt2, 5u64);
@@ -616,9 +756,18 @@ extern "C" fn exception_dispatch(saved_state: *mut u8, vector: u64) {
         crate::arch::x86_64::serial::write_str(name);
         crate::arch::x86_64::serial::write_str(" at 0x");
         serial_hex(fault_addr);
-        crate::arch::x86_64::serial::write_str(". Terminating.\r\n");
+        crate::arch::x86_64::serial::write_str(" (rip 0x");
+        serial_hex(fault_rip);
+        crate::arch::x86_64::serial::write_str(" rsp 0x");
+        serial_hex(fault_rsp);
+        crate::arch::x86_64::serial::write_str(" error 0x");
+        serial_hex(error_code);
+        crate::arch::x86_64::serial::write_str("). Terminating.\r\n");
 
-        crate::arch::x86_64::panic::report_process_fault(pid as u64, name, fault_addr);
+        // The framebuffer belongs to the legacy subsystems: only the boot CPU draws on it.
+        if crate::arch::x86_64::percpu::cpu_id() == 0 {
+            crate::arch::x86_64::panic::report_process_fault(pid as u64, name, fault_addr);
+        }
         crate::core::scheduler::exit_pid(pid);
 
         // Patch saved_state so iretq resumes the next ready task instead of
@@ -756,9 +905,12 @@ extern "C" fn irq_dispatch(saved_state: *const u8, irq: u64, fx_area: *mut u8) {
 
 static TIMER_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// False when TSC calibration saw no PIT interrupts; the 1 ms APIC timer then also
-/// advances the 100 Hz tick counter (every 10th interrupt), so timeouts keep working.
+/// False when the PIT gives no interrupts or is masked; the 1 ms APIC timer then also
+/// advances the 100 Hz tick counter: from the TSC, or every 10th interrupt when the TSC
+/// frequency is not known.
 pub static PIT_ALIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Ticks minus TSC ticks at the moment the APIC timer took over; all ones: not yet.
+static TICK_OFFSET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 static APIC_SUBTICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Get current timer tick count
@@ -882,6 +1034,19 @@ fn draw_hex_fb(val: u64) {
 // IDT initialization
 // ============================================================================
 
+static IDT_LIMIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static IDT_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Load the (shared) IDT on an application processor.
+pub fn load_on_ap() {
+    let ptr = IdtPointer {
+        limit: IDT_LIMIT.load(core::sync::atomic::Ordering::Relaxed) as u16,
+        base: IDT_BASE.load(core::sync::atomic::Ordering::Relaxed),
+    };
+    // SAFETY: the table was built and loaded by the boot CPU before any AP started.
+    unsafe { asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags)) };
+}
+
 pub fn init() {
     crate::arch::x86_64::serial::write_str("[CPU] IDT init...\r\n");
     
@@ -942,8 +1107,15 @@ pub fn init() {
         // Dynamic vectors (PCI INTx above GSI 15, MSI, MSI-X) and the spurious vector
         crate::arch::x86_64::irq::install(&mut |v, addr| idt.set_handler(v, addr, 0x08, &flags));
 
+        // Inter-processor interrupts (smp.rs)
+        idt.set_handler(crate::arch::x86_64::smp::IPI_RESCHED as usize, ipi_resched_isr as *const () as u64, 0x08, &flags);
+        idt.set_handler(crate::arch::x86_64::smp::IPI_TLB as usize, ipi_tlb_isr as *const () as u64, 0x08, &flags);
+        idt.set_handler(crate::arch::x86_64::smp::IPI_STOP as usize, ipi_stop_isr as *const () as u64, 0x08, &flags);
+
         // Load IDT
         idt.load();
+        IDT_LIMIT.store((core::mem::size_of::<Idt>() - 1) as u64, core::sync::atomic::Ordering::Relaxed);
+        IDT_BASE.store(idt as *const Idt as u64, core::sync::atomic::Ordering::Relaxed);
     }
     
     crate::arch::x86_64::serial::write_str("[CPU] IDT loaded (exceptions 0-31, IRQ 0-15)\r\n");

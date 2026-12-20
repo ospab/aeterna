@@ -1,5 +1,5 @@
 [workspace]
-members = ["liboos", "libdriver", "hello", "ipcsrv", "ipcclient", "memtest", "uartdrv", "devmgr"]
+members = ["liboos", "libdriver", "hello", "ipcsrv", "ipcclient", "memtest", "uartdrv", "devmgr", "seed", "proctest", "consoled", "sh", "coreutils"]
 resolver = "2"
 
 [workspace.package]

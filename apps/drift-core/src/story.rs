@@ -27,7 +27,7 @@ pub const CREDITS: [(&str, &str); 9] = [
     ("Engine and code", "ospab.os project"),
     ("Story", "ospab"),
     ("Galaxy generator, markets, flight model", "written for ospab.os"),
-    ("Bitmap font", "public domain 8x8 set"),
+    ("ASCII bitmap font", "Daniel Hepper, Public Domain"),
     ("Platform", "ospab.os, ring 3, liboos"),
     ("Licence", "AGPL-3.0-only"),
     ("Copyright (c) 2026 ospab", ""),

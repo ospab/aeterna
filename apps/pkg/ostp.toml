@@ -1,0 +1,10 @@
+name = "ostp"
+version = "0.2.1"
+description = "OSTP client: sessions over UDP or UoT, a local SOCKS5/HTTP CONNECT proxy, subscriptions"
+arch = "x86_64"
+depends = []
+rights = ["net", "write /etc/proxy.conf"]
+
+[[files]]
+src = "../target/x86_64-unknown-oos/release/ostp"
+dest = "/usr/bin/ostp"

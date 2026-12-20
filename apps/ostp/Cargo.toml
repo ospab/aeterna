@@ -1,0 +1,11 @@
+[package]
+name = "ostp"
+description = "OSTP client: sessions to an OSTP server over UDP or UoT, a local SOCKS5/HTTP CONNECT proxy, subscriptions"
+version = "0.2.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+liboos = { path = "../../user/liboos" }
+# The protocol and the client session, from the OSTP repository (branch oos-support).
+ostp-session = { git = "https://github.com/ospab/ostp.git", branch = "oos-support", default-features = false }

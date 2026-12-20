@@ -1,71 +1,149 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Compositor and window manager (server side of [`crate::proto`]).
+//! The endless desk: compositor and window manager (server side of [`crate::proto`]).
 //!
-//! Owns window geometry, stacking, focus and the shell chrome (top bar,
-//! dock, launcher, Alt+Tab switcher, pointer).  It reads client surfaces,
-//! composites damaged screen areas into a back buffer with soft shadows and
-//! reports the changed rectangles; the caller presents them (framebuffer copy
-//! or PNG).  It never draws inside a client window.
+//! The desk is an unbounded plane. Every window has a place on it and no two windows overlap
+//! (dialogs lie on their parent). The screen is a camera over the plane:
 //!
-//! Today it runs in the kernel's desktop session; it is written against the
-//! message protocol only, so it can become the ring-3 compositor server once
-//! IPC channels and shared memory exist (see docs/en/gui.md).
+//! - at scale 1 the windows are used;
+//! - zoomed out the desk is seen as a whole: windows are picked and moved, not used.
+//!
+//! There is no task bar, no tray and no minimise. What replaces them:
+//!
+//! - *markers*: a label on the screen edge for each window that is out of view, on the side
+//!   where it lies. A click flies there;
+//! - the *prompt*: one text line that lists what can be opened. The session fills it
+//!   ([`Desktop::set_entries`]); the desk only shows it and reports the choice by id;
+//! - the *corner block*: position, scale and clock.
+//!
+//! The desk never decides what an entry means: choices go out as [`ShellAction`] with the id the
+//! session gave, so the list on the screen and the code that runs cannot get out of step.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::canvas::Canvas;
-use crate::color::Color;
+use crate::backdrop::{Backdrop, Background};
+use crate::canvas::{Canvas, Filter};
 use crate::cursor;
 use crate::damage::Damage;
-use crate::event::{CursorShape, Event, Key, MouseButton};
+use crate::event::{CursorShape, Event, Key, Modifiers, MouseButton};
 use crate::geom::{Point, Rect};
 use crate::icons::{self, Icon};
-use crate::menu::{Menu, MenuItem, MenuResult};
+use crate::math;
 use crate::proto::{Bus, SharedSurface, ToClient, ToServer, WinId};
-use crate::shadow::{Shadow, ShadowCache};
+use crate::style::{self, Style};
 use crate::surface::Surface;
 use crate::text::TextEngine;
-use crate::theme::Theme;
+use crate::theme::{Theme, ACCENTS, MONO};
 
-/// Shell status shown in the top bar (provided by the session).
+/// Positions are shown in this unit; it is also the distance between fine grid lines.
+pub const CELL: i32 = 40;
+/// Every n-th line is a strong one.
+const STRONG: i32 = 5;
+/// Free space kept between windows.
+const GAP: i32 = 40;
+/// Screen margin a filled window leaves for the markers and the corner block.
+const MARGIN_X: i32 = 34;
+const MARGIN_Y: i32 = 32;
+const LABEL_H: i32 = 24;
+/// Row the bottom bar ("Open", clock) keeps free under a filled window.
+const FILL_BAR: i32 = LABEL_H + 8;
+const ROW_H: i32 = 28;
+const PROMPT_ROWS: usize = 10;
+const INPUT_H: i32 = 44;
+
+/// The keys the desk itself handles: what the Keys page of the settings shows.
+pub const KEYS: &[(&str, &str)] = &[
+    ("Æ", "Open the prompt"),
+    ("Æ + arrow", "Go to the next window on that side"),
+    ("Æ + Shift + arrow", "Move the window to that side"),
+    ("Æ + Space", "See the whole desk, and back"),
+    ("Æ + Enter", "Fill the view, or the old size"),
+    ("Æ + Tab", "Go to the window used before"),
+    ("Æ + Home", "Go to the middle of the desk"),
+    ("Æ + Q, Alt + F4", "Close the window"),
+    ("Æ + L", "Lock the screen"),
+    ("Wheel on the desk", "Zoom (with Æ: anywhere)"),
+    ("Drag the desk", "Look around (middle button: anywhere)"),
+    ("Double click on the desk", "Open something at that place"),
+];
+
+/// What the session reports for the corner block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShellStatus {
     pub clock: String,
-    /// "10.0.2.15", "No network", ...
-    pub net: String,
-    pub net_up: bool,
-    pub ostp: bool,
-    pub volume: Option<u8>,
 }
 
-#[derive(Clone, Debug)]
-pub struct DockItem {
-    pub name: String,
+/// One line of the prompt. `id` belongs to the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub id: u32,
+    pub label: String,
+    pub hint: String,
     pub icon: Icon,
-    pub running: bool,
 }
 
-/// Something the shell chrome asks the session to do.
+/// What the desk reports to the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellAction {
-    Launcher(usize),
-    Dock(usize),
-    Status,
+    /// The prompt was opened or its text changed: call [`Desktop::set_entries`].
+    Query,
+    /// The entry with this id was chosen.
+    Open(u32),
+    /// The clock was clicked.
     Clock,
+    /// `Æ` + a key the desk does not use (lower case).
+    Key(char),
+    /// A password was entered at the gate: [`Desktop::gate_answer`] has it.
+    Login,
+    /// The button with this number was chosen at the gate.
+    Button(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Top {
-    Launcher,
-    Status,
-    Clock,
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Direction {
+    fn of(k: Key) -> Option<Direction> {
+        match k {
+            Key::Left => Some(Direction::Left),
+            Key::Right => Some(Direction::Right),
+            Key::Up => Some(Direction::Up),
+            Key::Down => Some(Direction::Down),
+            _ => None,
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Direction::Left => "to the left of",
+            Direction::Right => "to the right of",
+            Direction::Up => "above",
+            Direction::Down => "below",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Open,
+    Place,
+    Scale,
+    Clock,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Grab {
-    Move { id: WinId, dx: i32, dy: i32 },
+    /// Window `id` follows the pointer; `wx, wy` is the pointer's offset in it on the desk. It
+    /// starts to move once the pointer has left (px, py); without that it was a click.
+    Move { id: WinId, wx: f32, wy: f32, px: i32, py: i32, moving: bool },
     Resize { id: WinId, edges: u8, start: Rect, px: i32, py: i32 },
+    Pan { px: i32, py: i32, cx: f32, cy: f32 },
 }
 
 const E_L: u8 = 1;
@@ -79,15 +157,64 @@ pub struct WmWindow {
     pub id: WinId,
     pub title: String,
     pub icon: Icon,
+    /// Place on the desk.
     pub rect: Rect,
     pub min: (i32, i32),
     pub surface: SharedSurface,
-    pub minimized: bool,
+    /// Place and size before it filled the view.
     pub saved: Option<Rect>,
     pub focused: bool,
     pub cursor: CursorShape,
     pub resizable: bool,
-    mapped: bool,
+    pub parent: Option<WinId>,
+}
+
+struct Prompt {
+    /// A question with fixed answers instead of the text line.
+    question: Option<String>,
+    text: String,
+    entries: Vec<Entry>,
+    sel: usize,
+    top: usize,
+    /// Desk point where the next window goes; None = beside the active window.
+    at: Option<Point>,
+    side: Direction,
+}
+
+/// The form that stands before the desk: login and lock. While it is open nothing else is drawn
+/// and no window gets input.
+struct Gate {
+    title: String,
+    users: Vec<String>,
+    user: usize,
+    secret: String,
+    note: String,
+    buttons: Vec<String>,
+    /// 0 = the password, n = button n - 1.
+    focus: usize,
+}
+
+impl Gate {
+    /// First user on the screen.
+    fn top(&self) -> usize { self.user.saturating_sub(PROMPT_ROWS - 1) }
+}
+
+const GATE_W: i32 = 420;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Marker {
+    id: WinId,
+    rect: Rect,
+    dir: Direction,
+    icon: Icon,
+    title: String,
+    compact: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    Side(Direction),
+    At(Point),
 }
 
 pub struct Desktop {
@@ -95,188 +222,692 @@ pub struct Desktop {
     pub height: i32,
     pub back: Surface,
     pub windows: Vec<WmWindow>,
-    /// Stacking order, last = topmost.
+    /// Order of use, last = most recent. Dialogs come after their parents.
     pub order: Vec<WinId>,
-    shadows: ShadowCache,
     pub cursor: Point,
     pub cursor_shape: CursorShape,
     pub show_cursor: bool,
+    pub mods: Modifiers,
+    pub status: ShellStatus,
+    pub actions: Vec<ShellAction>,
+
     grab: Option<Grab>,
     capture: Option<WinId>,
     hover_win: Option<WinId>,
-    buttons: u8,
-    top_hover: Option<Top>,
-    dock_hover: Option<usize>,
-    launcher: Option<Menu>,
-    pub launcher_items: Vec<MenuItem>,
-    pub dock: Vec<DockItem>,
-    pub status: ShellStatus,
-    switcher: Option<usize>,
-    pub actions: Vec<ShellAction>,
+    left_down: bool,
     damage: Damage,
-    placed: i32,
-}
 
-pub const DOCK_H: i32 = 60;
-const DOCK_TILE: i32 = 44;
-const DOCK_GAP: i32 = 8;
-const DOCK_PAD: i32 = 8;
+    // Camera: the desk point in the middle of the screen, and desk units per pixel (1 / zoom).
+    // Both are animated with the same factor, so a zoom keeps the point under the pointer.
+    cx: f32,
+    cy: f32,
+    inv: f32,
+    to_cx: f32,
+    to_cy: f32,
+    to_inv: f32,
+    last_tick: u64,
+
+    prompt: Option<Prompt>,
+    gate: Option<Gate>,
+    next_place: Option<Place>,
+    held_dir: Option<Direction>,
+    aet_down: bool,
+    aet_combo: bool,
+    /// Windows in order of use while `Æ + Tab` is repeated, and the current one.
+    cycle: Option<(Vec<WinId>, usize)>,
+    last_click: Option<(Point, u64)>,
+
+    markers: Vec<Marker>,
+    cells: Vec<(Cell, Rect, String)>,
+    hover_marker: Option<WinId>,
+    hover_cell: Option<Cell>,
+    notice: Option<(String, u64)>,
+
+    style: Style,
+    backdrop: Option<Backdrop>,
+    /// The backdrop must be computed (at the start, for a new style or screen size).
+    backdrop_old: bool,
+}
 
 impl Desktop {
     pub fn new(width: i32, height: i32) -> Desktop {
         let mut d = Desktop {
             width, height, back: Surface::new(width, height), windows: Vec::new(), order: Vec::new(),
-            shadows: ShadowCache::new(), cursor: Point::new(width / 2, height / 2), cursor_shape: CursorShape::Arrow,
-            show_cursor: true, grab: None, capture: None, hover_win: None, buttons: 0, top_hover: None, dock_hover: None,
-            launcher: None, launcher_items: Vec::new(), dock: Vec::new(), status: ShellStatus::default(), switcher: None,
-            actions: Vec::new(), damage: Damage::new(), placed: 0,
+            cursor: Point::new(width / 2, height / 2), cursor_shape: CursorShape::Arrow, show_cursor: true,
+            mods: Modifiers::NONE, status: ShellStatus::default(), actions: Vec::new(),
+            grab: None, capture: None, hover_win: None, left_down: false, damage: Damage::new(),
+            cx: 0.0, cy: 0.0, inv: 1.0, to_cx: 0.0, to_cy: 0.0, to_inv: 1.0, last_tick: 0,
+            prompt: None, gate: None, next_place: None, held_dir: None, aet_down: false, aet_combo: false, cycle: None, last_click: None,
+            markers: Vec::new(), cells: Vec::new(), hover_marker: None, hover_cell: None, notice: None,
+            style: style::DEFAULT, backdrop: None, backdrop_old: true,
         };
-        d.damage.max_rects = 24;
-        d.damage.add(Rect::from_size(width, height));
+        d.damage.max_rects = 32;
+        d.invalidate_all();
         d
     }
 
     pub fn screen(&self) -> Rect { Rect::from_size(self.width, self.height) }
     pub fn invalidate_all(&mut self) { self.damage.add(self.screen()); }
 
-    /// Area windows maximise into (between the top bar and the dock).
-    pub fn work_area(&self, theme: &Theme) -> Rect {
-        let top = theme.metrics.topbar_h;
-        Rect::new(0, top, self.width, self.height - top - DOCK_H - 12)
+    /// Change the background and the corner block. The colours of windows come with the theme.
+    pub fn set_style(&mut self, s: Style) {
+        self.backdrop_old |= (s.background, s.accent, s.night) != (self.style.background, self.style.accent, self.style.night);
+        self.style = s;
+        self.invalidate_all();
     }
 
-    /// Change the screen size (display mode switch).
-    pub fn resize_screen(&mut self, w: i32, h: i32, bus: &mut Bus, theme: &Theme) {
+    /// Largest size a new window gets: the view less the margins for the markers.
+    pub fn view_size(&self) -> (i32, i32) { (self.width - 2 * MARGIN_X, self.height - 2 * MARGIN_Y) }
+
+    /// Size of a window that fills the view: the whole screen above the row of the bottom bar.
+    pub fn fill_size(&self) -> (i32, i32) { (self.width, self.height - FILL_BAR) }
+
+    /// The whole desk is shown: windows are picked and moved, not used.
+    pub fn overview(&self) -> bool { self.to_inv > 1.01 }
+
+    fn moving(&self) -> bool { self.cx != self.to_cx || self.cy != self.to_cy || self.inv != self.to_inv }
+
+    // ─── Geometry ──────────────────────────────────────────────────────────────────────────
+
+    fn idx(&self, id: WinId) -> Option<usize> { self.windows.iter().position(|w| w.id == id) }
+    pub fn window(&self, id: WinId) -> Option<&WmWindow> { self.windows.iter().find(|w| w.id == id) }
+    pub fn focused(&self) -> Option<WinId> { self.windows.iter().find(|w| w.focused).map(|w| w.id) }
+
+    /// The window that has a place on the desk: the window itself, or the parent of a dialog.
+    fn owner(&self, id: WinId) -> WinId {
+        let mut id = id;
+        for _ in 0..8 {
+            match self.window(id).and_then(|w| w.parent).filter(|p| self.window(*p).is_some()) { Some(p) => id = p, None => break }
+        }
+        id
+    }
+
+    /// Windows with a place of their own, in order of use.
+    fn placed(&self) -> impl DoubleEndedIterator<Item = &WmWindow> {
+        self.order.iter().filter_map(|&id| self.window(id)).filter(|w| self.owner(w.id) == w.id)
+    }
+
+    fn sx(&self, x: i32) -> i32 {
+        if self.inv == 1.0 { x - math::round(self.cx) + self.width / 2 } else { math::round((x as f32 - self.cx) / self.inv) + self.width / 2 }
+    }
+    fn sy(&self, y: i32) -> i32 {
+        if self.inv == 1.0 { y - math::round(self.cy) + self.height / 2 } else { math::round((y as f32 - self.cy) / self.inv) + self.height / 2 }
+    }
+
+    /// Desk rectangle to screen rectangle.
+    fn to_screen(&self, r: Rect) -> Rect {
+        if self.inv == 1.0 { return Rect::new(self.sx(r.x), self.sy(r.y), r.w, r.h); }
+        Rect::from_ltrb(self.sx(r.x), self.sy(r.y), self.sx(r.right()), self.sy(r.bottom()))
+    }
+
+    pub fn window_screen_rect(&self, w: &WmWindow) -> Rect { self.to_screen(w.rect) }
+
+    /// Screen point to desk point.
+    fn to_desk(&self, x: i32, y: i32) -> (f32, f32) {
+        (self.cx + (x - self.width / 2) as f32 * self.inv, self.cy + (y - self.height / 2) as f32 * self.inv)
+    }
+
+    /// Screen area a window can paint to (its frame and label in the overview included).
+    fn extent(r: Rect) -> Rect { Rect::new(r.x - 4, r.y - LABEL_H - 6, r.w.max(220) + 8, r.h + LABEL_H + 12) }
+
+    fn damage_win(&mut self, id: WinId) {
+        if let Some(w) = self.window(id) {
+            let r = Self::extent(self.to_screen(w.rect));
+            self.damage.add(r);
+        }
+    }
+
+    // ─── Camera ────────────────────────────────────────────────────────────────────────────
+
+    /// Advance the camera. `now` in milliseconds.
+    pub fn tick(&mut self, now: u64) {
+        let dt = now.saturating_sub(self.last_tick).min(50) as f32;
+        self.last_tick = now;
+        if self.moving() {
+            let k = 1.0 - libm::expf(-dt / 65.0);
+            self.cx += (self.to_cx - self.cx) * k;
+            self.cy += (self.to_cy - self.cy) * k;
+            self.inv += (self.to_inv - self.inv) * k;
+            let near = |a: f32, b: f32, e: f32| (a - b).abs() < e;
+            if near(self.cx, self.to_cx, 0.6) && near(self.cy, self.to_cy, 0.6) && near(self.inv, self.to_inv, 0.003) {
+                self.cx = self.to_cx;
+                self.cy = self.to_cy;
+                self.inv = self.to_inv;
+            }
+            self.invalidate_all();
+        }
+        if matches!(self.notice, Some((_, until)) if now >= until) {
+            self.notice = None;
+            self.invalidate_all();
+        }
+    }
+
+    /// Finish a camera flight at once (screenshots).
+    pub fn jump(&mut self) {
+        self.cx = self.to_cx;
+        self.cy = self.to_cy;
+        self.inv = self.to_inv;
+        self.invalidate_all();
+    }
+
+    fn fly(&mut self, x: f32, y: f32, inv: f32) {
+        self.to_cx = x;
+        self.to_cy = y;
+        self.to_inv = inv;
+    }
+
+    /// Show a window at scale 1. One larger than the view is shown from its top left corner.
+    pub fn go_to(&mut self, id: WinId) {
+        let Some(w) = self.window(self.owner(id)) else { return };
+        let r = w.rect;
+        if w.saved.is_some() {
+            // A filled window starts at the top left corner of the screen.
+            self.fly((r.x + self.width / 2) as f32, (r.y + self.height / 2) as f32, 1.0);
+            return;
+        }
+        let (vw, vh) = self.view_size();
+        let x = if r.w <= vw { r.x + r.w / 2 } else { r.x - MARGIN_X + self.width / 2 };
+        let y = if r.h <= vh { r.y + r.h / 2 } else { r.y - MARGIN_Y + self.height / 2 };
+        self.fly(x as f32, y as f32, 1.0);
+    }
+
+    /// The middle of all windows and the scale at which every one is visible.
+    fn whole_desk(&self) -> (f32, f32, f32) {
+        let mut b: Option<Rect> = None;
+        for w in self.placed() { b = Some(b.map_or(w.rect, |b| b.union(&w.rect))); }
+        let Some(b) = b else { return (0.0, 0.0, 2.0) };
+        let (vw, vh) = (self.width - 120, self.height - 160);
+        let inv = (b.w as f32 / vw.max(1) as f32).max(b.h as f32 / vh.max(1) as f32).clamp(1.4, 12.0);
+        (b.x as f32 + b.w as f32 / 2.0, b.y as f32 + b.h as f32 / 2.0, inv)
+    }
+
+    pub fn toggle_overview(&mut self) {
+        if self.overview() {
+            match self.focused() {
+                Some(f) => self.go_to(f),
+                None => self.fly(self.to_cx, self.to_cy, 1.0),
+            }
+        } else {
+            let (x, y, inv) = self.whole_desk();
+            self.fly(x, y, inv);
+        }
+    }
+
+    /// Zoom so that the desk point under (px, py) stays there.
+    fn zoom_at(&mut self, px: i32, py: i32, factor: f32) {
+        let (wx, wy) = self.to_desk(px, py);
+        let max = (self.whole_desk().2 * 1.5).min(12.0);
+        let mut inv = (self.to_inv * factor).clamp(1.0, max);
+        if inv < 1.06 { inv = 1.0; }
+        let (ox, oy) = ((px - self.width / 2) as f32, (py - self.height / 2) as f32);
+        self.fly(wx - ox * inv, wy - oy * inv, inv);
+    }
+
+    // ─── Places ────────────────────────────────────────────────────────────────────────────
+
+    fn free(&self, r: &Rect, except: WinId) -> bool {
+        !self.placed().any(|w| w.id != except && w.rect.outset(GAP / 2).intersects(r))
+    }
+
+    /// The free place for `r` that is nearest to where it is.
+    fn nearest_free(&self, r: Rect, except: WinId) -> Rect {
+        if self.free(&r, except) { return r; }
+        let mut xs = alloc::vec![r.x];
+        let mut ys = alloc::vec![r.y];
+        for o in self.placed().filter(|w| w.id != except).map(|w| w.rect) {
+            xs.extend([o.right() + GAP, o.x - GAP - r.w]);
+            ys.extend([o.bottom() + GAP, o.y - GAP - r.h]);
+        }
+        let mut best = r;
+        let mut best_d = i64::MAX;
+        for &x in &xs {
+            for &y in &ys {
+                let (dx, dy) = ((x - r.x) as i64, (y - r.y) as i64);
+                let d = dx * dx + dy * dy;
+                let c = Rect::new(x, y, r.w, r.h);
+                if d < best_d && self.free(&c, except) { best = c; best_d = d; }
+            }
+        }
+        best
+    }
+
+    /// Place for a `w` x `h` window beside `a` on side `dir`, past everything in the way.
+    fn beside(&self, a: Rect, w: i32, h: i32, dir: Direction, except: WinId) -> Rect {
+        let next_to = |o: Rect, r: Rect| match dir {
+            Direction::Right => Rect::new(o.right() + GAP, r.y, w, h),
+            Direction::Left => Rect::new(o.x - GAP - w, r.y, w, h),
+            Direction::Down => Rect::new(r.x, o.bottom() + GAP, w, h),
+            Direction::Up => Rect::new(r.x, o.y - GAP - h, w, h),
+        };
+        let mut r = next_to(a, Rect::new(a.x, a.y, w, h));
+        for _ in 0..self.windows.len() + 1 {
+            let hit = self.placed().filter(|o| o.id != except).map(|o| o.rect).find(|o| o.outset(GAP / 2).intersects(&r));
+            match hit { Some(o) => r = next_to(o, r), None => break }
+        }
+        r
+    }
+
+    /// The nearest window on side `dir` of desk rectangle `from`.
+    fn neighbour(&self, from: Rect, except: WinId, dir: Direction) -> Option<WinId> {
+        let c = from.center();
+        self.placed()
+            .filter(|w| w.id != except)
+            .filter_map(|w| {
+                let o = w.rect.center();
+                let (dx, dy) = ((o.x - c.x) as i64, (o.y - c.y) as i64);
+                let (along, across) = match dir {
+                    Direction::Left => (-dx, dy),
+                    Direction::Right => (dx, dy),
+                    Direction::Up => (-dy, dx),
+                    Direction::Down => (dy, dx),
+                };
+                if along <= 0 { None } else { Some((along * along + 3 * across * across, w.id)) }
+            })
+            .min()
+            .map(|(_, id)| id)
+    }
+
+    /// Focus the nearest window in a direction; at scale 1 the camera follows.
+    pub fn navigate(&mut self, dir: Direction, bus: &mut Bus) {
+        let Some(cur) = self.focused().or_else(|| self.order.last().copied()).map(|id| self.owner(id)) else { return };
+        let Some(r) = self.window(cur).map(|w| w.rect) else { return };
+        if let Some(id) = self.neighbour(r, cur, dir) {
+            self.activate(id, bus);
+            if !self.overview() { self.go_to(id); }
+        } else if !self.overview() {
+            self.go_to(cur);
+        }
+    }
+
+    /// Move a window, with the dialogs that lie on it.
+    fn set_place(&mut self, id: WinId, to: Rect) {
+        let Some(i) = self.idx(id) else { return };
+        let (dx, dy) = (to.x - self.windows[i].rect.x, to.y - self.windows[i].rect.y);
+        let with: Vec<WinId> = self.windows.iter().map(|w| w.id).filter(|&w| w == id || self.owner(w) == id).collect();
+        for w in with {
+            self.damage_win(w);
+            if let Some(j) = self.idx(w) { self.windows[j].rect = self.windows[j].rect.offset(dx, dy); }
+            self.damage_win(w);
+        }
+        self.windows[i].rect = to;
+        self.damage_win(id);
+    }
+
+    fn move_focused(&mut self, dir: Direction) {
+        let Some(id) = self.focused().map(|f| self.owner(f)) else { return };
+        let Some(r) = self.window(id).map(|w| w.rect) else { return };
+        let to = match self.neighbour(r, id, dir).and_then(|n| self.window(n)).map(|n| n.rect) {
+            Some(n) => self.beside(n, r.w, r.h, dir, id),
+            None => match dir {
+                Direction::Left => r.offset(-5 * CELL, 0),
+                Direction::Right => r.offset(5 * CELL, 0),
+                Direction::Up => r.offset(0, -5 * CELL),
+                Direction::Down => r.offset(0, 5 * CELL),
+            },
+        };
+        self.set_place(id, to);
+        if !self.overview() { self.go_to(id); }
+    }
+
+    fn configure(&mut self, id: WinId, r: Rect, bus: &mut Bus) {
+        self.set_place(id, r);
+        bus.to_client.push_back(ToClient::Configure { id, w: r.w, h: r.h });
+    }
+
+    /// Give a window the size of the view, or its old size back.
+    pub fn toggle_fill(&mut self, id: WinId, bus: &mut Bus) {
+        let (vw, vh) = self.fill_size();
+        let Some(i) = self.idx(id).filter(|&i| self.windows[i].resizable) else { return };
+        let w = &mut self.windows[i];
+        let to = match w.saved.take() {
+            Some(s) => s,
+            None => {
+                w.saved = Some(w.rect);
+                let c = w.rect.center();
+                let (nw, nh) = (vw.max(w.min.0), vh.max(w.min.1));
+                Rect::new(c.x - nw / 2, c.y - nh / 2, nw, nh)
+            }
+        };
+        let to = self.nearest_free(to, id);
+        self.configure(id, to, bus);
+        self.go_to(id);
+    }
+
+    /// Change the screen size.
+    pub fn resize_screen(&mut self, w: i32, h: i32, bus: &mut Bus) {
         self.width = w;
         self.height = h;
         self.back = Surface::new(w, h);
-        let wa = self.work_area(theme);
-        for win in self.windows.iter_mut() {
-            if win.saved.is_some() {
-                win.rect = wa;
-            } else {
-                win.rect.w = win.rect.w.min(wa.w);
-                win.rect.h = win.rect.h.min(wa.h);
-                win.rect.x = win.rect.x.clamp(0, (w - win.rect.w).max(0));
-                win.rect.y = win.rect.y.clamp(wa.y, (wa.bottom() - win.rect.h).max(wa.y));
-            }
-            bus.to_client.push_back(ToClient::Configure { id: win.id, w: win.rect.w, h: win.rect.h });
+        self.backdrop_old = true;
+        let (vw, vh) = self.fill_size();
+        let filled: Vec<(WinId, Rect)> = self.windows.iter().filter(|w| w.saved.is_some()).map(|w| (w.id, w.rect)).collect();
+        for (id, r) in filled {
+            let r = self.nearest_free(Rect::new(r.x, r.y, vw, vh), id);
+            self.configure(id, r, bus);
         }
         self.cursor = Point::new(self.cursor.x.min(w - 1), self.cursor.y.min(h - 1));
         self.invalidate_all();
     }
 
-    fn idx(&self, id: WinId) -> Option<usize> { self.windows.iter().position(|w| w.id == id) }
+    // ─── Focus ─────────────────────────────────────────────────────────────────────────────
 
-    pub fn window(&self, id: WinId) -> Option<&WmWindow> { self.windows.iter().find(|w| w.id == id) }
+    /// Focus a window. If a dialog lies on it, the dialog gets the focus.
+    pub fn activate(&mut self, id: WinId, bus: &mut Bus) {
+        let mut id = id;
+        for _ in 0..8 {
+            match self.windows.iter().rev().find(|w| w.parent == Some(id)) { Some(c) => id = c.id, None => break }
+        }
+        if self.idx(id).is_none() { return; }
+        let owner = self.owner(id);
+        self.order.retain(|&o| o != id && o != owner);
+        self.order.push(owner);
+        if owner != id { self.order.push(id); }
+        for i in 0..self.windows.len() {
+            let f = self.windows[i].id == id;
+            if self.windows[i].focused != f {
+                self.windows[i].focused = f;
+                let w = self.windows[i].id;
+                bus.to_client.push_back(ToClient::Focus { id: w, focused: f });
+                self.damage_win(w);
+            }
+        }
+    }
 
-    fn extent(r: Rect) -> Rect { r.outset(40).offset(0, 12) }
+    /// `Æ + Tab`: go through the windows in order of last use.
+    fn cycle(&mut self, back: bool, bus: &mut Bus) {
+        let (list, cur) = match self.cycle.take() {
+            Some(c) => c,
+            None => (self.placed().rev().map(|w| w.id).collect(), 0),
+        };
+        if list.is_empty() { return; }
+        let n = list.len();
+        let next = if back { (cur + n - 1) % n } else { (cur + 1) % n };
+        // The windows passed on the way do not count as used.
+        self.order.sort_by_key(|id| core::cmp::Reverse(list.iter().position(|l| l == id).unwrap_or(0)));
+        self.activate(list[next], bus);
+        if !self.overview() { self.go_to(list[next]); }
+        self.cycle = Some((list, next));
+    }
 
-    fn damage_win(&mut self, id: WinId) {
-        if let Some(i) = self.idx(id) {
-            let r = Self::extent(self.windows[i].rect);
+    // ─── Prompt ────────────────────────────────────────────────────────────────────────────
+
+    pub fn prompt_open(&self) -> bool { self.prompt.is_some() }
+    pub fn prompt_text(&self) -> &str { self.prompt.as_ref().map_or("", |p| p.text.as_str()) }
+
+    /// Open the prompt. `at`: the desk point where the next window goes.
+    pub fn open_prompt(&mut self, at: Option<Point>) {
+        self.prompt = Some(Prompt { question: None, text: String::new(), entries: Vec::new(), sel: 0, top: 0, at, side: Direction::Right });
+        self.actions.push(ShellAction::Query);
+        self.hover_marker = None;
+        self.hover_cell = None;
+        self.invalidate_all();
+    }
+
+    /// Ask a question; the answer comes as [`ShellAction::Open`]. Esc leaves it unanswered.
+    pub fn ask(&mut self, question: &str, answers: Vec<Entry>) {
+        self.prompt = Some(Prompt { question: Some(question.into()), text: String::new(), entries: answers, sel: 0, top: 0, at: None, side: Direction::Right });
+        self.invalidate_all();
+    }
+
+    /// Nothing will be opened for the last choice: drop the place meant for it.
+    pub fn drop_place(&mut self) { self.next_place = None; }
+
+    pub fn close_prompt(&mut self) {
+        if self.prompt.take().is_some() { self.invalidate_all(); }
+    }
+
+    // ─── Gate ──────────────────────────────────────────────────────────────────────────────
+
+    /// Close the desk behind a form that asks for the password of one of `users`.
+    pub fn open_gate(&mut self, title: &str, users: Vec<String>, buttons: &[&str], bus: &mut Bus) {
+        self.close_prompt();
+        if let Some(id) = self.hover_win.take() { bus.to_client.push_back(ToClient::Input { id, ev: Event::PointerLeave }); }
+        (self.grab, self.capture, self.cycle, self.hover_marker, self.hover_cell) = (None, None, None, None, None);
+        (self.held_dir, self.aet_down, self.left_down) = (None, false, false);
+        self.gate = Some(Gate {
+            title: title.into(), users, user: 0, secret: String::new(), note: String::new(),
+            buttons: buttons.iter().map(|b| String::from(*b)).collect(), focus: 0,
+        });
+        self.set_cursor_shape(CursorShape::Arrow);
+        self.invalidate_all();
+    }
+
+    pub fn close_gate(&mut self) {
+        if self.gate.take().is_some() { self.invalidate_all(); }
+    }
+
+    pub fn gate_open(&self) -> bool { self.gate.is_some() }
+
+    /// User and password; the password is forgotten here.
+    pub fn gate_answer(&mut self) -> (String, String) {
+        let r = self.gate_rect();
+        self.damage.add(r);
+        self.gate.as_mut().map_or((String::new(), String::new()), |g| {
+            (g.users.get(g.user).cloned().unwrap_or_default(), core::mem::take(&mut g.secret))
+        })
+    }
+
+    /// A line below the password, e.g. why it was refused.
+    pub fn gate_note(&mut self, note: &str) {
+        let r = self.gate_rect();
+        if let Some(g) = &mut self.gate { g.note = note.into(); }
+        self.damage.add(r);
+    }
+
+    fn gate_rect(&self) -> Rect {
+        let n = self.gate.as_ref().map_or(0, |g| g.users.len().min(PROMPT_ROWS)) as i32;
+        let (w, h) = (GATE_W.min(self.width - 40), 2 * INPUT_H + (n + 2) * ROW_H + 14);
+        Rect::new((self.width - w) / 2, ((self.height - h) / 2).max(8), w, h)
+    }
+
+    /// Rows of the users, the password line, and the buttons.
+    fn gate_parts(&self) -> (Rect, Rect, Vec<Rect>) {
+        let r = self.gate_rect();
+        let n = self.gate.as_ref().map_or(0, |g| g.users.len().min(PROMPT_ROWS)) as i32;
+        let users = Rect::new(r.x, r.y + INPUT_H + 4, r.w, n * ROW_H);
+        let line = Rect::new(r.x, users.bottom(), r.w, INPUT_H);
+        let count = self.gate.as_ref().map_or(0, |g| g.buttons.len()) as i32;
+        let w = r.w / count.max(1);
+        let y = r.bottom() - ROW_H - 4;
+        (users, line, (0..count).map(|i| Rect::new(r.x + i * w, y, w, ROW_H + 4)).collect())
+    }
+
+    fn gate_event(&mut self, ev: &Event) {
+        let r = self.gate_rect();
+        let (users, line, buttons) = self.gate_parts();
+        let at = self.cursor;
+        let over = buttons.iter().position(|b| b.contains(at.x, at.y));
+        let Some(g) = &mut self.gate else { return };
+        let n = g.users.len();
+        match *ev {
+            Event::KeyDown { key, mods, text } if !mods.meta => match key {
+                Key::Enter if g.focus > 0 => self.actions.push(ShellAction::Button(g.focus - 1)),
+                Key::Enter => self.actions.push(ShellAction::Login),
+                Key::Escape => { g.secret.clear(); g.note.clear(); g.focus = 0; }
+                Key::Tab => {
+                    let all = g.buttons.len() + 1;
+                    g.focus = (g.focus + if mods.shift { all - 1 } else { 1 }) % all;
+                }
+                Key::Up | Key::Down if n > 1 => {
+                    g.user = (g.user + if key == Key::Up { n - 1 } else { 1 }) % n;
+                    g.secret.clear();
+                    g.note.clear();
+                }
+                Key::Backspace => { g.secret.pop(); }
+                Key::Char('u') if mods.ctrl => g.secret.clear(),
+                _ => if let Some(c) = text.filter(|c| !c.is_control() && g.secret.len() < 128) {
+                    g.secret.push(c);
+                    g.note.clear();
+                    g.focus = 0;
+                },
+            },
+            Event::PointerDown { button: MouseButton::Left, .. } => {
+                if users.contains(at.x, at.y) {
+                    g.user = (g.top() + ((at.y - users.y) / ROW_H) as usize).min(n.saturating_sub(1));
+                    g.secret.clear();
+                    g.note.clear();
+                    g.focus = 0;
+                } else if line.contains(at.x, at.y) {
+                    g.focus = 0;
+                } else if let Some(i) = over {
+                    g.focus = i + 1;
+                    self.actions.push(ShellAction::Button(i));
+                }
+            }
+            Event::PointerMove { .. } => {
+                let hand = over.is_some() || users.contains(at.x, at.y);
+                return self.set_cursor_shape(if hand { CursorShape::Hand } else { CursorShape::Arrow });
+            }
+            _ => return,
+        }
+        self.damage.add(r);
+    }
+
+    fn paint_gate(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme, g: &Gate) {
+        let col = &theme.color;
+        let r = self.gate_rect();
+        let (users, line, buttons) = self.gate_parts();
+        c.fill_rect(r, col.bg1);
+        c.stroke_rect(r, 1, col.text);
+        let x = r.x + 16;
+
+        let st = theme.text.title;
+        let lh = text.metrics(st.font, st.size).height;
+        text.draw(c, x, r.y + (INPUT_H - lh) / 2, st.font, st.size, col.text, &g.title);
+        c.hline(r.x + 1, r.right() - 1, r.y + INPUT_H - 1, col.hairline_strong);
+
+        let st = theme.text.body;
+        let lh = text.metrics(st.font, st.size).height;
+        for (n, u) in g.users.iter().enumerate().skip(g.top()).take(PROMPT_ROWS) {
+            let row = Rect::new(r.x + 1, users.y + (n - g.top()) as i32 * ROW_H, r.w - 2, ROW_H);
+            let sel = n == g.user;
+            if sel { c.fill_rect(row, col.mark); }
+            text.draw_ellipsis(c, x, row.y + (ROW_H - lh) / 2, r.w - 32, st.font, st.size, if sel { col.mark_ink } else { col.text }, u);
+        }
+
+        let y = line.y + (INPUT_H - lh) / 2;
+        let end = if g.secret.is_empty() {
+            text.draw(c, x + 6, y, st.font, st.size, col.text_disabled, "Password");
+            x
+        } else {
+            // Not how long it is once the line is full.
+            let dots: String = g.secret.chars().take(40).map(|_| '•').collect();
+            text.draw(c, x, y, st.font, st.size, col.text, &dots);
+            x + text.measure(st.font, st.size, &dots)
+        };
+        if g.focus == 0 { c.fill_rect(Rect::new(end + 1, y, 2, lh), col.text); }
+        c.hline(x, r.right() - 16, line.bottom() - 8, col.hairline_strong);
+
+        let sm = theme.text.small;
+        text.draw_ellipsis(c, x, line.bottom(), r.w - 32, sm.font, sm.size, col.text_secondary, &g.note);
+
+        if let Some(b) = buttons.first() { c.hline(r.x + 1, r.right() - 1, b.y - 1, col.hairline); }
+        for (i, b) in buttons.iter().enumerate() {
+            let sel = g.focus == i + 1;
+            if sel { c.fill_rect(b.inset(2), col.mark); }
+            let w = text.measure(st.font, st.size, &g.buttons[i]);
+            text.draw(c, b.x + (b.w - w) / 2, b.y + (b.h - lh) / 2, st.font, st.size, if sel { col.mark_ink } else { col.text }, &g.buttons[i]);
+        }
+    }
+
+    /// The entries for the current text, best first.
+    pub fn set_entries(&mut self, entries: Vec<Entry>) {
+        let r = self.prompt_rect();
+        if let Some(p) = &mut self.prompt {
+            p.sel = 0;
+            p.top = 0;
+            p.entries = entries;
             self.damage.add(r);
         }
     }
 
-    fn visible(&self, id: WinId) -> bool {
-        self.window(id).map_or(false, |w| w.mapped && !w.minimized)
+    /// Largest area the prompt can take (its height follows the number of entries).
+    fn prompt_rect(&self) -> Rect {
+        let w = 560.min(self.width - 40);
+        let h = INPUT_H + PROMPT_ROWS as i32 * ROW_H + 8 + 30;
+        Rect::new((self.width - w) / 2, (self.height / 6).min((self.height - h).max(0) / 2).max(8), w, h)
     }
 
-    pub fn focused(&self) -> Option<WinId> { self.windows.iter().find(|w| w.focused).map(|w| w.id) }
-
-    /// Raise, un-minimise and focus a window.
-    pub fn activate(&mut self, id: WinId, bus: &mut Bus, theme: &Theme) {
-        let Some(i) = self.idx(id) else { return };
-        self.windows[i].minimized = false;
-        for w in self.windows.iter_mut() {
-            let f = w.id == id;
-            if w.focused != f {
-                w.focused = f;
-                bus.to_client.push_back(ToClient::Focus { id: w.id, focused: f });
-                let r = Self::extent(w.rect);
-                self.damage.add(r);
-            }
-        }
-        self.order.retain(|&o| o != id);
-        self.order.push(id);
-        self.damage_win(id);
-        self.damage_topbar(theme);
+    fn prompt_rows(&self) -> Rect {
+        let r = self.prompt_rect();
+        let n = self.prompt.as_ref().map_or(0, |p| p.entries.len().min(PROMPT_ROWS)) as i32;
+        Rect::new(r.x, r.y + INPUT_H + 4, r.w, n * ROW_H)
     }
 
-    fn focus_next(&mut self, bus: &mut Bus, theme: &Theme) {
-        let next = self.order.iter().rev().copied().find(|&o| self.visible(o) && !self.windows[self.idx(o).unwrap()].focused);
-        for w in self.windows.iter_mut() {
-            if w.focused && (w.minimized || Some(w.id) != next) {
-                w.focused = false;
-                bus.to_client.push_back(ToClient::Focus { id: w.id, focused: false });
-            }
-        }
-        if let Some(n) = next { self.activate(n, bus, theme); }
-        self.damage_topbar(theme);
+    /// The part of `prompt_rect` in use now.
+    fn prompt_box(&self) -> Rect {
+        let mut r = self.prompt_rect();
+        let footer = if self.prompt.as_ref().is_some_and(|p| p.question.is_some()) { 5 } else { 34 };
+        r.h = self.prompt_rows().bottom() + footer - r.y;
+        r
     }
 
-    fn damage_topbar(&mut self, theme: &Theme) {
-        self.damage.add(Rect::new(0, 0, self.width, theme.metrics.topbar_h));
+    fn prompt_choose(&mut self, i: usize) {
+        let Some(p) = &self.prompt else { return };
+        let Some(e) = p.entries.get(i) else { return };
+        self.next_place = Some(match p.at { Some(a) => Place::At(a), None => Place::Side(p.side) });
+        self.actions.push(ShellAction::Open(e.id));
+        self.close_prompt();
     }
 
-    fn dock_rect(&self) -> Rect {
-        let n = self.dock.len() as i32;
-        let w = n * DOCK_TILE + (n - 1).max(0) * DOCK_GAP + 2 * DOCK_PAD;
-        Rect::new((self.width - w) / 2, self.height - DOCK_H - 8, w, DOCK_H)
-    }
-
-    fn dock_tile(&self, i: usize) -> Rect {
-        let d = self.dock_rect();
-        Rect::new(d.x + DOCK_PAD + i as i32 * (DOCK_TILE + DOCK_GAP), d.y + (DOCK_H - DOCK_TILE) / 2 - 2, DOCK_TILE, DOCK_TILE)
-    }
-
-    fn dock_damage(&self) -> Rect { self.dock_rect().outset(30).union(&Rect::new(self.dock_rect().x - 80, self.dock_rect().y - 44, self.dock_rect().w + 160, 44)) }
-
-    pub fn set_dock_running(&mut self, running: &[bool]) {
+    fn prompt_key(&mut self, key: Key, mods: Modifiers, text: Option<char>) {
+        let r = self.prompt_rect();
+        let Some(p) = &mut self.prompt else { return };
+        let n = p.entries.len();
         let mut changed = false;
-        for (d, &r) in self.dock.iter_mut().zip(running.iter()) {
-            if d.running != r { d.running = r; changed = true; }
+        match key {
+            Key::Escape => return self.close_prompt(),
+            Key::Enter => { let i = p.sel; return self.prompt_choose(i); }
+            Key::Left => { p.at = None; p.side = Direction::Left; }
+            Key::Right => { p.at = None; p.side = Direction::Right; }
+            Key::Up if mods.shift => { p.at = None; p.side = Direction::Up; }
+            Key::Down if mods.shift => { p.at = None; p.side = Direction::Down; }
+            Key::Up if n > 0 => p.sel = if p.sel == 0 { n - 1 } else { p.sel - 1 },
+            Key::Down | Key::Tab if n > 0 => p.sel = (p.sel + 1) % n,
+            _ if p.question.is_some() => {}
+            Key::Backspace => changed = p.text.pop().is_some(),
+            Key::Char('u') if mods.ctrl => { changed = !p.text.is_empty(); p.text.clear(); }
+            _ => if let Some(c) = text.filter(|c| !c.is_control()) { p.text.push(c); changed = true; },
         }
-        if changed { let r = self.dock_damage(); self.damage.add(r); }
+        if p.sel < p.top { p.top = p.sel; }
+        if p.sel >= p.top + PROMPT_ROWS { p.top = p.sel + 1 - PROMPT_ROWS; }
+        if changed { self.actions.push(ShellAction::Query); }
+        self.damage.add(r);
     }
 
-    pub fn set_status(&mut self, s: ShellStatus, theme: &Theme) {
-        if s != self.status {
-            self.status = s;
-            self.damage_topbar(theme);
+    /// Where the next window goes, in words.
+    fn prompt_place(&self, p: &Prompt) -> String {
+        let name = self.placed().next_back().map(|w| short_title(&w.title));
+        match (p.at, name) {
+            (Some(_), _) => "Opens at the place you clicked.".into(),
+            (None, Some(n)) => format!("Opens {} {}. Other side: Left, Right, Shift+Up, Shift+Down.", p.side.words(), n),
+            (None, None) => "Opens in the middle of the desk.".into(),
         }
     }
 
-    fn top_items(&self, text: &mut TextEngine, theme: &Theme) -> Vec<(Top, Rect)> {
-        let h = theme.metrics.topbar_h;
-        let st = theme.text.body_strong;
-        let body = theme.text.body;
-        let mut v = Vec::new();
-        let lw = 16 + 8 + text.measure(st.font, st.size, "ospab") + 20;
-        v.push((Top::Launcher, Rect::new(6, 3, lw, h - 6)));
-        let cw = text.measure(body.font, body.size, &self.status.clock) + 20;
-        let clock = Rect::new(self.width - cw - 6, 3, cw, h - 6);
-        v.push((Top::Clock, clock));
-        let mut sw = 12 + 16 + 6 + text.measure(body.font, body.size, &self.status.net) + 14;
-        if self.status.ostp { sw += 14 + 6 + text.measure(theme.text.caption.font, theme.text.caption.size, "OSTP") + 14; }
-        if let Some(v) = self.status.volume { sw += 16 + 6 + text.measure(body.font, body.size, &alloc::format!("{}%", v)) + 6; }
-        v.push((Top::Status, Rect::new(clock.x - sw - 4, 3, sw, h - 6)));
-        v
+    /// A line of text at the top of the screen for some seconds.
+    pub fn say(&mut self, msg: &str) {
+        self.notice = Some((msg.into(), self.last_tick + 5000));
+        self.invalidate_all();
     }
 
-    /// Resize edges under the pointer for window `i` (in screen coords).
+    pub fn set_status(&mut self, s: ShellStatus) { self.status = s; }
+
+    // ─── Input ─────────────────────────────────────────────────────────────────────────────
+
     fn edges_at(&self, i: usize, x: i32, y: i32) -> u8 {
         let w = &self.windows[i];
-        if w.saved.is_some() || !w.resizable { return 0; }
-        let r = w.rect;
+        if !w.resizable || self.overview() { return 0; }
+        let r = self.to_screen(w.rect);
         if !r.outset(RESIZE_OUT).contains(x, y) || r.inset(RESIZE_IN).contains(x, y) { return 0; }
-        let corner = 14;
+        const CORNER: i32 = 14;
+        let (on_l, on_r) = (x < r.x + RESIZE_IN, x >= r.right() - RESIZE_IN);
+        let (on_t, on_b) = (y < r.y + RESIZE_IN, y >= r.bottom() - RESIZE_IN);
         let mut e = 0;
-        if x < r.x + RESIZE_IN || (x < r.x + corner && (y < r.y + RESIZE_IN || y >= r.bottom() - RESIZE_IN)) { e |= E_L; }
-        if x >= r.right() - RESIZE_IN || (x >= r.right() - corner && (y < r.y + RESIZE_IN || y >= r.bottom() - RESIZE_IN)) { e |= E_R; }
-        if y < r.y + RESIZE_IN || (y < r.y + corner && (x < r.x + RESIZE_IN || x >= r.right() - RESIZE_IN)) { e |= E_T; }
-        if y >= r.bottom() - RESIZE_IN || (y >= r.bottom() - corner && (x < r.x + RESIZE_IN || x >= r.right() - RESIZE_IN)) { e |= E_B; }
+        if on_l || ((on_t || on_b) && x < r.x + CORNER) { e |= E_L; }
+        if on_r || ((on_t || on_b) && x >= r.right() - CORNER) { e |= E_R; }
+        if on_t || ((on_l || on_r) && y < r.y + CORNER) { e |= E_T; }
+        if on_b || ((on_l || on_r) && y >= r.bottom() - CORNER) { e |= E_B; }
         e
     }
 
@@ -289,17 +920,16 @@ impl Desktop {
         }
     }
 
-    /// Topmost visible window (index) whose rect, or resize border, contains (x, y).
-    fn window_at(&self, x: i32, y: i32, with_border: bool) -> Option<usize> {
-        for &id in self.order.iter().rev() {
-            let i = self.idx(id).unwrap();
+    fn window_at(&self, x: i32, y: i32) -> Option<usize> {
+        let border = if self.overview() { 0 } else { RESIZE_OUT };
+        self.order.iter().rev().filter_map(|&id| self.idx(id)).find(|&i| {
             let w = &self.windows[i];
-            if !w.mapped || w.minimized { continue; }
-            let r = if with_border && w.saved.is_none() { w.rect.outset(RESIZE_OUT) } else { w.rect };
-            if r.contains(x, y) { return Some(i); }
-        }
-        None
+            self.to_screen(w.rect).outset(if w.resizable { border } else { 0 }).contains(x, y)
+        })
     }
+
+    fn marker_at(&self, x: i32, y: i32) -> Option<WinId> { self.markers.iter().find(|m| m.rect.contains(x, y)).map(|m| m.id) }
+    fn cell_at(&self, x: i32, y: i32) -> Option<Cell> { self.cells.iter().find(|c| c.1.contains(x, y)).map(|c| c.0) }
 
     fn set_cursor_shape(&mut self, s: CursorShape) {
         if s != self.cursor_shape {
@@ -309,328 +939,484 @@ impl Desktop {
         }
     }
 
-    fn send_input(&mut self, i: usize, ev: Event, bus: &mut Bus) {
+    fn send(&mut self, i: usize, ev: Event, bus: &mut Bus) {
         let w = &self.windows[i];
-        let ev = ev.translated(-w.rect.x, -w.rect.y);
-        bus.to_client.push_back(ToClient::Input { id: w.id, ev });
-    }
-
-    /// Open the launcher menu (also bound to the Meta key).
-    pub fn open_launcher(&mut self, text: &mut TextEngine, theme: &Theme) {
-        let items = self.top_items(text, theme);
-        let r = items[0].1;
-        let m = Menu::new(self.launcher_items.clone(), r, self.screen(), text, theme);
-        self.damage.add(m.damage_rect());
-        self.launcher = Some(m);
-        self.damage_topbar(theme);
-    }
-
-    fn close_launcher(&mut self, theme: &Theme) {
-        if let Some(m) = self.launcher.take() { self.damage.add(m.damage_rect()); }
-        self.damage_topbar(theme);
-    }
-
-    fn switch_list(&self) -> Vec<WinId> {
-        self.order.iter().rev().copied().filter(|&id| self.window(id).map_or(false, |w| w.mapped)).collect()
-    }
-
-    fn switcher_rect(&self, n: usize) -> Rect {
-        let item = 104;
-        let w = n as i32 * item + 24;
-        Rect::new((self.width - w) / 2, (self.height - 128) / 2, w, 128)
+        let r = self.to_screen(w.rect);
+        bus.to_client.push_back(ToClient::Input { id: w.id, ev: ev.translated(-r.x, -r.y) });
     }
 
     /// Feed a device event (screen coordinates).
-    pub fn handle(&mut self, ev: &Event, bus: &mut Bus, text: &mut TextEngine, theme: &Theme) {
+    pub fn handle(&mut self, ev: &Event, bus: &mut Bus, _text: &mut TextEngine, _theme: &Theme) {
         if let Some((x, y)) = ev.pos() {
-            let (x, y) = (x.clamp(0, self.width - 1), y.clamp(0, self.height - 1));
-            if x != self.cursor.x || y != self.cursor.y {
+            let p = Point::new(x.clamp(0, self.width - 1), y.clamp(0, self.height - 1));
+            if p != self.cursor {
                 self.damage.add(cursor::bounds(self.cursor_shape, self.cursor.x, self.cursor.y));
-                self.cursor = Point::new(x, y);
-                self.damage.add(cursor::bounds(self.cursor_shape, x, y));
+                self.cursor = p;
+                self.damage.add(cursor::bounds(self.cursor_shape, p.x, p.y));
             }
         }
-        let (px, py) = (self.cursor.x, self.cursor.y);
-        let ev = ev.translated(0, 0);
-        match ev {
-            Event::PointerDown { button: MouseButton::Left, .. } => self.buttons |= 1,
-            Event::PointerUp { button: MouseButton::Left, .. } => self.buttons &= !1,
-            _ => {}
+        if self.gate.is_some() {
+            if let Event::KeyDown { mods, .. } | Event::KeyUp { mods, .. } = *ev { self.mods = mods; }
+            return self.gate_event(ev);
         }
-
-        // Keyboard shell shortcuts.
-        if let Event::KeyDown { key, mods, .. } = ev {
-            if key == Key::Tab && mods.alt {
-                let list = self.switch_list();
-                if list.is_empty() { return; }
-                let n = list.len();
-                let cur = self.switcher.unwrap_or(0);
-                let next = if self.switcher.is_none() { if n > 1 { 1 } else { 0 } } else if mods.shift { (cur + n - 1) % n } else { (cur + 1) % n };
-                self.switcher = Some(next);
-                let r = self.switcher_rect(n).outset(40);
-                self.damage.add(r);
-                return;
-            }
-            if self.switcher.is_some() && key == Key::Escape {
-                self.switcher = None;
-                self.invalidate_all();
-                return;
-            }
-            if key == Key::F(4) && mods.alt {
-                if let Some(f) = self.focused() { bus.to_client.push_back(ToClient::CloseRequested { id: f }); }
-                return;
-            }
-            if key == Key::Meta {
-                if self.launcher.is_some() { self.close_launcher(theme); } else { self.open_launcher(text, theme); }
-                return;
-            }
-        }
-        if let Event::KeyUp { key: Key::Alt, .. } = ev {
-            if let Some(sel) = self.switcher.take() {
-                let list = self.switch_list();
-                let r = self.switcher_rect(list.len()).outset(40);
-                self.damage.add(r);
-                if let Some(&id) = list.get(sel) { self.activate(id, bus, theme); }
-                return;
-            }
-        }
-
-        // Launcher menu grabs input.
-        if let Some(m) = &mut self.launcher {
-            if !matches!(ev, Event::Wheel { .. } | Event::KeyUp { .. }) {
-                let mut dirty = false;
-                let res = m.handle(&ev, &mut dirty);
-                let dr = m.damage_rect();
-                if dirty { self.damage.add(dr); }
-                match res {
-                    MenuResult::None => {
-                        // A click on the launcher button itself closes the menu.
-                        if let Event::PointerDown { .. } = ev {
-                            if py < theme.metrics.topbar_h && !dr.contains(px, py) { self.close_launcher(theme); }
-                        }
-                    }
-                    MenuResult::Chosen(i) => { self.close_launcher(theme); self.actions.push(ShellAction::Launcher(i)); }
-                    MenuResult::Dismissed => self.close_launcher(theme),
-                }
-                self.set_cursor_shape(CursorShape::Arrow);
-                return;
-            }
-        }
-
-        match ev {
-            Event::PointerMove { .. } => {
-                if let Some(g) = self.grab {
-                    self.drag_to(g, px, py, bus, theme);
-                    return;
-                }
-                if let Some(id) = self.capture {
-                    if let Some(i) = self.idx(id) { self.send_input(i, Event::PointerMove { x: px, y: py }, bus); }
-                    return;
-                }
-                let top_h = theme.metrics.topbar_h;
-                let in_dock = self.dock_rect().contains(px, py);
-                let target = if py < top_h || in_dock { None } else { self.window_at(px, py, true) };
-                let tid = target.map(|i| self.windows[i].id);
-                if tid != self.hover_win {
-                    if let Some(o) = self.hover_win { bus.to_client.push_back(ToClient::Input { id: o, ev: Event::PointerLeave }); }
-                    self.hover_win = tid;
-                }
-                // Top bar and dock hover.
-                let top = if py < top_h { self.top_items(text, theme).into_iter().find(|(_, r)| r.contains(px, py)).map(|(t, _)| t) } else { None };
-                if top != self.top_hover { self.top_hover = top; self.damage_topbar(theme); }
-                let dh = if in_dock { (0..self.dock.len()).find(|&i| self.dock_tile(i).outset(DOCK_GAP / 2).contains(px, py)) } else { None };
-                if dh != self.dock_hover { self.dock_hover = dh; let r = self.dock_damage(); self.damage.add(r); }
-                let shape = match target {
-                    Some(i) => {
-                        let e = self.edges_at(i, px, py);
-                        if e != 0 { Self::edge_cursor(e) } else {
-                            self.send_input(i, Event::PointerMove { x: px, y: py }, bus);
-                            self.windows[i].cursor
-                        }
-                    }
-                    None => CursorShape::Arrow,
-                };
-                self.set_cursor_shape(shape);
-            }
-            Event::PointerDown { button, .. } => {
-                let top_h = theme.metrics.topbar_h;
-                if py < top_h {
-                    let hit = self.top_items(text, theme).into_iter().find(|(_, r)| r.contains(px, py));
-                    match hit {
-                        Some((Top::Launcher, _)) => self.open_launcher(text, theme),
-                        Some((Top::Status, _)) => self.actions.push(ShellAction::Status),
-                        Some((Top::Clock, _)) => self.actions.push(ShellAction::Clock),
-                        None => {}
-                    }
-                    return;
-                }
-                if self.dock_rect().contains(px, py) {
-                    if let Some(i) = (0..self.dock.len()).find(|&i| self.dock_tile(i).outset(DOCK_GAP / 2).contains(px, py)) {
-                        self.actions.push(ShellAction::Dock(i));
-                    }
-                    return;
-                }
-                if let Some(i) = self.window_at(px, py, true) {
-                    let id = self.windows[i].id;
-                    if !self.windows[i].focused || self.order.last() != Some(&id) { self.activate(id, bus, theme); }
-                    let e = self.edges_at(i, px, py);
-                    if e != 0 && button == MouseButton::Left {
-                        self.grab = Some(Grab::Resize { id, edges: e, start: self.windows[i].rect, px, py });
-                    } else {
-                        self.capture = Some(id);
-                        self.send_input(i, Event::PointerDown { x: px, y: py, button }, bus);
-                    }
-                }
-            }
-            Event::PointerUp { button, .. } => {
-                if self.grab.take().is_some() { return; }
-                if let Some(id) = self.capture.take() {
-                    if let Some(i) = self.idx(id) { self.send_input(i, Event::PointerUp { x: px, y: py, button }, bus); }
-                }
-            }
-            Event::Wheel { dy, .. } => {
-                if let Some(i) = self.window_at(px, py, false) { self.send_input(i, Event::Wheel { x: px, y: py, dy }, bus); }
-            }
-            Event::KeyDown { .. } | Event::KeyUp { .. } => {
-                if let Some(f) = self.focused() { bus.to_client.push_back(ToClient::Input { id: f, ev }); }
-            }
+        match *ev {
+            Event::KeyDown { key, mods, text } => { self.mods = mods; self.key_down(key, mods, text, bus); }
+            Event::KeyUp { key, mods } => { self.mods = mods; self.key_up(key, mods, bus); }
+            Event::PointerMove { .. } => self.pointer_move(bus),
+            Event::PointerDown { button, .. } => self.pointer_down(button, bus),
+            Event::PointerUp { button, .. } => self.pointer_up(button, bus),
+            Event::Wheel { dy, .. } => self.wheel(dy, bus),
             _ => {}
         }
     }
 
-    fn drag_to(&mut self, g: Grab, px: i32, py: i32, bus: &mut Bus, theme: &Theme) {
-        let top = theme.metrics.topbar_h;
-        match g {
-            Grab::Move { id, dx, dy } => {
-                let Some(i) = self.idx(id) else { return };
-                let mut r = self.windows[i].rect;
-                if let Some(saved) = self.windows[i].saved.take() {
-                    // Dragging a maximised window restores it under the pointer.
-                    let fx = (px - r.x) * saved.w / r.w.max(1);
-                    r = Rect::new(px - fx, py - dy, saved.w, saved.h);
-                    self.grab = Some(Grab::Move { id, dx: fx, dy });
-                    bus.to_client.push_back(ToClient::Configure { id, w: r.w, h: r.h });
-                } else {
-                    r.x = px - dx;
-                    r.y = (py - dy).max(top).min(self.height - 40);
+    fn key_down(&mut self, key: Key, mods: Modifiers, text: Option<char>, bus: &mut Bus) {
+        if let Some(d) = Direction::of(key) { self.held_dir = Some(d); }
+        if key == Key::Meta {
+            if !self.aet_down { self.aet_down = true; self.aet_combo = false; }
+            return;
+        }
+        if self.aet_down { self.aet_combo = true; }
+
+        if key == Key::F(4) && mods.alt { return self.close_focused(bus); }
+        if key == Key::Tab && (mods.alt || mods.meta) {
+            self.close_prompt();
+            return self.cycle(mods.shift, bus);
+        }
+        if mods.meta {
+            if let Some(d) = Direction::of(key) {
+                self.close_prompt();
+                return if mods.shift { self.move_focused(d) } else { self.navigate(d, bus) };
+            }
+            match key {
+                Key::Char(' ') => { self.close_prompt(); self.toggle_overview(); }
+                Key::Enter => if let Some(f) = self.focused() { let f = self.owner(f); self.toggle_fill(f, bus); },
+                Key::Home => self.fly(0.0, 0.0, 1.0),
+                Key::Char('q') | Key::Char('Q') => self.close_focused(bus),
+                Key::Char(c) => { self.close_prompt(); self.actions.push(ShellAction::Key(c.to_ascii_lowercase())); }
+                _ => {}
+            }
+            return;
+        }
+        if self.prompt.is_some() { return self.prompt_key(key, mods, text); }
+        if self.overview() {
+            match key {
+                Key::Enter | Key::Escape => self.toggle_overview(),
+                _ => if let Some(d) = Direction::of(key) { self.navigate(d, bus); },
+            }
+            return;
+        }
+        self.key_to_window(Event::KeyDown { key, mods, text }, bus);
+    }
+
+    fn key_up(&mut self, key: Key, mods: Modifiers, bus: &mut Bus) {
+        if Direction::of(key).is_some() && Direction::of(key) == self.held_dir { self.held_dir = None; }
+        if key == Key::Meta || key == Key::Alt { self.cycle = None; }
+        if key == Key::Meta {
+            let tap = self.aet_down && !self.aet_combo;
+            self.aet_down = false;
+            if tap {
+                if self.prompt.is_some() { self.close_prompt(); } else { self.open_prompt(None); }
+            }
+            return;
+        }
+        if self.prompt.is_none() { self.key_to_window(Event::KeyUp { key, mods }, bus); }
+    }
+
+    fn key_to_window(&mut self, ev: Event, bus: &mut Bus) {
+        if let Some(id) = self.focused() { bus.to_client.push_back(ToClient::Input { id, ev }); }
+    }
+
+    fn close_focused(&mut self, bus: &mut Bus) {
+        if let Some(id) = self.focused() { bus.to_client.push_back(ToClient::CloseRequested { id }); }
+    }
+
+    fn pointer_move(&mut self, bus: &mut Bus) {
+        let (px, py) = (self.cursor.x, self.cursor.y);
+        if let Some(g) = self.grab { return self.drag(g, px, py, bus); }
+        if let Some(id) = self.capture {
+            if let Some(i) = self.idx(id) { self.send(i, Event::PointerMove { x: px, y: py }, bus); }
+            return;
+        }
+        // The prompt lies above everything.
+        if self.prompt.is_some() {
+            let (rows, r) = (self.prompt_rows(), self.prompt_rect());
+            if let Some(p) = self.prompt.as_mut().filter(|_| rows.contains(px, py)) {
+                let i = p.top + ((py - rows.y) / ROW_H) as usize;
+                if i != p.sel && i < p.entries.len() { p.sel = i; self.damage.add(r); }
+            }
+            return self.set_cursor_shape(CursorShape::Arrow);
+        }
+        let marker = self.marker_at(px, py);
+        let cell = if marker.is_some() { None } else { self.cell_at(px, py) };
+        if cell != self.hover_cell || marker != self.hover_marker {
+            self.hover_cell = cell;
+            self.hover_marker = marker;
+            self.invalidate_all();
+        }
+        let over = if marker.is_some() || cell.is_some() { None } else { self.window_at(px, py) };
+        let over_id = if self.overview() { None } else { over.map(|i| self.windows[i].id) };
+        if over_id != self.hover_win {
+            if let Some(id) = self.hover_win { bus.to_client.push_back(ToClient::Input { id, ev: Event::PointerLeave }); }
+            self.hover_win = over_id;
+        }
+        let shape = match over {
+            _ if marker.is_some() || cell.is_some() => CursorShape::Hand,
+            Some(_) if self.overview() => CursorShape::Hand,
+            Some(i) => match self.edges_at(i, px, py) {
+                0 => {
+                    self.send(i, Event::PointerMove { x: px, y: py }, bus);
+                    self.windows[i].cursor
                 }
-                if r != self.windows[i].rect {
-                    self.damage_win(id);
-                    self.windows[i].rect = r;
-                    self.damage_win(id);
+                e => Self::edge_cursor(e),
+            },
+            None => CursorShape::Arrow,
+        };
+        self.set_cursor_shape(shape);
+    }
+
+    fn pointer_down(&mut self, button: MouseButton, bus: &mut Bus) {
+        let (px, py) = (self.cursor.x, self.cursor.y);
+        if button == MouseButton::Left { self.left_down = true; }
+        if self.aet_down { self.aet_combo = true; }
+        if self.prompt.is_some() {
+            let rows = self.prompt_rows();
+            if rows.contains(px, py) {
+                let i = self.prompt.as_ref().map_or(0, |p| p.top) + ((py - rows.y) / ROW_H) as usize;
+                self.prompt_choose(i);
+            } else if !self.prompt_box().contains(px, py) {
+                self.close_prompt();
+            }
+            return;
+        }
+        let pan = Grab::Pan { px, py, cx: self.cx, cy: self.cy };
+        if button == MouseButton::Middle {
+            self.grab = Some(pan);
+            return self.set_cursor_shape(CursorShape::Move);
+        }
+        if button == MouseButton::Left {
+            if let Some(id) = self.marker_at(px, py) {
+                self.activate(id, bus);
+                return self.go_to(id);
+            }
+            if let Some(c) = self.cell_at(px, py) {
+                return match c {
+                    Cell::Open => self.open_prompt(None),
+                    Cell::Scale => self.toggle_overview(),
+                    Cell::Clock => self.actions.push(ShellAction::Clock),
+                    Cell::Place => match self.focused() {
+                        Some(f) => self.go_to(f),
+                        None => self.fly(0.0, 0.0, 1.0),
+                    },
+                };
+            }
+        }
+        match self.window_at(px, py) {
+            Some(i) => {
+                let id = self.windows[i].id;
+                if !self.windows[i].focused { self.activate(id, bus); }
+                // A dialog on the window took the focus: the window itself gets no input.
+                if self.focused() != Some(id) && !self.overview() { return; }
+                let edges = self.edges_at(i, px, py);
+                if button == MouseButton::Left && (self.overview() || self.mods.meta) {
+                    let id = self.owner(id);
+                    self.start_move(id);
+                } else if button == MouseButton::Left && edges != 0 {
+                    self.grab = Some(Grab::Resize { id, edges, start: self.windows[i].rect, px, py });
+                } else if !self.overview() {
+                    self.capture = Some(id);
+                    self.send(i, Event::PointerDown { x: px, y: py, button }, bus);
                 }
             }
-            Grab::Resize { id, edges, start, px: sx, py: sy } => {
+            None => {
+                let (dx, dy) = self.to_desk(px, py);
+                let at = Point::new(dx as i32, dy as i32);
+                let double = matches!(self.last_click, Some((p, t))
+                    if self.last_tick.saturating_sub(t) < 400 && (p.x - px).abs() < 6 && (p.y - py).abs() < 6);
+                self.last_click = if double { None } else { Some((Point::new(px, py), self.last_tick)) };
+                if button == MouseButton::Right || double { return self.open_prompt(Some(at)); }
+                self.grab = Some(pan);
+                self.set_cursor_shape(CursorShape::Move);
+            }
+        }
+    }
+
+    fn start_move(&mut self, id: WinId) {
+        let (px, py) = (self.cursor.x, self.cursor.y);
+        let (x, y) = self.to_desk(px, py);
+        if let Some(r) = self.window(id).map(|w| w.rect) {
+            self.grab = Some(Grab::Move { id, wx: x - r.x as f32, wy: y - r.y as f32, px, py, moving: false });
+            self.capture = None;
+        }
+    }
+
+    fn pointer_up(&mut self, button: MouseButton, bus: &mut Bus) {
+        let (px, py) = (self.cursor.x, self.cursor.y);
+        if button == MouseButton::Left { self.left_down = false; }
+        match self.grab.take() {
+            Some(Grab::Pan { px: x0, py: y0, .. }) => {
+                self.set_cursor_shape(CursorShape::Arrow);
+                // The middle button moves the desk; without a movement it is a click in the window.
+                if button != MouseButton::Middle || self.overview() || (px - x0).abs() > 3 || (py - y0).abs() > 3 { return; }
+                if let Some(i) = self.window_at(px, py) {
+                    self.send(i, Event::PointerDown { x: px, y: py, button }, bus);
+                    self.send(i, Event::PointerUp { x: px, y: py, button }, bus);
+                }
+            }
+            Some(Grab::Move { id, moving: true, .. }) => if let Some(r) = self.window(id).map(|w| w.rect) {
+                let snap = |v: i32| (v + CELL / 4).div_euclid(CELL / 2) * (CELL / 2);
+                let to = self.nearest_free(Rect::new(snap(r.x), snap(r.y), r.w, r.h), id);
+                self.set_place(id, to);
+            },
+            Some(Grab::Move { id, .. }) => if self.overview() { self.go_to(id) },
+            Some(Grab::Resize { id, .. }) => if let Some(r) = self.window(id).map(|w| w.rect) {
+                let to = self.nearest_free(r, id);
+                self.set_place(id, to);
+            },
+            None => if let Some(i) = self.capture.take().and_then(|id| self.idx(id)) {
+                self.send(i, Event::PointerUp { x: px, y: py, button }, bus);
+            },
+        }
+    }
+
+    fn wheel(&mut self, dy: i32, bus: &mut Bus) {
+        let (px, py) = (self.cursor.x, self.cursor.y);
+        if self.prompt.is_some() {
+            let r = self.prompt_rect();
+            if let Some(p) = &mut self.prompt {
+                let max = p.entries.len().saturating_sub(PROMPT_ROWS);
+                p.top = if dy > 0 { p.top.saturating_sub(3) } else { (p.top + 3).min(max) };
+                p.sel = p.sel.clamp(p.top, p.top + PROMPT_ROWS - 1).min(p.entries.len().saturating_sub(1));
+                self.damage.add(r);
+            }
+            return;
+        }
+        match self.window_at(px, py).filter(|_| !self.mods.meta && !self.overview()) {
+            Some(i) => self.send(i, Event::Wheel { x: px, y: py, dy }, bus),
+            None => {
+                if self.aet_down { self.aet_combo = true; }
+                self.zoom_at(px, py, if dy > 0 { 1.0 / 1.25 } else { 1.25 });
+            }
+        }
+    }
+
+    fn drag(&mut self, g: Grab, px: i32, py: i32, bus: &mut Bus) {
+        match g {
+            Grab::Pan { px: x0, py: y0, cx, cy } => {
+                self.cx = cx - (px - x0) as f32 * self.inv;
+                self.cy = cy - (py - y0) as f32 * self.inv;
+                // A flight in progress ends here: the desk is in the user's hand now.
+                self.to_cx = self.cx;
+                self.to_cy = self.cy;
+                self.to_inv = if self.overview() { self.inv } else { 1.0 };
+                self.invalidate_all();
+            }
+            Grab::Move { id, wx, wy, px: x0, py: y0, moving } => {
+                if !moving && (px - x0).abs() < 5 && (py - y0).abs() < 5 { return; }
+                if !moving { self.grab = Some(Grab::Move { id, wx, wy, px: x0, py: y0, moving: true }); }
+                let (x, y) = self.to_desk(px, py);
+                if let Some(r) = self.window(id).map(|w| w.rect) {
+                    self.set_place(id, Rect::new(math::round(x - wx), math::round(y - wy), r.w, r.h));
+                }
+            }
+            Grab::Resize { id, edges, start, px: x0, py: y0 } => {
                 let Some(i) = self.idx(id) else { return };
                 let (mw, mh) = self.windows[i].min;
-                let (ddx, ddy) = (px - sx, py - sy);
-                let mut l = start.x;
-                let mut t = start.y;
-                let mut r = start.right();
-                let mut b = start.bottom();
-                if edges & E_L != 0 { l = (start.x + ddx).min(r - mw); }
-                if edges & E_R != 0 { r = (start.right() + ddx).max(l + mw).min(self.width); }
-                if edges & E_T != 0 { t = (start.y + ddy).min(b - mh).max(top); }
-                if edges & E_B != 0 { b = (start.bottom() + ddy).max(t + mh).min(self.height); }
-                let nr = Rect::from_ltrb(l, t, r, b);
-                if nr != self.windows[i].rect {
-                    self.damage_win(id);
-                    self.windows[i].rect = nr;
-                    self.damage_win(id);
-                    bus.to_client.push_back(ToClient::Configure { id, w: nr.w, h: nr.h });
+                let (dx, dy) = (px - x0, py - y0);
+                let (mut l, mut t, mut r, mut b) = (start.x, start.y, start.right(), start.bottom());
+                if edges & E_L != 0 { l = (l + dx).min(r - mw); }
+                if edges & E_R != 0 { r = (r + dx).max(l + mw); }
+                if edges & E_T != 0 { t = (t + dy).min(b - mh); }
+                if edges & E_B != 0 { b = (b + dy).max(t + mh); }
+                let to = Rect::from_ltrb(l, t, r, b);
+                if to != self.windows[i].rect {
+                    self.windows[i].saved = None;
+                    self.configure(id, to, bus);
                 }
             }
         }
     }
 
+    // ─── Client requests ───────────────────────────────────────────────────────────────────
+
     /// Apply client requests.
-    pub fn apply(&mut self, bus: &mut Bus, theme: &Theme) {
+    pub fn apply(&mut self, bus: &mut Bus, _theme: &Theme) {
         while let Some(m) = bus.to_server.pop_front() {
             match m {
-                ToServer::Create { id, title, icon, size, min, resizable, surface } => {
-                    let wa = self.work_area(theme);
-                    let (w, h) = (size.0.min(wa.w - 20).max(min.0.min(wa.w)), size.1.min(wa.h - 10).max(min.1.min(wa.h)));
-                    let n = self.placed % 6;
-                    self.placed += 1;
-                    let x = ((self.width - w) / 2 - 150 + n * 40).clamp(0, (self.width - w).max(0));
-                    let y = (wa.y + 30 + n * 32).min((wa.bottom() - h).max(wa.y));
+                ToServer::Create { id, title, icon, size, min, resizable, parent, surface } => {
+                    let (vw, vh) = self.view_size();
+                    let (w, h) = (size.0.min(vw).max(min.0), size.1.min(vh).max(min.1));
+                    let parent = parent.filter(|p| self.window(*p).is_some());
+                    let rect = self.place_new(w, h, parent);
                     self.windows.push(WmWindow {
-                        id, title, icon, rect: Rect::new(x, y, w, h), min, surface, minimized: false, saved: None,
-                        focused: false, cursor: CursorShape::Arrow, resizable, mapped: true,
+                        id, title, icon, rect, min, surface, saved: None, focused: false,
+                        cursor: CursorShape::Arrow, resizable, parent,
                     });
                     self.order.push(id);
                     if (w, h) != size { bus.to_client.push_back(ToClient::Configure { id, w, h }); }
-                    self.activate(id, bus, theme);
+                    self.activate(id, bus);
+                    self.invalidate_all();
+                    if parent.is_none() || !self.view_shows(rect) { self.go_to(id); }
                 }
-                ToServer::SetTitle { id, title } => {
-                    if let Some(i) = self.idx(id) { self.windows[i].title = title; }
-                    self.damage_topbar(theme);
-                }
-                ToServer::Damage { id, rects } => {
-                    if let Some(i) = self.idx(id) {
-                        let w = &self.windows[i];
-                        if w.mapped && !w.minimized {
-                            let o = w.rect;
-                            for r in rects { self.damage.add(r.offset(o.x, o.y).intersect(&o)); }
-                        }
+                ToServer::SetTitle { id, title } => if let Some(i) = self.idx(id) {
+                    self.windows[i].title = title;
+                    if self.overview() { self.damage_win(id); }
+                },
+                ToServer::Damage { id, rects } => if let Some(w) = self.window(id) {
+                    let sr = self.to_screen(w.rect);
+                    if self.inv == 1.0 {
+                        for r in rects { self.damage.add(r.offset(sr.x, sr.y).intersect(&sr)); }
+                    } else {
+                        self.damage.add(sr);
                     }
+                },
+                ToServer::BeginMove { id } => if self.left_down && self.idx(id).is_some() {
+                    let id = self.owner(id);
+                    self.start_move(id);
+                },
+                ToServer::ToggleFill { id } => self.toggle_fill(id, bus),
+                ToServer::SetCursor { id, shape } => if let Some(i) = self.idx(id) {
+                    self.windows[i].cursor = shape;
+                    if self.hover_win == Some(id) && self.grab.is_none() { self.set_cursor_shape(shape); }
+                },
+                ToServer::Destroy { id } => self.destroy(id, bus),
+                ToServer::Activate { id } => {
+                    self.activate(id, bus);
+                    self.go_to(id);
                 }
-                ToServer::BeginMove { id } => {
-                    if self.buttons & 1 != 0 {
-                        if let Some(i) = self.idx(id) {
-                            let r = self.windows[i].rect;
-                            self.grab = Some(Grab::Move { id, dx: self.cursor.x - r.x, dy: self.cursor.y - r.y });
-                            self.capture = None;
-                        }
-                    }
-                }
-                ToServer::Minimize { id } => {
-                    if let Some(i) = self.idx(id) {
-                        self.damage_win(id);
-                        self.windows[i].minimized = true;
-                        self.focus_next(bus, theme);
-                        let r = self.dock_damage();
-                        self.damage.add(r);
-                    }
-                }
-                ToServer::ToggleMaximize { id } => {
-                    if let Some(i) = self.idx(id).filter(|&i| self.windows[i].resizable) {
-                        self.damage_win(id);
-                        let wa = self.work_area(theme);
-                        let w = &mut self.windows[i];
-                        match w.saved.take() {
-                            Some(s) => w.rect = s,
-                            None => { w.saved = Some(w.rect); w.rect = wa.inset(0); }
-                        }
-                        let r = w.rect;
-                        bus.to_client.push_back(ToClient::Configure { id, w: r.w, h: r.h });
-                        self.damage_win(id);
-                    }
-                }
-                ToServer::SetCursor { id, shape } => {
-                    if let Some(i) = self.idx(id) {
-                        self.windows[i].cursor = shape;
-                        if self.hover_win == Some(id) && self.grab.is_none() { self.set_cursor_shape(shape); }
-                    }
-                }
-                ToServer::Destroy { id } => {
-                    self.damage_win(id);
-                    let was_focused = self.window(id).map_or(false, |w| w.focused);
-                    self.windows.retain(|w| w.id != id);
-                    self.order.retain(|&o| o != id);
-                    if self.capture == Some(id) { self.capture = None; }
-                    if self.hover_win == Some(id) { self.hover_win = None; }
-                    if matches!(self.grab, Some(Grab::Move { id: g, .. }) | Some(Grab::Resize { id: g, .. }) if g == id) { self.grab = None; }
-                    if was_focused { self.focus_next(bus, theme); }
-                    self.damage_topbar(theme);
-                }
-                ToServer::Activate { id } => self.activate(id, bus, theme),
             }
         }
+    }
+
+    fn view_shows(&self, r: Rect) -> bool { !self.overview() && self.screen().contains_rect(&self.to_screen(r)) }
+
+    fn place_new(&mut self, w: i32, h: i32, parent: Option<WinId>) -> Rect {
+        if let Some(p) = parent.and_then(|p| self.window(p)) {
+            let c = p.rect.center();
+            return Rect::new(c.x - w / 2, (c.y - h / 2).max(p.rect.y + 28), w, h);
+        }
+        match self.next_place.take().unwrap_or(Place::Side(self.held_dir.unwrap_or(Direction::Right))) {
+            Place::At(p) => self.nearest_free(Rect::new(p.x - w / 2, p.y - 14, w, h), 0),
+            Place::Side(dir) => match self.placed().next_back().map(|a| a.rect) {
+                Some(a) => self.beside(a, w, h, dir, 0),
+                None => Rect::new(-w / 2, -h / 2, w, h),
+            },
+        }
+    }
+
+    fn destroy(&mut self, id: WinId, bus: &mut Bus) {
+        let Some(i) = self.idx(id) else { return };
+        let gone = self.windows.remove(i);
+        self.order.retain(|&o| o != id);
+        if self.capture == Some(id) { self.capture = None; }
+        if self.hover_win == Some(id) { self.hover_win = None; }
+        if matches!(self.grab, Some(Grab::Move { id: g, .. } | Grab::Resize { id: g, .. }) if g == id) { self.grab = None; }
+        if gone.focused {
+            // A dialog gives the focus back to its window; a window to the one used before it,
+            // and the camera follows, so the view is never left on an empty place.
+            match gone.parent.filter(|p| self.window(*p).is_some()) {
+                Some(p) => self.activate(p, bus),
+                None => if let Some(n) = self.order.last().copied() {
+                    self.activate(n, bus);
+                    if !self.overview() && gone.parent.is_none() { self.go_to(n); }
+                },
+            }
+        }
+        self.invalidate_all();
+    }
+
+    // ─── Painting ──────────────────────────────────────────────────────────────────────────
+
+    /// Labels on the screen edge for the windows that are out of view.
+    fn layout_markers(&self, text: &mut TextEngine, theme: &Theme) -> Vec<Marker> {
+        if self.overview() || self.inv > 1.2 { return Vec::new(); }
+        let st = theme.text.body;
+        let scr = self.screen();
+        let (hw, hh) = (self.width / 2, self.height / 2);
+        let open = self.cells.iter().find(|c| c.0 == Cell::Open).map_or(0, |c| c.1.right());
+        let block_x = self.cells.iter().filter(|c| c.0 != Cell::Open).map(|c| c.1.x).min().unwrap_or(self.width);
+        let in_view: Vec<Rect> = self.placed().map(|w| self.to_screen(w.rect)).filter(|r| r.intersects(&scr)).collect();
+        let mut out: Vec<Marker> = Vec::new();
+        for w in self.placed() {
+            let r = self.to_screen(w.rect);
+            // A part large enough to see and to click needs no label.
+            let part = r.intersect(&scr);
+            if part.w >= 64 && part.h >= 48 { continue; }
+            let c = r.center();
+            let (dx, dy) = (c.x - hw, c.y - hh);
+            let title = short_title(&w.title);
+            let lw = text.measure(st.font, st.size, &title).min(160) + 34;
+            let sideways = dx.abs() as i64 * self.height as i64 >= dy.abs() as i64 * self.width as i64;
+            let (dir, mut rect) = if sideways {
+                let y = hh as i64 + dy as i64 * hw as i64 / dx.abs().max(1) as i64;
+                let y = (y as i32 - LABEL_H / 2).clamp(MARGIN_Y, (self.height - MARGIN_Y - LABEL_H).max(MARGIN_Y));
+                let dir = if dx < 0 { Direction::Left } else { Direction::Right };
+                (dir, Rect::new(if dx < 0 { 5 } else { self.width - 5 - lw }, y, lw, LABEL_H))
+            } else {
+                let x = hw as i64 + dx as i64 * hh as i64 / dy.abs().max(1) as i64;
+                let (lo, hi) = if dy < 0 { (MARGIN_X, self.width - MARGIN_X) } else { (open + 10, block_x - 10) };
+                let x = (x as i32 - lw / 2).clamp(lo, (hi - lw).max(lo));
+                let dir = if dy < 0 { Direction::Up } else { Direction::Down };
+                (dir, Rect::new(x, if dy < 0 { 4 } else { self.height - 4 - LABEL_H }, lw, LABEL_H))
+            };
+            // Over a window the label shrinks to its icon until the pointer is on it.
+            let compact = sideways && self.hover_marker != Some(w.id) && in_view.iter().any(|v| v.intersects(&rect));
+            if compact {
+                rect = Rect::new(if dx < 0 { 5 } else { self.width - 5 - LABEL_H }, rect.y, LABEL_H, LABEL_H);
+            }
+            out.push(Marker { id: w.id, rect, dir, icon: w.icon, title, compact });
+        }
+        // Two labels on one side never cover each other.
+        let sideways = |d: Direction| matches!(d, Direction::Left | Direction::Right);
+        out.sort_by_key(|m| (m.dir as u8, if sideways(m.dir) { m.rect.y } else { m.rect.x }, m.id));
+        for i in 1..out.len() {
+            if out[i].dir != out[i - 1].dir { continue; }
+            let prev = out[i - 1].rect;
+            let dir = out[i].dir;
+            let r = &mut out[i].rect;
+            if sideways(dir) { r.y = r.y.max(prev.bottom() + 4) } else { r.x = r.x.max(prev.right() + 4) }
+        }
+        out
+    }
+
+    /// "Open" at the bottom left; position, scale, network and clock at the bottom right.
+    fn layout_cells(&self, text: &mut TextEngine) -> Vec<(Cell, Rect, String)> {
+        let y = self.height - 4 - LABEL_H;
+        let mut width = |s: &str| text.measure(MONO, 12, s) + 20;
+        let grid = |v: f32| math::round(v / CELL as f32);
+        let mut out = alloc::vec![(Cell::Open, Rect::new(5, y, width("Open") + 20, LABEL_H), String::from("Open"))];
+        let texts = [
+            (Cell::Clock, self.status.clock.clone()),
+            (Cell::Scale, if self.style.place { format!("{:>3}%", math::round(100.0 / self.inv)) } else { String::new() }),
+            (Cell::Place, if self.style.place { format!("x{:<4} y{:<4}", grid(self.cx), grid(self.cy)) } else { String::new() }),
+        ];
+        let mut x = self.width - 5;
+        for (c, s) in texts {
+            if s.is_empty() { continue; }
+            let w = width(&s);
+            x -= w;
+            out.push((c, Rect::new(x, y, w, LABEL_H), s));
+        }
+        out
     }
 
     /// Composite every damaged area. Returns the changed screen rectangles.
     pub fn render(&mut self, text: &mut TextEngine, theme: &Theme) -> Vec<Rect> {
+        if self.backdrop_old {
+            self.backdrop_old = false;
+            self.backdrop = Backdrop::new(self.style.background, self.width, self.height, &ACCENTS[self.style.accent].colors(self.style.night));
+        }
+        let mut cells = self.layout_cells(text);
+        if self.gate.is_some() { cells.retain(|c| c.0 == Cell::Clock); }
+        if cells != self.cells {
+            for c in self.cells.iter().chain(cells.iter()) { self.damage.add(c.1); }
+            self.cells = cells;
+        }
+        let markers = if self.gate.is_some() { Vec::new() } else { self.layout_markers(text, theme) };
+        if markers != self.markers {
+            for m in self.markers.iter().chain(markers.iter()) { self.damage.add(m.rect); }
+            self.markers = markers;
+        }
         self.damage.clip(self.screen());
         let rects = self.damage.take();
         for r in &rects { self.compose(*r, text, theme); }
@@ -638,139 +1424,456 @@ impl Desktop {
     }
 
     fn compose(&mut self, r: Rect, text: &mut TextEngine, theme: &Theme) {
-        let col = theme.color;
         let mut back = core::mem::replace(&mut self.back, Surface::new(0, 0));
         {
+            if let Some(b) = &self.backdrop { b.paint(&mut back, r, self.cx, self.cy); }
             let mut c = Canvas::new(back.view_mut());
             c.set_clip(r);
-            c.clear_rect(r, col.bg0.premul());
-            let rad = theme.radius.window;
-            for &id in &self.order {
-                let Some(w) = self.windows.iter().find(|w| w.id == id) else { continue };
-                if !w.mapped || w.minimized || !Self::extent(w.rect).intersects(&r) { continue; }
-                let occ = Some(w.rect.inset(rad));
-                let (ambient, key) = if w.focused {
-                    (Shadow { dx: 0, dy: 14, blur: 30, spread: -2, color: Color::black_a(160) },
-                     Shadow { dx: 0, dy: 2, blur: 5, spread: 0, color: Color::black_a(120) })
-                } else {
-                    (Shadow { dx: 0, dy: 8, blur: 20, spread: -4, color: Color::black_a(120) },
-                     Shadow { dx: 0, dy: 1, blur: 3, spread: 0, color: Color::black_a(100) })
-                };
-                if w.saved.is_none() {
-                    self.shadows.draw(&mut c, w.rect, rad, &ambient, occ);
-                    self.shadows.draw(&mut c, w.rect, rad, &key, occ);
-                }
-                let s = w.surface.borrow();
-                let v = s.view();
-                let src = Rect::new(0, 0, w.rect.w.min(v.width), w.rect.h.min(v.height));
-                c.blit(&v, src, w.rect.x, w.rect.y);
+            if self.backdrop.is_none() { c.clear_rect(r, theme.color.mat.premul()); }
+            if self.style.background == Background::Grid { self.paint_grid(&mut c, r, text, theme); }
+            let open = self.gate.is_none();
+            if open && self.windows.is_empty() && self.prompt.is_none() { self.paint_empty(&mut c, text, theme); }
+            for &id in self.order.iter().filter(|_| open) {
+                let Some(w) = self.window(id) else { continue };
+                let sr = self.to_screen(w.rect);
+                if Self::extent(sr).intersects(&r) { self.paint_window(&mut c, text, theme, w, sr); }
             }
-            if r.y < theme.metrics.topbar_h { self.paint_topbar(&mut c, text, theme); }
-            if self.dock_damage().intersects(&r) { self.paint_dock(&mut c, text, theme); }
-            if let Some(sel) = self.switcher { self.paint_switcher(&mut c, text, theme, sel); }
-            if let Some(m) = &self.launcher {
-                if m.damage_rect().intersects(&r) { m.paint(&mut c, text, theme, &mut self.shadows); }
+            for m in &self.markers {
+                if m.rect.intersects(&r) { self.paint_marker(&mut c, text, theme, m); }
+            }
+            self.paint_cells(&mut c, text, theme);
+            if let Some((msg, _)) = self.notice.as_ref().filter(|_| open) {
+                let st = theme.text.body;
+                let w = text.measure(st.font, st.size, msg) + 28;
+                let b = Rect::new((self.width - w) / 2, MARGIN_Y + 4, w, 30);
+                c.fill_rect(b, theme.color.mark);
+                let lh = text.metrics(st.font, st.size).height;
+                text.draw(&mut c, b.x + 14, b.y + (b.h - lh) / 2, st.font, st.size, theme.color.mark_ink, msg);
+            }
+            if let Some(p) = &self.prompt {
+                if self.prompt_rect().intersects(&r) { self.paint_prompt(&mut c, text, theme, p); }
+            }
+            if let Some(g) = &self.gate {
+                if self.gate_rect().intersects(&r) { self.paint_gate(&mut c, text, theme, g); }
             }
             if self.show_cursor { cursor::draw(&mut c, self.cursor_shape, self.cursor.x, self.cursor.y); }
         }
         self.back = back;
     }
 
-    fn paint_topbar(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme) {
+    fn paint_empty(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme) {
+        let (col, st) = (&theme.color, theme.text.body);
+        let s = "Press Æ (the Windows key) or double-click anywhere to open something.";
+        let (w, lh) = (text.measure(st.font, st.size, s), text.metrics(st.font, st.size).height);
+        let b = Rect::new((self.width - w) / 2 - 16, (self.height - 36) / 2, w + 32, 36);
+        c.fill_rect(b, col.bg1);
+        text.draw(c, b.x + 16, b.y + (b.h - lh) / 2, st.font, st.size, col.text, s);
+    }
+
+    fn paint_grid(&self, c: &mut Canvas, r: Rect, text: &mut TextEngine, theme: &Theme) {
         let col = &theme.color;
-        let tb = Rect::new(0, 0, self.width, theme.metrics.topbar_h);
-        c.fill_rect(tb, Color::hex(0x0F1012));
-        c.hline(0, self.width, tb.bottom() - 1, col.hairline);
+        // Further out only every fifth, then every twenty-fifth line is drawn.
+        let mut step = 1;
+        while ((CELL * step) as f32) / self.inv < 9.0 { step *= STRONG; }
+        let (x0, y0) = self.to_desk(r.x - 1, r.y - 1);
+        let (x1, y1) = self.to_desk(r.right() + 1, r.bottom() + 1);
+        let range = |a: f32, b: f32| {
+            let s = step * CELL;
+            ((a as i32 - 1).div_euclid(s)..=(b as i32).div_euclid(s) + 1).map(move |k| k * step)
+        };
+        for strong in [false, true] {
+            let ink = if strong { col.mat_line_strong } else { col.mat_line };
+            for k in range(x0, x1).filter(|k| (k % (step * STRONG) == 0) == strong) { c.vline(self.sx(k * CELL), r.y, r.bottom(), ink); }
+            for k in range(y0, y1).filter(|k| (k % (step * STRONG) == 0) == strong) { c.hline(r.x, r.right(), self.sy(k * CELL), ink); }
+        }
+        // Grid numbers along the top and the left edge.
+        let ink = col.mat.mix(col.mat_ink, 150);
+        if r.y < 16 {
+            let (a, b) = (self.to_desk(r.x - 40, 0).0, self.to_desk(r.right(), 0).0);
+            for k in range(a, b).filter(|k| k % (step * STRONG) == 0) {
+                text.draw_mono(c, self.sx(k * CELL) + 4, 2, MONO, 10, ink, &format!("{}", k));
+            }
+        }
+        if r.x < 40 {
+            let (a, b) = (self.to_desk(0, r.y - 16).1, self.to_desk(0, r.bottom()).1);
+            for k in range(a, b).filter(|k| k % (step * STRONG) == 0) {
+                let y = self.sy(k * CELL) + 2;
+                if y > 14 { text.draw_mono(c, 4, y, MONO, 10, ink, &format!("{}", k)); }
+            }
+        }
+        // The middle of the desk.
+        let (ox, oy) = (self.sx(0), self.sy(0));
+        c.fill_rect(Rect::new(ox - 8, oy, 17, 1), col.mat_ink);
+        c.fill_rect(Rect::new(ox, oy - 8, 1, 17), col.mat_ink);
+    }
+
+    fn paint_window(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme, w: &WmWindow, sr: Rect) {
+        let col = &theme.color;
+        let s = w.surface.borrow();
+        let v = s.view();
+        if self.inv == 1.0 {
+            c.blit_opaque(&v, Rect::new(0, 0, sr.w.min(v.width), sr.h.min(v.height)), sr.x, sr.y);
+            return;
+        }
+        // While the camera moves the cheap filter is enough.
+        let filter = if self.moving() { Filter::Nearest } else { Filter::Average };
+        c.blit_scaled(&v, Rect::from_size(v.width, v.height), sr, filter);
+        if !self.overview() || self.owner(w.id) != w.id { return; }
+        let active = self.focused().map(|f| self.owner(f)) == Some(w.id);
+        if active { c.stroke_rect(sr.outset(3), 3, col.mark); }
         let st = theme.text.body_strong;
-        let body = theme.text.body;
-        let cap = theme.text.caption;
-        let lm = text.metrics(body.font, body.size);
-        let items = self.top_items(text, theme);
-        for (item, r) in items.iter().copied() {
-            let hovered = self.top_hover == Some(item) || (item == Top::Launcher && self.launcher.is_some());
-            if hovered { c.fill_round_rect(r, theme.radius.md, col.hover); }
-            let ty = r.y + (r.h - lm.height) / 2;
-            match item {
-                Top::Launcher => {
-                    icons::draw(c, Icon::Logo, Rect::new(r.x + 10, r.y + (r.h - 16) / 2, 16, 16), col.text);
-                    text.draw(c, r.x + 34, ty, st.font, st.size, col.text, "ospab");
-                }
-                Top::Clock => { text.draw(c, r.x + 10, ty, body.font, body.size, col.text, &self.status.clock); }
-                Top::Status => {
-                    let mut x = r.x + 12;
-                    if self.status.ostp {
-                        icons::draw(c, Icon::Lock, Rect::new(x, r.y + (r.h - 14) / 2, 14, 14), col.accent_text);
-                        x += 20;
-                        let cl = text.metrics(cap.font, cap.size);
-                        x += text.draw(c, x, r.y + (r.h - cl.height) / 2, theme.text.caption.font, cap.size, col.accent_text, "OSTP") + 14;
-                    }
-                    let nc = if self.status.net_up { col.text_secondary } else { col.text_disabled };
-                    icons::draw(c, if self.status.net_up { Icon::Network } else { Icon::Close }, Rect::new(x, r.y + (r.h - 15) / 2, 15, 15), nc);
-                    x += 22;
-                    x += text.draw(c, x, ty, body.font, body.size, nc, &self.status.net) + 14;
-                    if let Some(v) = self.status.volume {
-                        icons::draw(c, Icon::Volume, Rect::new(x, r.y + (r.h - 15) / 2, 15, 15), col.text_secondary);
-                        x += 22;
-                        text.draw(c, x, ty, body.font, body.size, col.text_secondary, &alloc::format!("{}%", v));
-                    }
-                }
-            }
-        }
-        // Focused window title, after the launcher.
-        if let Some(w) = self.windows.iter().find(|w| w.focused) {
-            let x = items[0].1.right() + 14;
-            let maxw = items[2].1.x - x - 20;
-            if maxw > 40 { text.draw_ellipsis(c, x, items[0].1.y + (items[0].1.h - lm.height) / 2, maxw, st.font, st.size, col.text_secondary, &w.title); }
-        }
+        let title = short_title(&w.title);
+        let lw = text.measure(st.font, st.size, &title).min(200);
+        // Over the window's own title, which is too small to read here.
+        let tag = Rect::new(sr.x, sr.y, (lw + 16).min(sr.w), LABEL_H);
+        c.fill_rect(tag, if active { col.mark } else { col.bg1 });
+        let lh = text.metrics(st.font, st.size).height;
+        let ink = if active { col.mark_ink } else { col.text };
+        text.draw_ellipsis(c, tag.x + 8, tag.y + (tag.h - lh) / 2, lw + 1, st.font, st.size, ink, &title);
     }
 
-    fn paint_dock(&mut self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme) {
-        if self.dock.is_empty() { return; }
-        let col = theme.color;
-        let d = self.dock_rect();
-        self.shadows.draw(c, d, 16, &Shadow { dx: 0, dy: 8, blur: 22, spread: 0, color: Color::black_a(150) }, Some(d.inset(16)));
-        c.fill_round_rect(d, 16, Color::hex(0x16171A));
-        c.stroke_round_rect(d, 16, 1, col.hairline_strong);
-        for i in 0..self.dock.len() {
-            let t = self.dock_tile(i);
-            let hov = self.dock_hover == Some(i);
-            c.fill_round_rect(t, 11, if hov { Color::hex(0x2C2F36) } else { Color::hex(0x202227) });
-            c.stroke_round_rect(t, 11, 1, Color::white_a(if hov { 26 } else { 14 }));
-            icons::draw(c, self.dock[i].icon, Rect::new(t.x + 11, t.y + 11, 22, 22), if hov { col.text } else { Color::hex(0xC9CDD3) });
-            if self.dock[i].running {
-                c.fill_circle((t.x + t.w / 2) as f32, (t.bottom() + 5) as f32, 2.0, col.text_secondary);
-            }
+    fn paint_marker(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme, m: &Marker) {
+        let col = &theme.color;
+        let r = m.rect;
+        c.fill_rect(r, col.mark);
+        if m.compact {
+            icons::draw(c, m.icon, Rect::new(r.x + 4, r.y + 4, 16, 16), col.mark_ink);
+            return;
         }
-        if let Some(i) = self.dock_hover {
-            let t = self.dock_tile(i);
+        // Arrow on the side where the window lies.
+        let left = m.dir == Direction::Left;
+        let (ax, ay) = (if left { r.x + 13 } else { r.right() - 13 } as f32, r.y as f32 + r.h as f32 / 2.0);
+        let (dx, dy) = match m.dir {
+            Direction::Left => (-1.0, 0.0),
+            Direction::Right => (1.0, 0.0),
+            Direction::Up => (0.0, -1.0),
+            Direction::Down => (0.0, 1.0),
+        };
+        let tip = (ax + dx * 5.0, ay + dy * 5.0);
+        c.line(ax - dx * 5.0, ay - dy * 5.0, tip.0, tip.1, 1.6, col.mark_ink);
+        c.line(tip.0 - dx * 4.0 - dy * 4.0, tip.1 - dy * 4.0 - dx * 4.0, tip.0, tip.1, 1.6, col.mark_ink);
+        c.line(tip.0 - dx * 4.0 + dy * 4.0, tip.1 - dy * 4.0 + dx * 4.0, tip.0, tip.1, 1.6, col.mark_ink);
+        let st = theme.text.body;
+        let lh = text.metrics(st.font, st.size).height;
+        let x = if left { r.x + 25 } else { r.x + 9 };
+        text.draw_ellipsis(c, x, r.y + (r.h - lh) / 2, r.w - 33, st.font, st.size, col.mark_ink, &m.title);
+    }
+
+    fn paint_cells(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme) {
+        let col = &theme.color;
+        let lh = text.metrics(MONO, 12).height;
+        for (cell, r, s) in &self.cells {
+            let hover = self.hover_cell == Some(*cell);
+            c.fill_rect(*r, if hover { col.control_hover } else { col.bg1 });
+            // A line between neighbours.
+            if r.right() < self.width - 5 && *cell != Cell::Open { c.vline(r.right() - 1, r.y + 5, r.bottom() - 5, col.hairline_strong); }
+            let mut x = r.x + 10;
+            if *cell == Cell::Open {
+                icons::draw(c, Icon::Aet, Rect::new(x - 1, r.y + 5, 14, 14), col.text);
+                x += 20;
+            }
+            text.draw_mono(c, x, r.y + (r.h - lh) / 2, MONO, 12, col.text, s);
+        }
+        if let Some((cell, r, _)) = self.cells.iter().find(|x| Some(x.0) == self.hover_cell) {
+            let hint = match cell {
+                Cell::Open => "Open a program or a file",
+                Cell::Place if self.focused().is_some() => "Go to the active window",
+                Cell::Place => "Go to the middle of the desk",
+                Cell::Scale if self.overview() => "Back to the active window",
+                Cell::Scale => "See the whole desk",
+                Cell::Clock => "Time settings",
+            };
             let st = theme.text.small;
-            let name = &self.dock[i].name;
-            let tw = text.measure(st.font, st.size, name);
-            let tip = Rect::new(t.x + t.w / 2 - (tw + 20) / 2, d.y - 34, tw + 20, 24);
-            c.fill_round_rect(tip, 6, col.elevated);
-            c.stroke_round_rect(tip, 6, 1, col.hairline_strong);
-            let lm = text.metrics(st.font, st.size);
-            text.draw(c, tip.x + 10, tip.y + (tip.h - lm.height) / 2, st.font, st.size, col.text, name);
+            let w = text.measure(st.font, st.size, hint) + 16;
+            let b = Rect::new((r.x + (r.w - w) / 2).clamp(5, (self.width - 5 - w).max(5)), r.y - 26, w, 22);
+            c.fill_rect(b, col.text);
+            let lh = text.metrics(st.font, st.size).height;
+            text.draw(c, b.x + 8, b.y + (b.h - lh) / 2, st.font, st.size, col.bg1, hint);
         }
     }
 
-    fn paint_switcher(&mut self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme, sel: usize) {
-        let list = self.switch_list();
-        if list.is_empty() { return; }
-        let col = theme.color;
-        let r = self.switcher_rect(list.len());
-        self.shadows.draw(c, r, 16, &Shadow { dx: 0, dy: 10, blur: 28, spread: 0, color: Color::black_a(160) }, Some(r.inset(16)));
-        c.fill_round_rect(r, 16, col.elevated);
-        c.stroke_round_rect(r, 16, 1, col.hairline_strong);
+    fn paint_prompt(&self, c: &mut Canvas, text: &mut TextEngine, theme: &Theme, p: &Prompt) {
+        let col = &theme.color;
+        let rows = self.prompt_rows();
+        let r = self.prompt_box();
+        c.fill_rect(r, col.bg1);
+        c.stroke_rect(r, 1, col.text);
+
+        let st = theme.text.title;
+        let lh = text.metrics(st.font, st.size).height;
+        let ty = r.y + (INPUT_H - lh) / 2;
+        let x = r.x + 16;
+        let room = r.w - 32;
+        // Keep the end of a long text in sight.
+        let tw = text.measure(st.font, st.size, &p.text);
+        let saved = c.save();
+        c.clip_to(Rect::new(x, r.y, room + 2, INPUT_H));
+        let tx = x - (tw - room).max(0);
+        if let Some(q) = &p.question {
+            text.draw(c, x, ty, st.font, st.size, col.text, q);
+        } else {
+            if p.text.is_empty() {
+                text.draw(c, x + 6, ty, st.font, st.size, col.text_disabled, "Program, setting, /file or command");
+            }
+            text.draw(c, tx, ty, st.font, st.size, col.text, &p.text);
+            c.fill_rect(Rect::new(tx + tw + 1, ty, 2, lh), col.text);
+        }
+        c.restore(saved);
+        c.hline(r.x + 1, r.right() - 1, r.y + INPUT_H - 1, col.hairline_strong);
+
+        let st = theme.text.body;
+        let lh = text.metrics(st.font, st.size).height;
+        for (n, e) in p.entries.iter().enumerate().skip(p.top).take(PROMPT_ROWS) {
+            let row = Rect::new(r.x + 1, rows.y + (n - p.top) as i32 * ROW_H, r.w - 2, ROW_H);
+            let sel = n == p.sel;
+            if sel { c.fill_rect(row, col.mark); }
+            let (ink, sub) = if sel { (col.mark_ink, col.mark_ink) } else { (col.text, col.text_secondary) };
+            icons::draw(c, e.icon, Rect::new(row.x + 15, row.y + 6, 16, 16), sub);
+            let y = row.y + (ROW_H - lh) / 2;
+            let hw = text.measure(st.font, st.size, &e.hint).min(row.w / 2);
+            text.draw_ellipsis(c, row.x + 42, y, row.w - 42 - 30 - hw, st.font, st.size, ink, &e.label);
+            text.draw_ellipsis(c, row.right() - 15 - hw, y, hw + 1, st.font, st.size, sub, &e.hint);
+        }
+        // Position in a list longer than the prompt.
+        if p.entries.len() > PROMPT_ROWS {
+            let h = rows.h * PROMPT_ROWS as i32 / p.entries.len() as i32;
+            let y = rows.y + (rows.h - h) * p.top as i32 / (p.entries.len() - PROMPT_ROWS) as i32;
+            c.fill_rect(Rect::new(r.right() - 5, y, 3, h), col.hairline_strong);
+        }
+        if p.question.is_some() { return; }
         let st = theme.text.small;
-        let lm = text.metrics(st.font, st.size);
-        for (i, id) in list.iter().enumerate() {
-            let Some(w) = self.window(*id) else { continue };
-            let cell = Rect::new(r.x + 12 + i as i32 * 104, r.y + 12, 104, 104);
-            if i == sel { c.fill_round_rect(cell.inset(4), 12, col.accent_wash.mix(col.accent, 70)); }
-            icons::draw(c, w.icon, Rect::new(cell.x + 34, cell.y + 18, 36, 36), if w.minimized { col.text_secondary } else { col.text });
-            let tw = text.measure(st.font, st.size, &w.title).min(92);
-            text.draw_ellipsis(c, cell.x + (cell.w - tw) / 2, cell.y + 70 + (18 - lm.height) / 2, 92, st.font, st.size, col.text, &w.title);
+        c.hline(r.x + 1, r.right() - 1, rows.bottom() + 5, col.hairline);
+        text.draw_ellipsis(c, x, rows.bottom() + 13, room, st.font, st.size, col.text_secondary, &self.prompt_place(p));
+    }
+}
+
+/// The part of a window title that names the document or the program.
+fn short_title(t: &str) -> String { String::from(t.split(" — ").next().unwrap_or(t).trim_start_matches("• ")) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{alloc_id, new_surface};
+    use crate::theme::DAY;
+
+    struct Rig { d: Desktop, bus: Bus, text: TextEngine }
+
+    impl Rig {
+        fn new() -> Rig { Rig { d: Desktop::new(1280, 800), bus: Bus::new(), text: crate::fonts::default_text_engine() } }
+        fn open(&mut self, w: i32, h: i32, parent: Option<WinId>) -> WinId {
+            let id = alloc_id();
+            self.bus.to_server.push_back(ToServer::Create {
+                id, title: format!("w{id}"), icon: Icon::File, size: (w, h), min: (100, 100), resizable: parent.is_none(), parent,
+                surface: new_surface(w, h),
+            });
+            self.d.apply(&mut self.bus, &DAY);
+            self.settle();
+            id
+        }
+        fn settle(&mut self) {
+            self.d.jump();
+            self.d.render(&mut self.text, &DAY);
+        }
+        fn key(&mut self, key: Key, mods: Modifiers) {
+            let text = if let Key::Char(c) = key { Some(c) } else { None };
+            for ev in [Event::KeyDown { key, mods, text }, Event::KeyUp { key, mods }] {
+                self.d.handle(&ev, &mut self.bus, &mut self.text, &DAY);
+            }
+        }
+        fn click(&mut self, p: Point) {
+            for ev in [Event::PointerMove { x: p.x, y: p.y }, Event::PointerDown { x: p.x, y: p.y, button: MouseButton::Left },
+                       Event::PointerUp { x: p.x, y: p.y, button: MouseButton::Left }] {
+                self.d.handle(&ev, &mut self.bus, &mut self.text, &DAY);
+            }
+        }
+        fn click_cell(&mut self, c: Cell) {
+            self.settle();
+            let p = self.d.cells.iter().find(|x| x.0 == c).unwrap().1.center();
+            self.click(p);
+        }
+        fn no_overlap(&self) {
+            let v: Vec<&WmWindow> = self.d.placed().collect();
+            for (i, a) in v.iter().enumerate() {
+                for b in &v[i + 1..] { assert!(!a.rect.intersects(&b.rect), "{:?} {:?}", a.rect, b.rect); }
+            }
+        }
+    }
+
+    fn entry(id: u32) -> Entry { Entry { id, label: format!("e{id}"), hint: String::new(), icon: Icon::File } }
+
+    #[test]
+    fn prompt_reports_the_id_that_is_shown() {
+        // Every row, by key and by mouse: what is on the screen is what opens.
+        for n in 0..8usize {
+            let mut t = Rig::new();
+            t.key(Key::Meta, Modifiers::NONE);
+            t.d.set_entries((100..108).map(entry).collect());
+            t.d.actions.clear();
+            for _ in 0..n { t.key(Key::Down, Modifiers::NONE); }
+            t.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(t.d.actions, [ShellAction::Open(100 + n as u32)]);
+
+            t.d.open_prompt(None);
+            t.d.set_entries((100..108).map(entry).collect());
+            t.d.actions.clear();
+            let rows = t.d.prompt_rows();
+            t.click(Point::new(rows.x + 50, rows.y + n as i32 * ROW_H + 5));
+            assert_eq!(t.d.actions, [ShellAction::Open(100 + n as u32)]);
+            assert!(!t.d.prompt_open());
+        }
+    }
+
+    #[test]
+    fn cells_do_what_their_hint_says() {
+        let mut t = Rig::new();
+        t.d.set_status(ShellStatus { clock: "12:00".into() });
+        let w = t.open(600, 400, None);
+        t.click_cell(Cell::Clock);
+        assert_eq!(t.d.actions, [ShellAction::Clock]);
+        t.click_cell(Cell::Scale);
+        assert!(t.d.overview());
+        t.click_cell(Cell::Place);
+        t.settle();
+        assert!(!t.d.overview());
+        assert!(t.d.view_shows(t.d.window(w).unwrap().rect));
+        t.click_cell(Cell::Open);
+        assert!(t.d.prompt_open());
+    }
+
+    #[test]
+    fn windows_never_overlap() {
+        let mut t = Rig::new();
+        let mut ids = Vec::new();
+        for (w, h) in [(700, 500), (300, 300), (900, 600), (500, 400), (640, 480)] {
+            t.d.next_place = Some(Place::At(Point::new(10, 10)));
+            ids.push(t.open(w, h, None));
+            t.no_overlap();
+        }
+        for _ in 0..2 {
+            for &id in &ids {
+                t.d.toggle_fill(id, &mut t.bus);
+                t.no_overlap();
+            }
+            for d in [Direction::Left, Direction::Up, Direction::Right, Direction::Down] {
+                t.d.move_focused(d);
+                t.no_overlap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_filled_window_covers_the_screen() {
+        let mut t = Rig::new();
+        let w = t.open(600, 400, None);
+        t.d.toggle_fill(w, &mut t.bus);
+        t.settle();
+        let r = t.d.window(w).unwrap().rect;
+        assert_eq!((r.w, r.h), (t.d.width, t.d.height - FILL_BAR));
+        assert!(t.d.view_shows(r));
+        t.d.toggle_fill(w, &mut t.bus);
+        let r = t.d.window(w).unwrap().rect;
+        assert_eq!((r.w, r.h), (600, 400));
+    }
+
+    #[test]
+    fn marker_leads_to_its_window() {
+        let mut t = Rig::new();
+        let a = t.open(1100, 500, None);
+        let b = t.open(1100, 500, None);
+        assert_eq!(t.d.markers.len(), 1);
+        let m = t.d.markers[0].clone();
+        assert_eq!((m.id, m.dir), (a, Direction::Left));
+        t.click(m.rect.center());
+        assert_eq!(t.d.focused(), Some(a));
+        t.settle();
+        assert_eq!((t.d.markers[0].id, t.d.markers[0].dir), (b, Direction::Right));
+        assert!(t.d.view_shows(t.d.window(a).unwrap().rect));
+    }
+
+    #[test]
+    fn dialog_lies_on_its_window_and_returns_the_focus() {
+        let mut t = Rig::new();
+        let a = t.open(700, 500, None);
+        let dlg = t.open(400, 190, Some(a));
+        assert!(t.d.window(a).unwrap().rect.intersects(&t.d.window(dlg).unwrap().rect));
+        t.d.activate(a, &mut t.bus);
+        assert_eq!(t.d.focused(), Some(dlg));
+        t.d.destroy(dlg, &mut t.bus);
+        assert_eq!(t.d.focused(), Some(a));
+    }
+
+    #[test]
+    fn nothing_passes_the_gate() {
+        let mut t = Rig::new();
+        let w = t.open(700, 500, None);
+        t.d.activate(w, &mut t.bus);
+        t.bus.to_client.clear();
+        t.d.open_gate("Log in", ["anna", "boris"].map(String::from).into(), &["Console", "Power off"], &mut t.bus);
+        t.bus.to_client.clear();
+        t.settle();
+
+        // Keys of the desk and clicks on the window do nothing behind it.
+        for k in [Key::Char('q'), Key::Char(' '), Key::Char('t'), Key::Tab, Key::Meta] { t.key(k, Modifiers::AET); }
+        t.key(Key::F(4), Modifiers { alt: true, ..Modifiers::NONE });
+        t.click(Point::new(300, 200));
+        assert!(t.bus.to_client.is_empty() && t.d.actions.is_empty() && t.d.prompt.is_none() && t.d.gate_open());
+
+        t.key(Key::Down, Modifiers::NONE);
+        for c in "pw x".chars() { t.key(Key::Char(c), Modifiers::NONE); }
+        t.key(Key::Backspace, Modifiers::NONE);
+        t.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(core::mem::take(&mut t.d.actions), [ShellAction::Login]);
+        assert_eq!(t.d.gate_answer(), ("boris".into(), "pw ".into()));
+        assert_eq!(t.d.gate_answer().1, "");
+
+        let (users, _, buttons) = t.d.gate_parts();
+        t.click(Point::new(users.x + 30, users.y + 5));
+        assert_eq!(t.d.gate_answer().0, "anna");
+        t.click(buttons[1].center());
+        t.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(core::mem::take(&mut t.d.actions), [ShellAction::Button(1), ShellAction::Button(1)]);
+
+        t.d.close_gate();
+        t.key(Key::Char('a'), Modifiers::NONE);
+        assert!(!t.bus.to_client.is_empty());
+    }
+
+    #[test]
+    fn keys_walk_the_desk() {
+        let aet = Modifiers::AET;
+        let mut t = Rig::new();
+        let a = t.open(700, 500, None);
+        let b = t.open(700, 500, None);
+        t.key(Key::Left, aet);
+        assert_eq!(t.d.focused(), Some(a));
+        t.key(Key::Right, aet);
+        assert_eq!(t.d.focused(), Some(b));
+        t.key(Key::Tab, aet);
+        assert_eq!(t.d.focused(), Some(a));
+        t.key(Key::Char(' '), aet);
+        t.settle();
+        let scr = t.d.screen();
+        assert!(t.d.windows.iter().all(|w| scr.contains_rect(&t.d.window_screen_rect(w))));
+        t.key(Key::Right, Modifiers::NONE);
+        t.key(Key::Enter, Modifiers::NONE);
+        assert!(!t.d.overview());
+        assert_eq!(t.d.focused(), Some(b));
+        t.d.actions.clear();
+        t.key(Key::Char('T'), aet);
+        assert_eq!(t.d.actions, [ShellAction::Key('t')]);
+    }
+
+    #[test]
+    fn zoom_keeps_the_point_under_the_pointer() {
+        let mut t = Rig::new();
+        t.open(700, 500, None);
+        t.open(700, 500, None);
+        let before = t.d.to_desk(200, 650);
+        t.d.zoom_at(200, 650, 1.25);
+        for i in 1..6 {
+            t.d.tick(i * 16);
+            let p = t.d.to_desk(200, 650);
+            assert!((p.0 - before.0).abs() < 1.0 && (p.1 - before.1).abs() < 1.0, "{before:?} {p:?}");
         }
     }
 }

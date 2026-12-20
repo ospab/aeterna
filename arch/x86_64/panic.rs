@@ -65,6 +65,9 @@ fn panic(info: &PanicInfo) -> ! {
         }
     }
 
+    // The other CPUs stop, so their output does not mix with the report.
+    crate::arch::x86_64::smp::stop_other_cpus();
+
     // === Serial output (always works, even without framebuffer) ===
     serial::write_str("\r\n\r\n========================================\r\n");
     serial::write_str(" KERNEL PANIC - AETERNA\r\n");
@@ -84,6 +87,9 @@ fn panic(info: &PanicInfo) -> ! {
     let exception = unsafe { LAST_EXCEPTION };
     let location = info.location().map(|l| (l.file(), l.line(), l.column()));
     render_panic_screen(location, &info.message(), exception.as_ref(), false);
+
+    // Best effort: the report to netconsole (after the screen, so a hang here costs nothing).
+    crate::net::netconsole::flush_panic();
 
     // Safe halt loop — low power, never returns
     loop {
@@ -195,8 +201,18 @@ pub fn render_panic_screen(
 
 /// One-line on-screen notice when a ring-3 process is killed for a CPU fault.
 /// Intended to be called from the exception handler next to its serial log.
+static QUIET_PROCESS_FAULTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// While on, ring-3 faults are logged on serial only (the boot self-test crashes a child on
+/// purpose).
+pub fn set_quiet_process_faults(on: bool) {
+    QUIET_PROCESS_FAULTS.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn report_process_fault(pid: u64, exception: &str, addr: u64) {
-    if !framebuffer::is_initialized() { return; }
+    if !framebuffer::is_initialized() || QUIET_PROCESS_FAULTS.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let (x, _) = framebuffer::cursor_pos();
     if x != 0 {
         framebuffer::draw_char('\n', COLOR_WHITE, COLOR_BG);

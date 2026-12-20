@@ -1,0 +1,91 @@
+--- a/Modules/posixmodule.c
++++ b/Modules/posixmodule.c
+@@ -157,7 +157,11 @@
+ #endif
+ 
+ #ifdef HAVE_POSIX_SPAWN
+-#  include <spawn.h>              // posix_spawn()
++#  ifdef __ospab__
++#    include <oos/spawn.h>        // native posix_spawn() and close-from
++#  else
++#    include <spawn.h>            // posix_spawn()
++#  endif
+ #endif
+ 
+ #ifdef HAVE_UTIME_H
+--- a/Lib/subprocess.py
++++ b/Lib/subprocess.py
+@@ -75,7 +75,13 @@
+     _mswindows = True
+ 
+ # some platforms do not support subprocesses
+-_can_fork_exec = sys.platform not in {"emscripten", "wasi", "ios", "tvos", "watchos"}
++_aeterna = sys.platform == "aeterna"
++_can_fork_exec = not _aeterna and sys.platform not in {
++    "emscripten", "wasi", "ios", "tvos", "watchos"
++}
++_aeterna_spawn = _aeterna and all(hasattr(os, name) for name in (
++    "posix_spawn", "POSIX_SPAWN_CLOSEFROM", "waitpid", "waitstatus_to_exitcode"
++))
+ 
+ if _mswindows:
+     import _winapi
+@@ -104,6 +110,7 @@
+ else:
+     if _can_fork_exec:
+         from _posixsubprocess import fork_exec as _fork_exec
++    if _can_fork_exec or _aeterna_spawn:
+         # used in methods that are called by __del__
+         class _del_safe:
+             waitpid = os.waitpid
+@@ -719,6 +726,9 @@
+     if ((_env := os.environ.get('_PYTHON_SUBPROCESS_USE_POSIX_SPAWN')) in ('0', '1')):
+         return bool(int(_env))
+ 
++    if _aeterna:
++        return _aeterna_spawn
++
+     if sys.platform in ('darwin', 'sunos5'):
+         # posix_spawn() is a syscall on both macOS and Solaris,
+         # and properly reports errors
+@@ -824,11 +834,20 @@
+                  encoding=None, errors=None, text=None, umask=-1, pipesize=-1,
+                  process_group=None):
+         """Create new Popen instance."""
+-        if not _can_fork_exec:
++        if not (_can_fork_exec or (_aeterna_spawn and _USE_POSIX_SPAWN)):
+             raise OSError(
+                 errno.ENOTSUP, f"{sys.platform} does not support processes."
+             )
+ 
++        if _aeterna and (
++            preexec_fn is not None or not close_fds or pass_fds or cwd is not None
++            or shell or not restore_signals or start_new_session
++            or process_group not in (None, -1) or user is not None
++            or group is not None or extra_groups is not None or umask != -1
++            or pipesize not in (None, -1) or os.getcwd() != "/"
++        ):
++            raise OSError(errno.ENOTSUP, "unsupported subprocess options on AETERNA")
++
+         _cleanup()
+         # Held while anything is calling waitpid before returncode has been
+         # updated to prevent clobbering returncode if wait() or poll() are
+@@ -1857,6 +1876,18 @@
+ 
+             sys.audit("subprocess.Popen", executable, args, cwd, env)
+ 
++            if _aeterna:
++                ends = (p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite)
++                if not os.path.isabs(executable) or any(0 <= fd <= 2 for fd in ends):
++                    raise OSError(errno.ENOTSUP, "AETERNA spawn needs an absolute executable and unambiguous descriptors")
++                # Native children start with no inherited signal state.
++                self._posix_spawn(args, executable, env, False, close_fds,
++                                  p2cread, p2cwrite,
++                                  c2pread, c2pwrite,
++                                  errread, errwrite)
++                return
++
++
+             if (_USE_POSIX_SPAWN
+                     and os.path.dirname(executable)
+                     and preexec_fn is None

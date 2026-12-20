@@ -39,8 +39,11 @@ mod alongside;
 mod cyr;
 mod lang;
 mod opts;
+mod pkgset;
+mod preflight;
 mod provision;
 use lang::tr;
+use preflight::DiskState;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -48,6 +51,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ospab_os::arch::x86_64::framebuffer;
 use ospab_os::arch::x86_64::keyboard;
 use ospab_os::arch::x86_64::serial;
+use pkgset::CatalogError;
 
 // ── Palette (0x00RRGGBB — the framebuffer converts to its native order) ─────
 const BG: u32       = 0x000B1018; // screen background
@@ -478,11 +482,192 @@ fn get_bios_binary() -> &'static [u8] {
     &[]
 }
 
-/// Packages on the medium: boot modules whose path is /packages/<name>.tmt (scripts/mkiso.sh
-/// copies apps/dist/*.tmt there and lists them as modules in ospab.cfg).
-fn get_packages() -> Vec<Pkg> {
+/// The packages installed in the Live system and any boot-medium failures.
+pub struct LivePackages {
+    pub installed: usize,
+    /// Individual failures, including a rejected archive if the reason was not memory.
+    pub failed: usize,
+    /// The archive could not load without taking memory needed by the Live system.
+    pub archive_low_memory: bool,
+}
+
+/// Live system: install the packages on the boot medium into the RAM file system, the way
+/// `tomato install <file.tmt>` does, so they work without installing to disk. Packages that
+/// are already installed are left alone.
+pub fn install_bundled_live() -> LivePackages {
+    use ospab_os::plum::io;
+    let (pkgs, archive_error) = get_packages();
+    let mut report = LivePackages {
+        installed: 0,
+        failed: usize::from(matches!(archive_error, Some(CatalogError::Invalid(_)))),
+        archive_low_memory: matches!(archive_error, Some(CatalogError::Memory(_))),
+    };
+    if pkgs.is_empty() {
+        return report;
+    }
+    // tomato prints progress; keep it off the boot screen.
+    let depth = io::depth();
+    io::push(io::Sink::Null, io::ErrSink::Null, io::Stdin::Console);
+    for p in &pkgs {
+        let name = match ospab_os::userspace::tomato::tmt_parse_header(p.data) {
+            Some(h) => h.name,
+            None => { report.failed += 1; continue; }
+        };
+        if ospab_os::fs::exists(&format!("/var/lib/tomato/local/{}", name)) {
+            continue;
+        }
+        if ospab_os::userspace::tomato::install_package_bytes(p.data, &format!("/packages/{}", p.file)) {
+            report.installed += 1;
+        } else {
+            slog("[PKG] could not install "); slog(&p.file); slog("\r\n");
+            report.failed += 1;
+        }
+    }
+    io::truncate(depth);
+    report
+}
+
+fn archived_tmt(data: &[u8]) -> Option<(String, String)> {
+    use ospab_os::userspace::tomato::{tmt_parse_header, tmt_verify, TMT_HEADER_SIZE, TMT_VERSION};
+    let hdr = tmt_parse_header(data)?;
+    let meta_end = TMT_HEADER_SIZE.checked_add(hdr.meta_len as usize)?;
+    let end = meta_end.checked_add(hdr.payload_len as usize)?;
+    if hdr.version != TMT_VERSION || end != data.len()
+        || hdr.name.is_empty() || hdr.name.starts_with('.')
+        || !hdr.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || hdr.pkg_version.chars().any(|c| matches!(c, '/' | '\\') || c.is_control())
+        || !pkgset::tmt_payload_valid(&data[meta_end..end])
+        || !tmt_verify(data)
+    {
+        return None;
+    }
+    Some((hdr.name, hdr.pkg_version))
+}
+
+/// One contiguous, zeroed PMM allocation; it never consumes the kernel heap.
+struct CatalogFrames {
+    phys: u64,
+    count: u64,
+    len: usize,
+}
+
+impl CatalogFrames {
+    fn new(len: usize) -> Result<Self, CatalogError> {
+        use ospab_os::mm::physical;
+        let count = (len as u64).div_ceil(physical::FRAME_SIZE);
+        // The extracted package files and the normal kernel/userspace still
+        // need memory. The limit follows the available physical memory.
+        if count == 0 {
+            return Err("invalid expanded archive size".into());
+        }
+        if count > physical::frames_free() / 2 {
+            return Err(CatalogError::Memory("expanded package archive would use too much physical memory"));
+        }
+        let phys = physical::alloc_frames(count)
+            .ok_or(CatalogError::Memory("no contiguous memory for expanded package archive"))?;
+        Ok(Self { phys, count, len })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        let addr = ospab_os::mm::r#virtual::phys_to_virt(self.phys);
+        // SAFETY: this owner keeps the zeroed contiguous frames allocated,
+        // the HHDM maps them, and no writer can borrow them while this slice lives.
+        unsafe { core::slice::from_raw_parts(addr as *const u8, self.len) }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        let addr = ospab_os::mm::r#virtual::phys_to_virt(self.phys);
+        // SAFETY: these are owned, zeroed, mapped frames; &mut self is exclusive.
+        unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, self.len) }
+    }
+}
+
+impl Drop for CatalogFrames {
+    fn drop(&mut self) {
+        ospab_os::mm::physical::free_frames(self.phys, self.count);
+    }
+}
+
+struct CachedPkg {
+    file: String,
+    range: core::ops::Range<usize>,
+}
+
+struct CachedCatalog {
+    frames: CatalogFrames,
+    members: Vec<CachedPkg>,
+}
+
+// Both Live startup and the installer see the same boot modules. Cache one
+// validated decode (or its error) so the second reader never inflates it again.
+static COMPRESSED_CATALOG: spin::Once<Result<CachedCatalog, CatalogError>> = spin::Once::new();
+
+fn archive_members<'a>(
+    bytes: &'a [u8], legacy_names: &[String],
+) -> Result<Vec<pkgset::Member<'a>>, CatalogError> {
+    use ospab_os::userspace::tomato::TMT_HEADER_SIZE;
+    let members = pkgset::parse(bytes, TMT_HEADER_SIZE, archived_tmt)?;
+    if members.iter().any(|m| legacy_names.contains(&m.name)) {
+        return Err("name also present in a legacy module".into());
+    }
+    Ok(members)
+}
+
+fn decompress_catalog(
+    payload: &[u8], len: usize, legacy_names: &[String],
+) -> Result<CachedCatalog, CatalogError> {
+    let mut frames = CatalogFrames::new(len)?;
+    slog("[INSTALLER] inflating package archive to "); slog_dec(len as u64); slog(" bytes\r\n");
+    pkgset::inflate_zlib(payload, frames.bytes_mut())?;
+    let bytes = frames.bytes();
+    let entries = archive_members(bytes, legacy_names)?;
+    let mut members = Vec::new();
+    members.try_reserve_exact(entries.len()).map_err(|_| CatalogError::Memory("not enough memory for catalog"))?;
+    for entry in entries {
+        let offset = (entry.data.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)
+            .ok_or("invalid package archive member offset")?;
+        let end = offset.checked_add(entry.data.len()).filter(|&end| end <= bytes.len())
+            .ok_or("invalid package archive member offset")?;
+        members.push(CachedPkg {
+            file: format!("{}-{}.tmt", entry.name, entry.version),
+            range: offset..end,
+        });
+    }
+    Ok(CachedCatalog { frames, members })
+}
+
+fn append_archive(
+    packages: &mut Vec<Pkg>, bytes: &'static [u8], legacy_names: &[String],
+) -> Result<usize, CatalogError> {
+    if let Some((len, payload)) = pkgset::compressed(bytes)? {
+        let cached = COMPRESSED_CATALOG.call_once(|| decompress_catalog(payload, len, legacy_names));
+        let cached = cached.as_ref().map_err(|&err| err)?;
+        packages.try_reserve(cached.members.len()).map_err(|_| CatalogError::Memory("not enough memory for catalog"))?;
+        let bytes = cached.frames.bytes();
+        for member in &cached.members {
+            packages.push(Pkg { file: member.file.clone(), data: &bytes[member.range.clone()] });
+        }
+        return Ok(cached.members.len());
+    }
+
+    let members = archive_members(bytes, legacy_names)?;
+    let count = members.len();
+    packages.try_reserve(count).map_err(|_| CatalogError::Memory("not enough memory for catalog"))?;
+    for entry in members {
+        packages.push(Pkg { file: format!("{}-{}.tmt", entry.name, entry.version), data: entry.data });
+    }
+    Ok(count)
+}
+
+/// Accept the catalog boot module as well as legacy individual .tmt modules.
+/// A malformed catalog contributes no packages. Legacy media still work.
+fn get_packages() -> (Vec<Pkg>, Option<CatalogError>) {
     use ospab_os::arch::x86_64::boot;
+    use ospab_os::userspace::tomato::tmt_parse_header;
     let mut v: Vec<Pkg> = Vec::new();
+    let mut legacy_names = Vec::new();
+    let mut archive = None;
+    let mut archive_error = None;
     if let Some(mut mods) = boot::modules() {
         while let Some(m) = mods.next() {
             let path = unsafe {
@@ -492,20 +677,44 @@ fn get_packages() -> Vec<Pkg> {
                 core::str::from_utf8_unchecked(core::slice::from_raw_parts(m.path as *const u8, len))
             };
             slog("[INSTALLER] module: "); slog(path); slog(" "); slog_dec(m.size as u64); slog("\r\n");
-            if !path.ends_with(".tmt") { continue; }
+            if path.eq_ignore_ascii_case("/packages/pkgset.tpa") {
+                if archive.is_some() || archive_error.is_some() {
+                    archive_error = Some("multiple package archives");
+                } else if m.address.is_null() || m.size > isize::MAX as u64 {
+                    archive_error = Some("invalid package archive module");
+                } else {
+                    archive = Some(unsafe { core::slice::from_raw_parts(m.address, m.size as usize) });
+                }
+                continue;
+            }
+            if !path.ends_with(".tmt") || m.address.is_null() || m.size > isize::MAX as u64 { continue; }
             let data = unsafe { core::slice::from_raw_parts(m.address, m.size as usize) };
-            let hdr = match ospab_os::userspace::tomato::tmt_parse_header(data) {
+            let hdr = match tmt_parse_header(data) {
                 Some(h) => h,
                 None => { slog("[INSTALLER] not a .tmt package: "); slog(path); slog("\r\n"); continue; }
             };
             // The medium stores them as p1.tmt, p2.tmt (8.3 names); the header has the real name.
             let file = format!("{}-{}.tmt", hdr.name, hdr.pkg_version);
-            let file = file.as_str();
-            slog("[INSTALLER] package on the medium: "); slog(file); slog("\r\n");
-            v.push(Pkg { file: String::from(file), data });
+            slog("[INSTALLER] package on the medium: "); slog(&file); slog("\r\n");
+            legacy_names.push(hdr.name);
+            v.push(Pkg { file, data });
         }
     }
-    v
+    let result = match (archive_error, archive) {
+        (Some(error), _) => Err(error.into()),
+        (None, Some(bytes)) => append_archive(&mut v, bytes, &legacy_names),
+        (None, None) => return (v, None),
+    };
+    match result {
+        Ok(count) => {
+            slog("[INSTALLER] package archive: "); slog_dec(count as u64); slog(" packages\r\n");
+            (v, None)
+        }
+        Err(error) => {
+            slog("[INSTALLER] package archive rejected: "); slog(error.detail()); slog("\r\n");
+            (v, Some(error))
+        }
+    }
 }
 
 fn get_kernel_binary() -> (&'static [u8], usize) {
@@ -593,6 +802,7 @@ impl Field {
 struct Config {
     alongside: bool,
     upgrade:   bool,
+    custom:    bool,
     disk:     Option<usize>,
     esp_mb:   u64,
     host:     [u8; 32],
@@ -633,7 +843,7 @@ struct Images { efi: &'static [u8], kernel: &'static [u8], bios: &'static [u8], 
 enum Nav { Next, Back, Quit }
 
 #[derive(Clone, Copy)]
-enum Page { Welcome, Disk, Opt(usize), Confirm, Alongside, Upgrade }
+enum Page { Welcome, Disk, Opt(usize), Confirm, Alongside, Upgrade, Custom }
 
 // ════════════════════════════════════════════════════════════════════════════
 // Main entry point
@@ -648,7 +858,8 @@ pub fn run() {
     let (efi, _) = get_loader_binary();
     let (kernel, _) = get_kernel_binary();
     let bios = get_bios_binary();
-    let img = Images { efi, kernel, bios, pkgs: get_packages() };
+    let (pkgs, _) = get_packages();
+    let img = Images { efi, kernel, bios, pkgs };
 
     let mut cfg = opts::default_config();
     cfg.pkgs = alloc::vec![false; img.pkgs.len()];
@@ -662,10 +873,13 @@ pub fn run() {
             Page::Alongside => alongside::run(&disks[cfg.disk.unwrap_or(0)], &cfg, &img),
             Page::Confirm => page_confirm(&disks, &cfg, &img),
             Page::Upgrade => alongside::upgrade::run(&disks, &img),
+            Page::Custom => alongside::custom::run(&disks[cfg.disk.unwrap_or(0)], &cfg, &img),
         };
         page = match (page, nav) {
             (_, Nav::Quit) => { cancelled(); return; }
             (Page::Welcome, Nav::Next) => if cfg.upgrade { Page::Upgrade } else { Page::Disk },
+            (Page::Custom, Nav::Back) => Page::Opt(opts::last_page(&cfg, &img)),
+            (Page::Custom, Nav::Next) => { leave(); return; }
             (Page::Welcome, Nav::Back) => { cancelled(); return; }
             (Page::Upgrade, Nav::Back) => Page::Welcome,
             (Page::Upgrade, Nav::Next) => { leave(); return; }
@@ -673,7 +887,7 @@ pub fn run() {
             (Page::Disk, Nav::Back)    => Page::Welcome,
             (Page::Opt(n), Nav::Next)  => match opts::next_page(n, &cfg, &img) {
                 Some(p) => Page::Opt(p),
-                None => if cfg.alongside { Page::Alongside } else { Page::Confirm },
+                None => if cfg.custom { Page::Custom } else if cfg.alongside { Page::Alongside } else { Page::Confirm },
             },
             (Page::Opt(n), Nav::Back)  => match opts::prev_page(n, &cfg, &img) {
                 Some(p) => Page::Opt(p),
@@ -720,29 +934,30 @@ fn page_welcome(disks: &[VDisk], img: &Images, cfg: &mut Config) -> Nav {
     chrome(0, tr("Welcome to AETERNA"), FG_TITLE, tr("This wizard installs ospab.os onto a disk in this computer."), keys);
 
     t(2, R_BODY, tr("How do you want to install?"), FG);
-    let modes: [(&str, &str); 3] = [
+    let modes: [(&str, &str); 4] = [
         ("Erase entire disk and install", "new GPT, ESP and AETERNA partition; ALL data on the disk is lost"),
         ("Install alongside other systems", "keeps Windows/Linux: one new partition + \\EFI\\ospab on the ESP (UEFI only)"),
         ("Upgrade an existing installation", "replaces the loader, kernel and boot config only; your data is not touched"),
+        ("Custom partitioning (advanced)", "edit the GPT yourself: create, delete, choose the ESP and the AETERNA partition"),
     ];
 
-    t(2, R_BODY + 8, tr("System check"), FG_TITLE);
-    check_line(R_BODY + 9, !img.kernel.is_empty(), tr("Kernel image"),
+    t(2, R_BODY + 10, tr("System check"), FG_TITLE);
+    check_line(R_BODY + 11,!img.kernel.is_empty(), tr("Kernel image"),
         &if img.kernel.is_empty() { String::from(tr("not found \u{2014} boot the live ISO")) } else { fmt_bytes(img.kernel.len() as u64) });
-    check_line(R_BODY + 10, !img.efi.is_empty(), tr("ospab UEFI loader"),
+    check_line(R_BODY + 12, !img.efi.is_empty(), tr("ospab UEFI loader"),
         &if img.efi.is_empty() { String::from(tr("not found \u{2014} boot the live ISO")) } else { fmt_bytes(img.efi.len() as u64) });
-    check_line(R_BODY + 11, usable > 0, tr("Storage devices"),
+    check_line(R_BODY + 13, usable > 0, tr("Storage devices"),
         &if disks.is_empty() { String::from(tr("no disks detected")) }
          else if usable == 0 { String::from(tr("all disks are smaller than 100 MiB")) }
          else { format!("{} {}", disks.len(), tr("found")) });
-    check_line(R_BODY + 12, !img.bios.is_empty(), tr("ospab BIOS loader"),
+    check_line(R_BODY + 14, !img.bios.is_empty(), tr("ospab BIOS loader"),
         &if img.bios.is_empty() { String::from(tr("not found \u{2014} the disk will boot on UEFI only")) }
          else { fmt_bytes(img.bios.len() as u64) });
-    t(2, R_BODY + 13, &format!("{}: {}", tr("Packages on the medium"), img.pkgs.len()), FG_DIM);
+    t(2, R_BODY + 15, &format!("{}: {}", tr("Packages on the medium"), img.pkgs.len()), FG_DIM);
 
     // Alongside mode needs UEFI: on BIOS it would replace the MBR boot code of another system.
     let bios_boot = ospab_os::arch::x86_64::boot::is_bios();
-    let fr = R_BODY + 15;
+    let fr = R_BODY + 17;
     let draw_foot = |along: bool| {
         for r in fr..fr + 5 { clear_panel_row(r); }
         if ready && along && bios_boot {
@@ -761,10 +976,11 @@ fn page_welcome(disks: &[VDisk], img: &Images, cfg: &mut Config) -> Nav {
         Pen::at(3, fr + 2).on(ERR_BG).put(tr("ospab.os live ISO with a disk of at least 100 MiB attached."), FG);
     }
 
-    let mut mode = if cfg.upgrade { 2 } else if cfg.alongside { 1 } else { 0 };
+    let mut mode = if cfg.custom { 3 } else if cfg.upgrade { 2 } else if cfg.alongside { 1 } else { 0 };
     loop {
         cfg.alongside = mode == 1;
         cfg.upgrade = mode == 2;
+        cfg.custom = mode == 3;
         if ready { draw_foot(cfg.alongside); }
         for (i, (name, desc)) in modes.iter().enumerate() {
             let selb = i == mode;
@@ -776,8 +992,9 @@ fn page_welcome(disks: &[VDisk], img: &Images, cfg: &mut Config) -> Nav {
             Pen::at(4, r + 1).put(&truncate(tr(desc), (width() as usize).saturating_sub(6)), FG_DIM);
         }
         match key() {
-            keyboard::KEY_UP => mode = (mode + 2) % 3,
-            keyboard::KEY_DOWN | '\t' => mode = (mode + 1) % 3,
+            keyboard::KEY_UP => mode = (mode + 3) % 4,
+            keyboard::KEY_DOWN | '\t' => mode = (mode + 1) % 4,
+            '4' => mode = 3,
             '1' => mode = 0,
             '2' => mode = 1,
             '3' => mode = 2,
@@ -802,7 +1019,8 @@ fn page_disk(disks: &[VDisk], cfg: &mut Config) -> Nav {
     let mut sel = cfg.disk.unwrap_or(0).min(disks.len().saturating_sub(1));
     let mut msg: Option<String> = None;
     chrome(1, tr("Choose the target disk"), FG_TITLE,
-           tr(if cfg.alongside { "Existing systems are kept; only free space on this disk is used." }
+           tr(if cfg.custom { "You edit the partition table of this disk on the next pages." }
+           else if cfg.alongside { "Existing systems are kept; only free space on this disk is used." }
            else { "The whole disk is used. Everything on it will be erased." }),
            &[("\u{2191}\u{2193}", "Select"), ("Enter", "Use this disk"), ("Esc", "Back"), ("Q", "Quit")]);
     Pen::at(2, R_BODY).put(tr("DEVICE"), FG_DIM).pad(18).put(tr("SIZE"), FG_DIM).pad(30).put("BUS", FG_DIM).pad(38).put(tr("MODEL"), FG_DIM);
@@ -996,7 +1214,19 @@ const ALONG_LABELS: [&str; 7] = [
     "Adding the AETERNA GPT entry",
     "Verifying (read-back)",
 ];
-fn labels() -> &'static [&'static str; 7] { if is_alongside() { &ALONG_LABELS } else { &STEP_LABELS } }
+static CUSTOM_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+fn set_custom(on: bool) { CUSTOM_MODE.store(on, Ordering::Relaxed); }
+fn is_custom() -> bool { CUSTOM_MODE.load(Ordering::Relaxed) }
+const CUSTOM_LABELS: [&str; 7] = [
+    "Re-checking the partition table",
+    "Formatting the ESP (FAT32)",
+    "Copying loader, config and kernel",
+    "Preparing the AETERNA partition",
+    "Installing the BIOS loader",
+    "Writing the partition table",
+    "Verifying (read-back)",
+];
+fn labels() -> &'static [&'static str; 7] { if is_custom() { &CUSTOM_LABELS } else if is_alongside() { &ALONG_LABELS } else { &STEP_LABELS } }
 const STEP_LABELS: [&str; 7] = [
     "Creating partition table (GPT)",
     "Formatting EFI partition (FAT32)",
@@ -1044,19 +1274,18 @@ fn step_end(i: usize, st: St, detail: &str) {
 }
 
 /// Red failure box + wait; the caller returns to the shell afterwards.
-fn install_failed(i: usize, why: &str) {
+fn install_failed(i: usize, why: &str, disk_state: DiskState) {
     step_end(i, St::Fail, why);
+    slog("[INSTALLER] "); slog(why); slog("\r\n");
+    slog("[INSTALLER] "); slog(disk_state.notice()); slog("\r\n");
     footer(&[("Enter", "Return to shell")], "");
+    clear_panel_row(R_SUB);
+    t(2, R_SUB, "Stopped after an error.", FG_WARN);
     let r = R_CHECKS;
     draw_box(r, 6, FG_ERR, ERR_BG, "Installation failed");
     Pen::at(3, r + 1).on(ERR_BG).put(&format!("{} {} {} {}: ", tr("Step"), i + 1, tr("of"), labels().len()), FG_DIM).put(why, FG_ERR);
-    if is_alongside() {
-        Pen::at(3, r + 2).on(ERR_BG).put("Existing partitions were not modified. Files may remain in \\EFI\\ospab.", FG);
-        Pen::at(3, r + 3).on(ERR_BG).put("Remove that folder from Windows/Linux before trying again.", FG);
-    } else {
-        Pen::at(3, r + 2).on(ERR_BG).put("The disk was only partly written and will not boot.", FG);
-        Pen::at(3, r + 3).on(ERR_BG).put("Check the disk / VM settings and run `install` again.", FG);
-    }
+    Pen::at(3, r + 2).on(ERR_BG).put(disk_state.notice(), FG);
+    Pen::at(3, r + 3).on(ERR_BG).put("Review the failure before trying again.", FG);
     Pen::at(3, r + 4).on(ERR_BG).put("Details were logged to the serial console (COM1).", FG_DIM);
     drain_keys();
     loop { if key() == '\n' { break; } }
@@ -1142,26 +1371,20 @@ fn do_install(disk: VDisk, cfg: &Config, img: &Images) {
     let efi_w = ((efi_size + 511) / 512) as u64 + 2 * efi_nc as u64;
     let ker_w = ((kernel_size + 511) / 512) as u64 + 2 * ker_nc as u64;
     let conf_content = build_cfg(false, &Globals::from_config(cfg), false, "");
-    // The live session must not write its own changes into the disk we are installing to.
-    ospab_os::fs::disk_sync::set_read_only(true);
     // First contents of the persistent layer: account, settings, preinstalled packages.
-    slog("[INSTALLER] building the persistent layer\r\n");
     let mut tree = provision::base_tree(cfg);
-    let (pk_done, pk_bad) = provision::add_packages(cfg, img, &mut tree);
-    let mut store_img = provision::serialize(&tree);
-    let mut store_note = format!("{} files", tree.len());
-    if store_img.len() > provision::MAX_STORE_BYTES {
-        install_failed(5, "the preinstalled packages do not fit into the 8 MiB saved layer");
-        return;
-    }
-    for p in &pk_bad { slog("[INSTALLER] package problem: "); slog(p); slog("\r\n"); }
-    if !pk_done.is_empty() { store_note = format!("{}, {} package(s)", store_note, pk_done.len()); }
+    let (mut store_img, pk_done) = match provision::prepare_store(cfg, img, &mut tree, "[INSTALLER]") {
+        Ok(store) => store,
+        Err(why) => { install_failed(5, &why, DiskState::NoWrites); return; }
+    };
+    let store_note = if pk_done == 0 { format!("{} files", tree.len()) }
+        else { format!("{} files, {} package(s)", tree.len(), pk_done) };
     let store_chunks = ((store_img.len() / 512 + 63) / 64) as u64;
     let bios_ok = !img.bios.is_empty();
     let stage2: &[u8] = if bios_ok { &img.bios[0x800..] } else { &[] };
     let bios_sectors = ((stage2.len() + 511) / 512) as u64;
     if bios_sectors > BIOS_PART_END - BIOS_PART_START + 1 {
-        install_failed(0, "the BIOS loader does not fit into the BIOS boot partition");
+        install_failed(0, "the BIOS loader does not fit into the BIOS boot partition", DiskState::NoWrites);
         return;
     }
 
@@ -1179,7 +1402,7 @@ fn do_install(disk: VDisk, cfg: &Config, img: &Images) {
     draw_overall(0);
 
     macro_rules! die {
-        ($i:expr, $msg:expr) => {{ install_failed($i, $msg); return; }}
+        ($i:expr, $msg:expr) => {{ install_failed($i, $msg, DiskState::WritesAttempted); return; }}
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -1940,7 +2163,7 @@ impl Globals {
     }
 }
 
-const STD_ENTRIES: [&str; 10] = ["ospab", "desktop", "debug", "previous", "memtest", "firmware", "reboot", "poweroff", "live", "installer"];
+const STD_ENTRIES: [&str; 11] = ["ospab", "desktop", "debug", "recovery", "previous", "memtest", "firmware", "reboot", "poweroff", "live", "installer"];
 
 /// Entry sections of an old config that this installer does not generate itself.
 fn extra_sections(old: &str) -> String {
@@ -1976,6 +2199,8 @@ fn build_cfg(alongside: bool, g: &Globals, previous: bool, extra: &str) -> Strin
     entry("ospab", "ospab.os", kernel, "");
     entry("desktop", "ospab.os Desktop", kernel, "session=desktop");
     entry("debug", "ospab.os (debug)", kernel, "debug=1 selftest=ipc persist=ro");
+    // The loader also chooses it after two boots that did not reach the console.
+    entry("recovery", "ospab.os Recovery", kernel, "mode=recovery");
     if previous { entry("previous", "ospab.os (previous)", old_kernel, ""); }
     s.push_str("[entry memtest]\ntitle = Memory test\ntype = memtest\ncmdline = passes=1\n\n");
     s.push_str("[entry firmware]\ntitle = Firmware settings\ntype = firmware\n\n");

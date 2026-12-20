@@ -13,7 +13,7 @@ at run time, see below.
 ## Install and run
 
 ```
-# tomato -U drift-0.1.0.tmt
+# tomato install drift
 # drift            native interface size
 # drift -r 2       draw the interface at half the screen size (less memory, faster)
 ```
@@ -23,8 +23,8 @@ keyboard, clock"), about 32 MiB of memory at 1080p (the liboos heap grows on dem
 1 MB of disk for the package. Run it from the console, not over ssh or serial: it takes
 over the screen and the keyboard until you quit it. Ctrl+C always kills it.
 
-Commanders and settings are stored as small files (`drift-slotN.sav`, `drift.cfg`) in `/home`,
-or in `/tmp` if `/home` cannot be written.
+Commanders and settings are stored as small files (`drift-slotN.sav`, `drift.cfg`) in
+`~/.config/drift/`. Saves of older versions in `/home` are still read.
 
 ## The tutorial
 

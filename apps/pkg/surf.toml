@@ -1,0 +1,20 @@
+name = "surf"
+version = "0.4.2"
+description = "Surf: web browser for ospab.os with tabs, bookmarks, history, tracker blocking, PNG images (ru/en)"
+arch = "x86_64"
+gui = "both"
+depends = []
+rights = ["net", "read /home/surf"]
+
+[[files]]
+src = "../target/x86_64-unknown-oos/release/surf"
+dest = "/usr/bin/surf"
+
+[[files]]
+# The surf binary already runs the TUI. Keep the alternate command name.
+src = "../target/x86_64-unknown-oos/release/surf"
+dest = "/usr/bin/surf-tui"
+
+[[files]]
+src = "surf.desktop"
+dest = "/usr/share/applications/surf.desktop"

@@ -475,6 +475,14 @@ pub fn activate() -> bool {
     true
 }
 
+/// Send SVGA_CMD_UPDATE for one rectangle, clipped to the screen. Only after activate().
+pub fn flush_rect(x: u32, y: u32, w: u32, h: u32) {
+    if !FIFO_ACTIVE.load(Ordering::Relaxed) { return; }
+    let (sw, sh) = unsafe { (CURRENT_WIDTH, CURRENT_HEIGHT) };
+    if x >= sw || y >= sh || w == 0 || h == 0 { return; }
+    update_rect(x, y, w.min(sw - x), h.min(sh - y));
+}
+
 /// Flush the full screen (sends SVGA_CMD_UPDATE for entire display).
 /// Only does anything after activate() has been called.
 pub fn flush_screen() {

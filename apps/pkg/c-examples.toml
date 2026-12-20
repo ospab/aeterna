@@ -1,0 +1,46 @@
+name = "c-examples"
+version = "0.2.3"
+gui = "tui"
+description = "C programs built with the musl port: hello, cat, malloc stress, printf with floats, qsort, string and time functions, opendir listing, pipes and processes, sockets, size and times of files"
+arch = "x86_64"
+depends = []
+
+[[files]]
+src = "../c-examples/out/c-hello"
+dest = "/usr/bin/c-hello"
+
+[[files]]
+src = "../c-examples/out/c-cat"
+dest = "/usr/bin/c-cat"
+
+[[files]]
+src = "../c-examples/out/c-malloc"
+dest = "/usr/bin/c-malloc"
+
+[[files]]
+src = "../c-examples/out/c-printf"
+dest = "/usr/bin/c-printf"
+
+[[files]]
+src = "../c-examples/out/c-qsort"
+dest = "/usr/bin/c-qsort"
+
+[[files]]
+src = "../c-examples/out/c-strtime"
+dest = "/usr/bin/c-strtime"
+
+[[files]]
+src = "../c-examples/out/c-ls"
+dest = "/usr/bin/c-ls"
+
+[[files]]
+src = "../c-examples/out/c-net"
+dest = "/usr/bin/c-net"
+
+[[files]]
+src = "../c-examples/out/c-file"
+dest = "/usr/bin/c-file"
+
+[[files]]
+src = "../c-examples/out/c-pipe"
+dest = "/usr/bin/c-pipe"

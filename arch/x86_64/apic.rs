@@ -216,6 +216,7 @@ pub fn init_timer() {
     }
 
     APIC_PRESENT.store(true, Ordering::Relaxed);
+    record_bsp_id();
     serial::write_str("[APIC] One-shot timer armed on vector 48\r\n");
 
     // 6. Arm the first one-shot tick (1 ms from now) — so the scheduler gets
@@ -310,10 +311,26 @@ fn serial_dec(mut v: u64) {
 
 static PERIODIC: AtomicBool = AtomicBool::new(false);
 
-/// APIC id of the boot processor (the destination of every routed interrupt).
-pub fn id() -> u8 {
+/// APIC id of the boot processor, cached once the boot CPU's APIC is up.
+static BSP_ID: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// APIC id of the CPU executing this code.
+pub fn local_id() -> u32 {
     if !APIC_PRESENT.load(Ordering::Relaxed) && !cpuid_apic_present() { return 0; }
-    (unsafe { reg_r(REG_ID) } >> 24) as u8
+    unsafe { reg_r(REG_ID) >> 24 }
+}
+
+/// APIC id of the boot processor (the destination of every routed interrupt, whichever CPU
+/// asks).
+pub fn id() -> u8 {
+    let c = BSP_ID.load(Ordering::Relaxed);
+    if c != u32::MAX { return c as u8; }
+    local_id() as u8
+}
+
+/// Remember the boot CPU's APIC id (call on the boot CPU once the local APIC works).
+pub fn record_bsp_id() {
+    BSP_ID.store(local_id(), Ordering::Relaxed);
 }
 
 /// True once the timer runs in periodic mode (the handler must not re-arm it).
@@ -343,6 +360,97 @@ pub fn set_lint_nmi(lint: u8, flags: u16) {
     if flags & 3 == 3 { v |= 1 << 13; }
     if (flags >> 2) & 3 == 3 { v |= 1 << 15; }
     unsafe { reg_w(off, v); }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SMP: inter-processor interrupts and the local APIC of application processors
+
+const REG_TPR: usize = 0x080;
+const REG_ICR_LO: usize = 0x300;
+const REG_ICR_HI: usize = 0x310;
+const ICR_PENDING: u32 = 1 << 12;
+
+/// Wait (bounded) until the local APIC has sent the previous IPI. False on timeout.
+fn icr_wait() -> bool {
+    for _ in 0..2_000_000 {
+        // SAFETY: APIC MMIO read.
+        if unsafe { reg_r(REG_ICR_LO) } & ICR_PENDING == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Write the interrupt command register: destination APIC id and the low word
+/// (vector, delivery mode, level/trigger bits). Interrupts must be off (two writes).
+fn icr_send(dest: u32, lo: u32) {
+    icr_wait();
+    // SAFETY: APIC MMIO writes; the high word first, the low word sends.
+    unsafe {
+        reg_w(REG_ICR_HI, dest << 24);
+        reg_w(REG_ICR_LO, lo);
+    }
+}
+
+/// Send a fixed-delivery IPI with `vector` to the CPU with local APIC id `dest`.
+pub fn send_ipi(dest: u32, vector: u8) {
+    let flags = crate::core::sync::irq_save();
+    icr_send(dest, vector as u32 | (1 << 14)); // fixed, physical destination, level assert
+    crate::core::sync::irq_restore(flags);
+}
+
+/// INIT IPI (assert, then de-assert) to `dest`.
+pub fn send_init(dest: u32) {
+    let flags = crate::core::sync::irq_save();
+    icr_send(dest, 0x0000_C500); // INIT, level, assert
+    icr_wait();
+    icr_send(dest, 0x0000_8500); // INIT, level, de-assert
+    icr_wait();
+    crate::core::sync::irq_restore(flags);
+}
+
+/// Startup IPI: the CPU starts executing real-mode code at physical `page << 12`.
+pub fn send_startup(dest: u32, page: u8) {
+    let flags = crate::core::sync::irq_save();
+    icr_send(dest, 0x0000_4600 | page as u32); // STARTUP, assert
+    icr_wait();
+    crate::core::sync::irq_restore(flags);
+}
+
+/// Enable the local APIC of an application processor and start its periodic timer with the
+/// counts-per-microsecond value the boot CPU calibrated. Returns false when the boot CPU
+/// has no usable APIC timer.
+pub fn init_ap() -> bool {
+    // SAFETY: APIC MMIO accesses on the executing CPU's own local APIC.
+    unsafe {
+        reg_w(REG_SVR, 0x1FF); // software enable, spurious vector 0xFF
+        reg_w(REG_TPR, 0);
+    }
+    let cnt = APIC_CNT_PER_US.load(Ordering::Relaxed) as u64 * 1000;
+    if cnt == 0 || cnt > 0xFFFF_FFFF {
+        return false;
+    }
+    // SAFETY: as above.
+    unsafe {
+        reg_w(REG_INIT_CNT, 0);
+        reg_w(REG_DIV_CFG, DIV_BY_16);
+        reg_w(REG_LVT_TMR, APIC_TIMER_VECTOR as u32 | (1 << 17)); // periodic, unmasked
+        reg_w(REG_INIT_CNT, cnt as u32);
+    }
+    true
+}
+
+/// Apply the MADT NMI wiring of this CPU's LINT pins on an application processor.
+pub fn apply_nmi_config(acpi_cpu_id: u32) {
+    if let Some(m) = crate::acpi::madt() {
+        for i in 0..m.nmi_count {
+            let n = m.nmis[i];
+            if n.cpu != 0xFFFF_FFFF && (n.cpu == 0xFF || n.cpu == acpi_cpu_id) {
+                set_lint_nmi(n.lint, n.flags);
+            }
+        }
+    }
 }
 
 /// Mask LINT0 (the ExtINT/virtual-wire input) once the 8259 is silenced.

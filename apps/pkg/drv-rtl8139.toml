@@ -1,0 +1,14 @@
+# Driver package: the Realtek RTL8139 network driver, run in ring 3 by devmgr.
+# `tmt pack` adds /usr/lib/drivers/rtl8139/driver.conf from the [driver] table.
+name = "drv-rtl8139"
+version = "0.1.1"
+description = "Realtek RTL8139 network driver for ring 3 (installed in /usr/lib/drivers/rtl8139)"
+arch = "x86_64"
+depends = []
+
+[[files]]
+src = "../target/x86_64-unknown-oos/release/drv-rtl8139"
+dest = "/usr/lib/drivers/rtl8139/drv-rtl8139"
+
+[driver]
+match = ["pci:10ec:8139"]

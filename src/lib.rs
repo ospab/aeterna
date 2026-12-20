@@ -59,6 +59,7 @@ pub mod config;
 #[allow(dead_code)]
 pub mod update;
 pub mod esp;
+pub mod recovery;
 
 // DOOM engine (bare-metal port)
 pub mod doom;

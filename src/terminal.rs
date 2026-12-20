@@ -15,6 +15,7 @@ as console commands; a plain line like `free` is run directly.
 use core::arch::asm;
 use alloc::string::String;
 use alloc::vec::Vec;
+use ospab_os::plum::account;
 use ospab_os::plum::io::console as framebuffer;
 use ospab_os::arch::x86_64::keyboard;
 use ospab_os::klog;
@@ -22,33 +23,33 @@ use ospab_os::{fs, acpi, axon};
 
 extern crate alloc;
 
-#[path = "testmode.rs"]
-mod testmode;
-
 /// Commands implemented in this file.
 const TERMINAL_COMMANDS: &[&str] = &[
-    "help", "clear", "version", "ver", "uname", "whoami", "hostname",
-    "date", "about", "free", "meminfo", "lsmem", "uptime", "dmesg",
-    "ifconfig", "ntpdate", "netdiag",
+    "help", "clear", "version", "uname", "whoami", "hostname",
+    "date", "free", "lsmem", "uptime", "ntpdate",
     "soundtest", "vol", "mute", "sync", "dump_disk", "changelog",
-    "reboot", "shutdown", "poweroff", "halt", "install", "history", "tutor",
-    "grape", "tomato", "seed", "doom", "bench", "ring3test", "testmode",
+    "reboot", "shutdown", "install", "history", "tutor",
+    "grape", "tomato", "seed", "doom",
+    "passwd", "su", "useradd", "userdel", "lock",
 ];
+
+/// Accepted but not listed in help or Tab completion: POSIX spellings.
+const HIDDEN_ALIASES: &[&str] = &["poweroff", "halt"];
 
 /// Shell builtins and file commands, for Tab completion only.
 const SHELL_COMMANDS: &[&str] = &[
     "ls", "cd", "pwd", "cat", "mkdir", "touch", "rm", "echo", "write", "save",
     "export", "set", "unset", "env", "alias", "unalias", "source", "bash", "sh",
-    "type", "which", "test", "read", "exit", "plum", "ip", "drift",
+    "type", "which", "test", "read", "exit", "logout", "plum", "ip", "drift",
 ];
 
 /// Commands that draw full-screen UIs, wait for keys or run until stopped:
 /// the pager is not used for them.
 const NO_PAGER: &[&str] = &[
     "grape", "doom", "drift", "top", "ping", "install", "tomato", "yes", "clear",
-    "bench", "reboot", "shutdown", "poweroff", "halt", "traceroute", "seed",
-    "curl", "soundtest", "ntpdate", "netdiag", "verify_audio", "verify_net", "read",
-    "testmode",
+    "reboot", "shutdown", "poweroff", "halt", "traceroute", "seed",
+    "curl", "soundtest", "ntpdate", "testbox", "read",
+    "passwd", "su", "useradd", "userdel", "lock",
 ];
 
 /// PIT rate behind `idt::timer_ticks()`.
@@ -82,6 +83,8 @@ static mut HISTORY_BROWSING: bool = false;
 // ─── Prompt position tracking ───
 static mut PROMPT_END_X: u64 = 0;
 static mut PROMPT_END_Y: u64 = 0;
+/// Rows of the prompt above the one it ends in.
+static mut PROMPT_ROWS: u64 = 0;
 /// framebuffer::scroll_count() when PROMPT_END_Y was last valid.
 static mut PROMPT_SCROLLS: u64 = 0;
 
@@ -120,34 +123,86 @@ pub fn run() -> ! {
     framebuffer::set_cursor_pos(0, 0);
     framebuffer::shadow_enable();
     print_banner();
-    // Who uses the console: `live` on the live system, else autologin or a login prompt.
     keyboard::load_layout();
-    ospab_os::plum::account::login_console();
 
     klog::record(klog::EventSource::Terminal, "Terminal started");
     ospab_os::core::syscall::set_console_stdout(true);
     init_clock();
+    ospab_os::arch::x86_64::serial::write_str("[TERM] clock initialized\r\n");
     // Saved resolution, autofit and font scale (/etc/display.conf).
     ospab_os::drivers::gpu::display::apply_saved();
+    ospab_os::arch::x86_64::serial::write_str("[TERM] display settings applied\r\n");
 
-    // Kernel parameter session=desktop: start the graphical session; logging out returns to the console.
-    if ospab_os::arch::x86_64::boot::cmdline_get("session") == "desktop" {
-        ospab_os::axon::desktop::run_session();
+    // Kernel parameter session=desktop or the same line in /etc/login.conf: the graphical session.
+    let desktop = ospab_os::arch::x86_64::boot::cmdline_get("session") == "desktop" || account::session_is_desktop();
+    let mut ask = false;
+    if desktop && ospab_os::fs::exists("/usr/bin/desktop") {
+        ask = desktop_sessions();
         framebuffer::clear(BG);
         framebuffer::set_cursor_pos(0, 0);
         print_banner();
     }
+    // Who uses the console: `live` on the live system, else autologin or a login prompt.
+    if ask { account::log_out() } else { account::login_console() }
+    account::unlock_console();
 
+    ospab_os::arch::x86_64::serial::write_str("[TERM] entering main loop\r\n");
     loop {
         draw_prompt();
+        ospab_os::arch::x86_64::serial::write_str("[TERM] prompt drawn, reading line\r\n");
+        ospab_os::plum::io::set_editing(true);
         let cmd = read_line();
+        ospab_os::plum::io::set_editing(false);
         if !cmd.is_empty() {
             history_push(cmd);
             // Copy out of the static input buffer: commands may re-enter the line editor.
             let owned = String::from(cmd);
+            if matches!(owned.trim(), "logout" | "exit") {
+                if account::users().is_empty() {
+                    puts("There are no accounts here. useradd adds one.\n");
+                } else {
+                    account::log_out();
+                }
+                continue;
+            }
             execute_command(&owned);
+            // The desktop was ended by force while its screen was locked.
+            account::unlock_console();
         }
     }
+}
+
+/// Run the desktop for one user after the other. Nobody is logged in to this process meanwhile:
+/// the desktop asks for the name and the password itself. Returns true if the console must ask
+/// who is there, false if the settings may decide (docs/en/accounts.md).
+fn desktop_sessions() -> bool {
+    use ospab_os::arch::x86_64::idt::timer_ticks;
+    /// Exit status of the desktop: "Console" was chosen on the login screen.
+    const TO_CONSOLE: i32 = 3;
+    let mut first = account::login_automatic();
+    loop {
+        if first { account::user_environment(); }
+        let started = timer_ticks();
+        let status = ospab_os::plum::exec::run_argv(&[String::from("/usr/bin/desktop")]);
+        ospab_os::core::rights::set_system();
+        if account::users().is_empty() { return false; }
+        if status == TO_CONSOLE { return true; }
+        // Ended by force or does not start: the console is the way out.
+        if status != 0 || timer_ticks() < started + 200 { return !first; }
+        first = false;
+    }
+}
+
+/// Set up what the kernel commands need when the console runs in ring 3 (consoled): the
+/// command handler for the bridge (syscall 409), the keyboard layout name, the clock, the
+/// saved display settings. The shell asks for the login (`sh --login`).
+pub fn prepare_ring3_console() {
+    keyboard::init();
+    ospab_os::plum::set_external_handler(console_handler);
+    keyboard::load_layout();
+    init_clock();
+    ospab_os::drivers::gpu::display::apply_saved();
+    ospab_os::core::syscall::set_console_stdout(false);
 }
 
 /// Wall clock at console start: apply the saved CMOS offset (RTC kept in local time,
@@ -195,8 +250,10 @@ fn draw_prompt() {
     if x != 0 {
         puts("\n");
     }
+    let (_, top) = framebuffer::cursor_pos();
+    let scrolled = framebuffer::scroll_count();
     let host = hostname();
-    framebuffer::draw_string(ospab_os::plum::account::current_user(), FG_PROMPT, BG);
+    framebuffer::draw_string(&account::current_user(), FG_PROMPT, BG);
     framebuffer::draw_string("@", FG_PROMPT, BG);
     framebuffer::draw_string(&host, FG_PROMPT, BG);
     framebuffer::draw_string(":", FG, BG);
@@ -218,6 +275,7 @@ fn draw_prompt() {
         PROMPT_END_X = x;
         PROMPT_END_Y = y;
         PROMPT_SCROLLS = framebuffer::scroll_count();
+        PROMPT_ROWS = (y / framebuffer::cell_h() + PROMPT_SCROLLS.wrapping_sub(scrolled)).saturating_sub(top / framebuffer::cell_h());
     }
 }
 
@@ -368,6 +426,28 @@ fn redraw_line() {
         let (cx, cy) = input_screen_pos(INPUT_CURSOR);
         framebuffer::set_cursor_pos(cx, cy);
     }
+}
+
+/// Print messages from the background where the prompt is and draw the prompt and the typed
+/// text below them.
+fn show_notices(text: &str) {
+    track_scroll();
+    unsafe {
+        let ch = framebuffer::cell_h();
+        // The prompt itself can be longer than a row.
+        let first = PROMPT_END_Y.saturating_sub(PROMPT_ROWS * ch);
+        let (_, last) = input_screen_pos(INPUT_LEN);
+        let mut y = first;
+        while y <= last {
+            framebuffer::set_cursor_pos(0, y);
+            framebuffer::clear_to_eol(BG);
+            y += ch;
+        }
+        framebuffer::set_cursor_pos(0, first);
+    }
+    dim_print(text);
+    redraw_line();
+    draw_input_cursor();
 }
 
 /// Draw a block cursor (inverted colors) at INPUT_CURSOR.
@@ -522,11 +602,12 @@ fn read_line() -> &'static str {
                     if ospab_os::drivers::disk_count() > 0 {
                         fs::disk_sync::deferred_tick();
                     }
-                    // Keep an OSTP session alive while the console waits for input.
-                    ospab_os::net::ostp::idle_poll();
                     // VMware autofit: the host asked for another resolution.
                     if ospab_os::drivers::gpu::display::poll() {
                         on_display_changed();
+                    }
+                    if let Some(text) = ospab_os::plum::io::take_notices() {
+                        show_notices(&text);
                     }
                     continue;
                 }
@@ -729,12 +810,15 @@ fn execute_command(line: &str) {
         framebuffer::pager_begin(pager_hook);
     }
 
-    let direct = !needs_shell(line) && is_console_command(command);
-    if direct {
-        dispatch_console(command, args);
-    } else {
-        ospab_os::plum::run_line(line);
-    }
+    // What an administrator approves for this line ends with it (core/rights.rs).
+    ospab_os::core::rights::command_scope(|| {
+        let direct = !needs_shell(line) && is_console_command(command);
+        if direct {
+            dispatch_console(command, args);
+        } else {
+            ospab_os::plum::run_line(line);
+        }
+    });
 
     if paged {
         framebuffer::pager_end();
@@ -747,31 +831,33 @@ fn console_handler(command: &str, args: &str) -> bool {
 }
 
 fn is_console_command(command: &str) -> bool {
-    TERMINAL_COMMANDS.contains(&command)
+    TERMINAL_COMMANDS.contains(&command) || HIDDEN_ALIASES.contains(&command)
 }
 
 /// Run a command implemented in this file. Returns false if `command` is not one.
 fn dispatch_console(command: &str, args: &str) -> bool {
+    use ospab_os::core::rights;
+    let words: Vec<&str> = args.split_whitespace().collect();
+    if !rights::command_allowed(command, &words) {
+        ospab_os::plum::io::err(&alloc::format!("{}: this changes the system and was not approved by an administrator\n", command));
+        return true;
+    }
     match command {
+        // They read the keyboard of this console; the ring-3 shell has its own.
+        "passwd" | "useradd" | "userdel" | "su" | "lock" if ospab_os::core::scheduler::current_pid() != 0 => return false,
+        "passwd" | "useradd" | "userdel" => account::console_command(command, args),
+        "su"      => { ospab_os::plum::run_line(&alloc::format!("/bin/sh --login {}", args)); }
+        "lock"    => account::set_locked(true),
         "help"    => cmd_help(args),
         "clear"   => cmd_clear(),
-        "ver" | "version" => cmd_version(),
+        "version" => { if args.trim() == "-a" { cmd_about() } else { cmd_version() } }
         "uname"   => cmd_uname(args),
-        "whoami"  => { puts(ospab_os::plum::account::current_user()); puts("\n"); }
+        "whoami"  => { puts(&account::current_user()); puts("\n"); }
         "hostname"=> cmd_hostname(args),
         "date"    => cmd_date(args),
-        "about"   => cmd_about(),
         "free"    => cmd_free(),
-        "meminfo" => cmd_cat_proc("/proc/meminfo"),
         "uptime"  => cmd_uptime(),
-        "dmesg"   => cmd_dmesg(),
         "lsmem"   => cmd_lsmem(),
-        "ifconfig"=> cmd_ifconfig(),
-        "netdiag" => {
-            puts("Running network diagnostics (full report on serial COM1)...\n");
-            ospab_os::net::diag::run_full_diagnostic();
-            ospab_os::net::diag::run_screen_summary();
-        }
         "soundtest" => cmd_soundtest(),
         "vol"     => cmd_vol(args),
         "mute"    => cmd_mute(),
@@ -781,16 +867,17 @@ fn dispatch_console(command: &str, args: &str) -> bool {
         "changelog" => cmd_changelog(),
         "reboot"  => cmd_reboot(),
         "shutdown" | "poweroff" | "halt" => cmd_shutdown(),
-        "install" => crate::installer::run(),
+        "install" => match fs::volumes::mounted().first() {
+            // The installer writes to the disks behind the back of a mounted volume.
+            Some(m) => ospab_os::userspace::plum::io::err(&alloc::format!("install: {} is mounted on {}; umount it first\n", m.device, m.dir)),
+            None => crate::installer::run(),
+        },
         "history" => cmd_history(),
         "tutor"   => cmd_tutor(args),
         "grape"   => cmd_grape(args),
         "tomato"  => cmd_tomato(args),
         "seed"    => ospab_os::userspace::seed::run(args),
         "doom"    => cmd_doom(),
-        "bench"   => ospab_os::bench::run(args),
-        "ring3test" => cmd_ring3test(),
-        "testmode" => testmode::run(args),
         _ => return false,
     }
     true
@@ -844,56 +931,75 @@ const HELP: &[HelpSection] = &[
         ("rev / tee / yes",  "misc text tools"),
     ]},
     HelpSection { title: "System", cmds: &[
-        ("version / uname",  "kernel version"),
-        ("about",            "what this system is"),
+        ("version [-a]",     "version; -a: what this system is"),
+        ("uname [-a]",       "kernel name and release"),
         ("uptime / date",    "time since boot, clock"),
         ("hostname [name]",  "show or set host name"),
-        ("free / meminfo",   "memory usage"),
+        ("free",             "memory usage (details: cat /proc/meminfo)"),
         ("lsmem",            "physical memory regions"),
-        ("ps / top / kill",  "scheduler tasks"),
-        ("dmesg",            "kernel event log"),
+        ("ps [aux] / top",   "tasks; aux adds priority and memory"),
+        ("kill <pid>",       "stop a task"),
+        ("dmesg [-e]",       "kernel log since boot; -e: event list"),
         ("lspci",            "PCI devices"),
         ("irqstat",          "interrupt vectors, sources and counts"),
         ("changelog",        "release notes"),
     ]},
+    HelpSection { title: "Users", cmds: &[
+        ("whoami",           "who is logged in here"),
+        ("passwd [user]",    "change a password"),
+        ("su <user>",        "a shell as another user; exit returns"),
+        ("useradd [-a] <u>", "add a user (-a: an administrator)"),
+        ("userdel <user>",   "remove a user; the files stay"),
+        ("lock / logout",    "ask for the password / for the next user"),
+    ]},
     HelpSection { title: "Storage", cmds: &[
-        ("lsblk",            "disks"),
-        ("fdisk -l",         "partition tables"),
-        ("mkfs / mount",     "AeternaFS format / mount"),
+        ("lsblk",            "disks, partitions and what they hold"),
+        ("parted <disk>",    "partitions: show, make, remove"),
+        ("mkfs <part>",      "new volume: AeternaFS or FAT (-t fat32)"),
+        ("mount <part>",     "open a disk in /mnt; alone: what is mounted"),
+        ("umount <dir>",     "save everything and let the disk go"),
         ("dump_disk",        "hex dump of the persistence sector"),
         ("install",          "install to disk (GPT + FAT32)"),
     ]},
     HelpSection { title: "Network", cmds: &[
-        ("ifconfig / ip",    "interface, address, routes"),
+        ("ip [a|link|r]",    "addresses, link and counters, routes"),
         ("ping <host>",      "ICMP echo (-c -i -s -W)"),
         ("nslookup <name>",  "DNS lookup"),
         ("curl <url>",       "HTTP/HTTPS GET"),
         ("traceroute <h>",   "route to a host"),
         ("netstat",          "sockets"),
         ("ntpdate [srv]",    "set clock via SNTP"),
-        ("netdiag",          "NIC diagnostics"),
+        ("help net",         "internet via a phone (USB tethering)"),
+        ("netconsole <ip>",  "send the kernel log to a PC over UDP"),
     ]},
     HelpSection { title: "Apps", cmds: &[
         ("grape [file]",     "text editor"),
         ("tomato",           "package manager"),
+        ("rights [prog]",    "what programs may do; allow, deny, log"),
+        ("trace [prog]",     "what programs used, what was refused"),
         ("seed",             "service list"),
         ("doom",             "DOOM (if the WAD was bundled)"),
     ]},
-    HelpSection { title: "Hardware & tests", cmds: &[
-        ("soundtest",        "audio driver check + 440 Hz tone"),
+    HelpSection { title: "Sound & power", cmds: &[
+        ("soundtest",        "audio driver status + 440 Hz tone"),
         ("vol [n] / mute",   "volume"),
-        ("bench [n]",        "TSC timing/jitter benchmark"),
-        ("verify_mem",       "heap allocation test"),
-        ("verify_sched",     "timer/scheduler test"),
-        ("verify_net",       "network self-test"),
-        ("verify_audio",     "audio self-test"),
-        ("ring3test",        "start one ring-3 test task"),
-        ("testmode [item]",  "preview panic/fault screens, self-tests"),
-        ("reboot / shutdown","power"),
+        ("reboot",           "restart"),
+        ("shutdown",         "power off (also: poweroff, halt)"),
     ]},
 ];
 
 const HELP_NAME_W: usize = 19;
+
+/// First lines of `help`: a few commands to try, with what they show.
+const HELP_START: &[(&str, &str)] = &[
+    ("tutor",            "guided tour of the system, 5 minutes"),
+    ("ls /bin",          "programs you can run; 'type <cmd>' says what a command is"),
+    ("ip a",             "network state; no card? 'help net' (internet via a phone)"),
+    ("curl example.com", "fetch a web page (also: ping, nslookup)"),
+    ("grape notes.txt",  "edit a file; Ctrl+O save, Ctrl+X exit"),
+    ("tomato -Q",        "installed packages; tomato -S <pkg> installs one"),
+    ("sync",             "save the RAM filesystem to disk (also done automatically)"),
+];
 
 fn cmd_help(args: &str) {
     let topic = args.trim();
@@ -907,8 +1013,15 @@ fn cmd_help(args: &str) {
     let col_w = if two_col { cols / 2 } else { cols };
     let desc_w = col_w.saturating_sub(HELP_NAME_W + 3).max(10);
 
+    framebuffer::draw_string("Start here", FG_OK, BG);
+    dim_print("  (help <cmd> for details and examples; long output pauses at --More--)\n");
+    for &(n, d) in HELP_START {
+        help_cell(n, d, desc_w.max(40));
+        puts("\n");
+    }
+    puts("\n");
     framebuffer::draw_string("Commands", FG_OK, BG);
-    dim_print("  (help <cmd> for details; long output pauses at --More--)\n");
+    puts("\n");
 
     let mut i = 0;
     while i < HELP.len() {
@@ -989,8 +1102,86 @@ fn help_detail(topic: &str) {
             "Set the clock via SNTP. Without an argument tries the QEMU gateway",
             "and then public NTP servers. 'date' shows the result.",
         ]),
-        "ifconfig" | "ip" => help_line("ifconfig | ip [addr|link|route]", &[
-            "Interface address, MAC, link state, gateway and packet counters.",
+        "ip" => help_line("ip [a|addr | l|link | r|route]", &[
+            "a: addresses. link: MAC, state, packet counters. r: routes.",
+            "The driver line names the network card, e.g. 'USB RNDIS' for a phone.",
+        ]),
+        "net" | "network" | "tethering" | "usb" | "internet" => help_line("Internet via a phone (USB tethering)", &[
+            "Wi-Fi cards are not supported yet. An Android phone can share its",
+            "mobile data or Wi-Fi over the USB cable:",
+            "  1. connect the phone with a USB cable (a data cable, not charge-only);",
+            "  2. on the phone: Settings > Network > Hotspot & tethering > USB tethering;",
+            "  3. wait a few seconds: '[net] USB RNDIS: 192.168.x.x' appears",
+            "     (if you were typing, it may be overwritten: 'ip a' shows the state).",
+            "Then check with: ping 8.8.8.8, curl example.com.",
+            "Supported: RNDIS (most Android phones), CDC-NCM (Pixel and newer phones),",
+            "CDC-ECM (USB Ethernet adapters). Unplugging switches the network off;",
+            "plugging in again repeats DHCP. 'dmesg' and the serial log show details.",
+        ]),
+        "curl" => help_line("curl [-IiLvs] [-o file] [-H hdr] [-X method] [-d data] <url>", &[
+            "HTTP and HTTPS. A bare host means http://, e.g. curl example.com.",
+            "-I headers only, -L follow redirects, -o save the body to a file.",
+            "Example: curl https://example.com -o /tmp/page.html",
+        ]),
+        "nslookup" => help_line("nslookup <name>", &[
+            "Resolve a name with the DNS server from DHCP. Example: nslookup ospab.net",
+        ]),
+        "ls" => help_line("ls [-l] [-a] [path]", &[
+            "List a directory. -l: size and type, -a: hidden files.",
+            "Examples: ls /, ls -l /bin, ls /etc/*.conf",
+        ]),
+        "grep" => help_line("grep [-E -F -i -v -n -c -l -o -w -x -r -q] <pattern> [file...]", &[
+            "Print lines that match a regular expression.",
+            "-i ignore case, -v non-matching lines, -n line numbers, -r recurse.",
+            "Examples: dmesg | grep USB, ls /bin | grep net, grep -ri net /etc",
+        ]),
+        "find" => help_line("find [dir] [-name pattern] [-type f|d]", &[
+            "Walk a directory tree. Example: find / -name '*.conf'",
+        ]),
+        "kill" => help_line("kill [-SIGNAL] <pid>", &[
+            "Stop a task by PID (see ps). pid 1 is refused; pid 0 is the console itself.",
+        ]),
+        "display" => help_line("display [list | set <mode> | auto [off] | scale 1|2|auto]", &[
+            "Screen mode and console font size. 'display set fullhd' and 'display auto'",
+            "need the VMware SVGA adapter; on other machines only the boot mode exists.",
+        ]),
+        "mount" => help_line("mount [-r] [partition [directory]]", &[
+            "Open a partition with AeternaFS or FAT, by default in /mnt/<its name>.",
+            "Alone: what is mounted. -r: read only. Example: mount /dev/sda1 /mnt/photos",
+        ]),
+        "umount" | "unmount" => help_line("umount <directory or partition>", &[
+            "Write everything and let the disk go. Refused while a file on it is open.",
+        ]),
+        "mkfs" => help_line("mkfs [-t aeternafs|fat32|fat16] <partition> [label]", &[
+            "Make an empty volume. FAT32 is for disks that Windows reads too.",
+            "A partition with something on it needs --yes.",
+        ]),
+        "parted" => help_line("parted <disk> [mklabel gpt | mkpart name [size] | rm n | name n new]", &[
+            "Show and change the partitions of a disk (GPT).",
+            "A new disk: parted /dev/sdb mklabel gpt, then parted /dev/sdb mkpart data,",
+            "mkfs /dev/sdb1, mount /dev/sdb1. What destroys data needs --yes.",
+        ]),
+        "fdisk" => help_line("fdisk -l", &[
+            "Partition tables of all disks (GPT and MBR). Read-only.",
+        ]),
+        "install" => help_line("install", &[
+            "Install the system to a disk (GPT, EFI partition, AeternaFS).",
+            "Full-screen installer; also started by the 'installer' boot menu entry.",
+        ]),
+        "type" | "which" => help_line("type <cmd>", &[
+            "Say whether a name is a builtin, an alias, a function or a program in $PATH.",
+        ]),
+        "history" => help_line("history", &[
+            "Previous commands. Up/Down walk through them.",
+        ]),
+        "ps" => help_line("ps [aux]", &[
+            "Scheduler tasks: PID, ticks, state, name. aux adds priority and memory.",
+        ]),
+        "version" => help_line("version [-a]", &[
+            "OS and kernel version. -a: what this system is.",
+        ]),
+        "shutdown" => help_line("shutdown", &[
+            "Power off. poweroff and halt are accepted as the same command.",
         ]),
         "tutor" => help_line("tutor [topic]", &[
             "Topics: intro fs disk persistence net mem kernel shell axon commands",
@@ -1030,24 +1221,33 @@ fn help_detail(topic: &str) {
         "uname" => help_line("uname [-a|-s|-n|-r|-m]", &[
             "-a all, -s kernel name, -n host name, -r release, -m machine.",
         ]),
-        "free" | "meminfo" => help_line("free | meminfo", &[
-            "free: physical frames and kernel heap. meminfo: /proc/meminfo.",
+        "free" => help_line("free", &[
+            "Physical frames and kernel heap. More: cat /proc/meminfo.",
         ]),
         "date" => help_line("date [-e | -n | --unix]", &[
             "Local date/time. The clock starts from the CMOS RTC at boot and",
             "'ntpdate' corrects it. System time counts from the ospab epoch,",
             "2012-08-09 00:00:00 UTC: -e seconds, -n nanoseconds, --unix Unix seconds.",
         ]),
-        "dmesg" => help_line("dmesg", &[
-            "The last 32 kernel events (boot, faults, commands). Full boot",
-            "log is on serial COM1.",
+        "dmesg" => help_line("dmesg [-e]", &[
+            "The kernel log: everything the kernel wrote to the serial console since",
+            "boot (the last 1 MiB), also on machines without COM1.",
+            "-e: the short event list (boot steps, faults, commands).",
+            "Examples: dmesg | grep XHCI, dmesg | tail -40, dmesg > /tmp/log.txt",
         ]),
-        "ring3test" => help_line("ring3test", &[
-            "Spawns a CPL3 task that calls getpid and exit; the result is",
-            "printed on serial COM1.",
+        "netconsole" => help_line("netconsole [<IP>[:PORT] | off]", &[
+            "Send the kernel log over UDP to another computer (port 6666 by default),",
+            "starting with the log from boot. New lines follow while the console waits",
+            "for input; a kernel panic report is sent too.",
+            "On the PC (Windows): tools\\netconsole.ps1, or Linux: nc -klu 6666.",
+            "The setting is kept in /etc/netconsole.conf; kernel parameter",
+            "netconsole=IP[:PORT] sets it at boot. Without arguments: status.",
+            "Tethering: the phone must be on the same Wi-Fi as the PC; use the PC's",
+            "LAN address (ipconfig on Windows) and allow UDP 6666 in its firewall.",
         ]),
-        "bench" => help_line("bench [iterations]", &[
-            "Times a fixed FMA workload with the TSC and reports jitter.",
+        "testbox" => help_line("testbox <test> | list | all", &[
+            "Test suite and benchmark (package testbox, install with tomato).",
+            "Not part of the base system. 'testbox list' shows the tests.",
         ]),
         _ => {
             for sec in HELP {
@@ -1206,10 +1406,12 @@ fn cmd_about() {
     puts("  Goal: a capability-based microkernel, with drivers, network and\n");
     puts("  filesystems as isolated user-space servers.\n\n");
     framebuffer::draw_string("  Today:", FG_WARN, BG);
-    puts(" the kernel, drivers, network stack, this shell and every tool\n");
-    puts("  run together in ring 0 in one address space. Ring 3 works for test\n");
-    puts("  tasks only (see 'ring3test'). Capabilities are not enforced yet.\n");
-    puts("  One CPU is used (no SMP).\n\n");
+    puts(" Ring 3 supports programs, IPC and checked object handles.\n");
+    puts("  The VFS, network stack and most drivers still run in the kernel.\n");
+    puts("  The default shell is plum; shell=ring3 requests consoled and sh.\n");
+    puts("  SMP is supported. CPUs online this boot: ");
+    print_dec(ospab_os::arch::x86_64::percpu::online_count() as u64);
+    puts(". Legacy subsystems use the boot CPU.\n\n");
     dim_print("  License: ");
     dim_print(crate::version::LICENSE);
     dim_print("   Details: README.md, AUDIT.md, ROADMAP.md in the source tree.\n\n");
@@ -1283,38 +1485,6 @@ fn count_tasks() -> usize {
     // SAFETY: plain data; get_tasks fills the prefix it reports.
     let mut snaps: [TaskSnapshot; 64] = unsafe { core::mem::zeroed() };
     ospab_os::core::scheduler::get_tasks(&mut snaps)
-}
-
-fn cmd_dmesg() {
-    let mut buf = [klog::Event::empty_pub(); 128];
-    let count = klog::last_events(&mut buf, 128);
-    if count == 0 {
-        dim_print("(no events recorded)\n");
-        return;
-    }
-    let total = klog::total_count();
-    if total > count {
-        dim_print("(last ");
-        print_dec(count as u64);
-        dim_print(" of ");
-        print_dec(total as u64);
-        dim_print(" events; full boot log is on serial COM1)\n");
-    }
-    for ev in &buf[..count] {
-        let label = ev.source.label().trim_end();
-        let color = match ev.source {
-            klog::EventSource::Boot => FG_OK,
-            klog::EventSource::Fault | klog::EventSource::Panic => FG_ERR,
-            klog::EventSource::Terminal => FG_HL,
-            _ => FG_DIM,
-        };
-        framebuffer::draw_string("[", FG_DIM, BG);
-        framebuffer::draw_string(label, color, BG);
-        framebuffer::draw_string("]", FG_DIM, BG);
-        pad(label.len() + 2, 8);
-        puts(ev.message());
-        puts("\n");
-    }
 }
 
 fn cmd_lsmem() {
@@ -1691,63 +1861,6 @@ fn net_down_message() {
     dim_print("QEMU example: -netdev user,id=n0 -device e1000,netdev=n0\n");
 }
 
-fn cmd_ifconfig() {
-    if !ospab_os::net::is_up() {
-        net_down_message();
-        return;
-    }
-    let ip = unsafe { ospab_os::net::OUR_IP };
-    let gw = unsafe { ospab_os::net::GATEWAY_IP };
-    let mask = unsafe { ospab_os::net::SUBNET_MASK };
-    let mac = unsafe { ospab_os::net::OUR_MAC };
-    let gw_mac = unsafe { ospab_os::net::GATEWAY_MAC };
-    let driver = ospab_os::net::nic_name();
-    let hw_link = ospab_os::net::link_up();
-
-    hl_print("eth0");
-    puts(": ");
-    if hw_link {
-        framebuffer::draw_string("UP", FG_OK, BG);
-    } else {
-        err_print("NO-CARRIER");
-    }
-    dim_print("  driver ");
-    dim_print(driver);
-    puts("\n");
-    puts("      inet ");
-    print_ip(ip);
-    puts("  netmask ");
-    print_ip(mask);
-    puts("  broadcast ");
-    print_ip(ip_broadcast(ip, mask));
-    puts("\n");
-    puts("      ether ");
-    print_mac(mac);
-    puts("\n");
-    puts("      gateway ");
-    print_ip(gw);
-    puts("  (");
-    print_mac(gw_mac);
-    if gw_mac == [0xFF; 6] {
-        dim_print(", ARP not resolved, using broadcast");
-    }
-    puts(")\n");
-    puts("      RX packets ");
-    print_dec(ospab_os::net::rx_packets());
-    puts("  bytes ");
-    print_dec(ospab_os::net::rx_bytes());
-    puts("\n");
-    puts("      TX packets ");
-    print_dec(ospab_os::net::tx_packets());
-    puts("  bytes ");
-    print_dec(ospab_os::net::tx_bytes());
-    puts("\n");
-}
-
-fn ip_broadcast(ip: [u8; 4], mask: [u8; 4]) -> [u8; 4] {
-    [ip[0] | !mask[0], ip[1] | !mask[1], ip[2] | !mask[2], ip[3] | !mask[3]]
-}
-
 fn cmd_ntpdate(args: &str) {
     if !ospab_os::net::is_up() {
         net_down_message();
@@ -1872,20 +1985,7 @@ fn cmd_doom() {
     cmd_clear();
 }
 
-fn cmd_ring3test() {
-    puts("Starting a ring-3 test task (getpid, then exit)...\n");
-    match ospab_os::arch::x86_64::ring::launch_ring3_smoke_test() {
-        Some(pid) => {
-            puts("Spawned pid ");
-            print_dec(pid as u64);
-            puts(". It runs on the next scheduler tick; the result appears on\n");
-            puts("serial COM1 as [SYSCALL] exit(");
-            print_dec(pid as u64);
-            puts(").\n");
-        }
-        None => err_print("ring3test: could not prepare the ring-3 task\n"),
-    }
-}
+
 
 // ══════════════════════════════════════════════════════════════
 // tutor
@@ -1968,10 +2068,10 @@ fn tutor_intro() {
     tutor_try("cat /proc/cpuinfo", "live data from the kernel");
     tutor_try("free  ;  lsmem", "memory");
     tutor_try("lspci  ;  lsblk", "hardware the kernel found");
-    tutor_try("ifconfig  ;  ping -c 3 10.0.2.2", "network (needs a NIC)");
+    tutor_try("ip a  ;  ping -c 3 10.0.2.2", "network (needs a NIC)");
     tutor_try("ntpdate  ;  date", "set the clock from the internet");
     tutor_try("grape /tmp/notes.txt", "text editor");
-    tutor_try("dmesg", "kernel event log");
+    tutor_try("dmesg | tail -20", "end of the kernel log");
 
     tutor_head("More");
     puts("'help' lists every command, 'tutor topics' lists the other lessons.\n");
@@ -1984,7 +2084,8 @@ fn tutor_fs() {
     puts("RamFS with the default files, plus a writable RamFS for your changes.\n");
     puts("Only the writable layer is saved to disk (see 'tutor persistence').\n");
     puts("/proc is generated by the kernel on every read.\n");
-    puts("There is no permission model yet: accounts only name the user and gate the login; everything runs with full rights.\n");
+    puts("An administrator may change everything. Another user writes in the own home\n");
+    puts("directory and /tmp, and does not see the homes of others.\n");
 
     tutor_head("Try");
     tutor_try("ls /", "top-level directories");
@@ -1999,12 +2100,14 @@ fn tutor_fs() {
 
 fn tutor_disk() {
     tutor_title("Disks");
-    puts("Storage drivers: ATA PIO (IDE), AHCI (SATA) and NVMe. GPT partition\n");
-    puts("tables can be read and written by the installer.\n");
+    puts("Storage drivers: ATA PIO (IDE), AHCI (SATA), NVMe and virtio. Volumes:\n");
+    puts("AeternaFS and FAT12/16/32. USB disks are not supported yet.\n");
 
     tutor_head("Try");
-    tutor_try("lsblk", "list disks");
-    tutor_try("fdisk -l", "partition tables");
+    tutor_try("lsblk", "disks, partitions and what they hold");
+    tutor_try("parted /dev/sda", "the partitions of one disk");
+    tutor_try("mount /dev/sda1", "open a partition in /mnt/sda1");
+    tutor_try("umount /mnt/sda1", "let it go");
     tutor_try("dump_disk", "raw view of the persistence sector");
     tutor_try("install", "install to a disk (GPT + FAT32)");
 
@@ -2046,7 +2149,7 @@ fn tutor_net() {
     puts("gateway depends on the host.\n");
 
     tutor_head("Try");
-    tutor_try("ifconfig", "address and counters");
+    tutor_try("ip link", "address and counters");
     tutor_try("ping -c 3 10.0.2.2", "reach the gateway");
     tutor_try("nslookup example.com", "DNS");
     tutor_try("curl http://example.com", "HTTP");
@@ -2072,7 +2175,7 @@ fn tutor_mem() {
     tutor_try("free", "frames and heap in use");
     tutor_try("lsmem", "usable RAM regions");
     tutor_try("cat /proc/meminfo", "all counters");
-    tutor_try("verify_mem", "heap allocation test");
+    tutor_try("cat /proc/meminfo", "memory details");
     puts("\n");
 }
 

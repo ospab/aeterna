@@ -116,6 +116,7 @@ Boot the live ISO in UEFI mode for it, or choose "Erase entire disk".
 | ISO9660 tree | `/boot/bios.img`, `/boot/KERNEL`, `/boot/ospab.cfg`, `/EFI/BOOT/BOOTX64.EFI`, `/EFI/OSPAB/OSPABLDR.EFI`, `/boot/boot.cat` |
 | El Torito, BIOS | `/boot/bios.img`, no emulation, 4 sectors (stage 1 plus padding), boot info table |
 | El Torito, UEFI | GPT partition 2 (no second copy of the image) |
+| `/packages/pkgset.tpa` | application packages for Live and the installer in a single boot module; the container does not sign packages ([Building](building.md), "Packages on the ISO") |
 
 `/boot/bios.img` is stage 1 (offset 0, padded to 2048 bytes) followed by stage 2 (offset `0x800`).
 All three ways to start work:
@@ -262,6 +263,7 @@ The `win` entry above shows on UEFI only.
 | ospab.os | (empty) | default, first |
 | ospab.os Desktop | `session=desktop` | desktop session, logout returns to the console |
 | ospab.os (debug) | `debug=1 selftest=ipc persist=ro` | detail log on screen and serial; IPC self-tests; the saved filesystem layer is read but never written |
+| ospab.os Recovery | `mode=recovery` | [Recovery](recovery.md). Chosen by itself after two boots that did not reach the console. Never remembered as the last choice |
 | Memory test | `passes=1` | see below |
 | Firmware settings | | UEFI only: sets `OsIndications` BOOT_TO_FW_UI and resets; says so if the firmware lacks it |
 | Reboot | | firmware ResetSystem (UEFI) or the methods above (BIOS) |
@@ -270,8 +272,11 @@ The `win` entry above shows on UEFI only.
 The installed menu has no Live or Installer entry. The live ISO adds Live and Installer
 (`mode=live`, `mode=installer`) and loads three modules for the installer: the kernel, the UEFI
 loader (`/EFI/OSPAB/OSPABLDR.EFI`) and the BIOS image (`/boot/bios.img`).
-Kernel parameters: `debug=1`, `persist=ro`, `selftest=ipc|mem|all`, `session=desktop`, `mode=`.
-`selftest=mem` needs a second serial port (COM2).
+Kernel parameters: `debug=1`, `persist=ro`, `selftest=ipc|mem|sched|all` (a comma-separated
+list), `session=desktop`, `mode=`, `devmgr=off` (no device manager), `seed=off` (no `seed`),
+`amdgpu.off=1` and `amdgpu.flip=1` ([Hardware](hardware.md)). The loader itself adds
+`update_try=1` and `update_fallback=1` (below). `selftest=mem` needs a second serial port
+(COM2).
 
 ## Updating the system
 
@@ -288,7 +293,7 @@ the old one on the ESP and arms a boot counter. Files, in the directory of `ospa
 | `BOOTX64.OLD` / `OSPABLDR.OLD` | the previous loader, for manual recovery |
 
 `ospab.cfg` gets an entry "ospab.os (previous)" (`kernel = .../KERNEL.OLD`). You can always pick it
-in the menu.
+in the menu. An installation older than Recovery also gets the entry "ospab.os Recovery".
 
 ### Boot counter and automatic rollback
 
@@ -304,6 +309,7 @@ kernel=/boot/KERNEL
 old=/boot/KERNEL.OLD
 version=1.1.0.191
 previous=1.1.0.190
+boots=0
 ```
 
 Both loaders do the same (`boot/common/update.rs`), UEFI through SimpleFileSystem, BIOS through
@@ -311,8 +317,8 @@ INT 13h:
 
 1. `pending=1`, `tries>0`: when an `ospab` entry that boots `kernel=` is started, `tries` is
    decreased and written back before the jump, and `update_try=1` is added to the kernel command line.
-2. The kernel reaches the point where the console is ready (the `Console ready` line) and, because
-   of `update_try=1`, writes `pending=0 tries=0`. The update is confirmed.
+2. The kernel reaches its update checkpoint after launching seed, before console startup.
+   With `update_try=1`, it writes `pending=0 tries=0`. The update is confirmed.
 3. `pending=1`, `tries=0`: the kernel did not confirm in 2 boots. The loader writes
    `pending=0 failed=1`, replaces `kernel=` with `old=` in every entry (and in its modules), adds
    `update_fallback=1` to the command line and shows the menu with the reason, for example
@@ -320,6 +326,18 @@ INT 13h:
    countdown boots the previous kernel. The kernel prints a warning line `System update` too.
 4. `failed=1` stays until the next `tomato upgrade` writes a new state. A new update does not
    overwrite `KERNEL.OLD` while the state is `pending` or `failed`.
+
+`boots` counts failed boots of any kind, also without an update:
+
+1. Every start of an `ospab` entry adds 1 to `boots` before the jump, except entries with
+   `mode=recovery`, `mode=live` or `mode=installer`.
+2. When the console is ready, the kernel writes `boots=0`. On the first good boot of an
+   installation without `UPDATE.ST` it creates the file.
+3. With `boots>=2` (and no update on trial) the loader selects the entry with `mode=recovery`,
+   shows the menu with "ospab.os did not reach its console in the last 2 boots. Recovery is
+   selected." and the countdown boots it. Recovery sets `boots=0`.
+4. An automatic rollback sets `boots=0` as well: the previous kernel gets two tries before
+   Recovery.
 
 Rules and limits:
 
@@ -382,6 +400,50 @@ with `dd`.
 | No Firmware or Power off entry on BIOS | by design: no firmware setup entry on BIOS; Power off needs ACPI S5 |
 | Black screen after the menu | UEFI: try `resolution = keep`. BIOS: try `resolution = 1024x768`; a BIOS without 32-bit VBE modes boots without a framebuffer |
 | USB stick does not boot on BIOS | some BIOSes want an active partition in the MBR; use the BIOS boot menu's "USB-HDD" mode |
+| Hangs with the loader's text still on screen | see "Boot progress squares" below |
+
+### Boot progress squares
+
+The UEFI loader draws a green bar at the top of the screen: 320 pixels wide before it leaves the
+firmware boot services, 640 pixels wide right before it jumps to the kernel. The kernel then
+draws coloured squares in a row across the middle of the screen, one per early step, straight
+into the framebuffer. Each square is 1/32 of the screen width (60 pixels at 1920x1080). They
+need no serial port and no console. Square N appears when step N starts, so the last square on
+a hung screen names the step that did not finish. The kernel's first screen clear removes them.
+
+| Squares | Step that started |
+|---|---|
+| 1 | kernel entry reached |
+| 2 | enable NX and write protection |
+| 3 | remove the loader's identity map |
+| 4 | copy the boot data (command line, framebuffer, memory map, modules) |
+| 5 | enable SSE |
+| 6 | probe the serial port (COM1) |
+| 7 | set up the kernel's framebuffer console |
+
+After square 7 the kernel prints its own step lines (`... CPU: GDT and TSS` and so on).
+A long green bar with no squares means the jump into the kernel did not arrive. The squares need
+a 32-bit framebuffer.
+
+The loader prints a `Build:` line (ISO name, git commit, build time UTC) at start and before
+the hand-off, and shows the same text in the menu header. Use it to check that the USB stick
+holds the image you wrote.
+
+The "ospab.os (debug)" menu entry passes `debug=1 selftest=ipc persist=ro`. With `debug=1`
+the UEFI loader also prints `Debug:` lines before it leaves boot services: the CPU name, the
+command line, CR0, CR4, EFER, the PAT, the framebuffer address and pitch, and the MTRR memory
+type that covers the framebuffer. In the kernel, `debug=1` copies the serial detail lines to
+the screen once the kernel console is up.
+
+For a machine that hangs early, press `e` on an entry and add parameters. `serial=off smp=off`:
+the kernel does not touch COM1 and runs on one CPU. `loader.exit=cli`: the UEFI loader disables
+interrupts before ExitBootServices. The UEFI loader itself accesses COM1 only with `serial = yes`
+in the config.
+
+The UEFI loader allocates all its memory as the standard LoaderData type and records the
+kernel and module ranges itself; the boot memory map marks them kernel-and-modules. Some
+firmware hangs in ExitBootServices when a loader uses OS-defined memory types (0x80000000 and
+up). `loader.memtypes=ospab` restores the old behaviour.
 
 ## Status and limits
 

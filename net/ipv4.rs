@@ -27,9 +27,10 @@ pub fn handle_ipv4(data: &[u8]) {
 
     // Check if this packet is for us
     let our_ip = unsafe { super::OUR_IP };
-    // Accept: unicast to our IP, broadcast (255.255.255.255),
+    // Accept: unicast to our IP, loopback (127/8, only ever produced by
+    // `send_ipv4_ttl` below), broadcast (255.255.255.255),
     // or anything when our IP is 0.0.0.0 (DHCP discovery phase)
-    if dst_ip != our_ip && dst_ip != [255, 255, 255, 255] && our_ip != [0, 0, 0, 0] {
+    if dst_ip != our_ip && dst_ip[0] != 127 && dst_ip != [255, 255, 255, 255] && our_ip != [0, 0, 0, 0] {
         return;
     }
 
@@ -82,8 +83,9 @@ pub fn send_ipv4_ttl(protocol: u8, dst_ip: [u8; 4], payload: &[u8], ttl: u8) {
     // Checksum (0 for now, will compute)
     pkt[10] = 0;
     pkt[11] = 0;
-    // Source IP
-    let src = unsafe { super::OUR_IP };
+    // Source IP. A packet to 127/8 comes from that address, so the reply
+    // goes back over loopback and matches the sender's connection.
+    let src = if dst_ip[0] == 127 { dst_ip } else { unsafe { super::OUR_IP } };
     pkt[12..16].copy_from_slice(&src);
     // Destination IP
     pkt[16..20].copy_from_slice(&dst_ip);
@@ -97,63 +99,59 @@ pub fn send_ipv4_ttl(protocol: u8, dst_ip: [u8; 4], payload: &[u8], ttl: u8) {
     pkt[20..20 + payload.len()].copy_from_slice(payload);
 
     // ── Local Loopback ──────────────────────────────────────────────────────
-    // Deliver locally if destination is 127.0.0.1 or our own IP
+    // Destination 127/8 or our own IP: queue it for the next `poll_rx`.
+    // Delivering here, inside the sender, would recurse: TCP answers data
+    // with an ACK, the ACK lets the sender send more, and so on, all on one
+    // kernel stack.
     if is_local(dst_ip) {
-        handle_ipv4(&pkt[..total_len]);
+        loopback_push(&pkt[..total_len]);
         return;
     }
 
-    // Determine destination MAC
-    let dst_mac = resolve_mac(dst_ip);
+    let pkt = &pkt[..total_len];
+    let (our_ip, mask) = unsafe { (super::OUR_IP, super::SUBNET_MASK) };
+    let local = (0..4).all(|i| dst_ip[i] & mask[i] == our_ip[i] & mask[i]);
+    // Everybody on the wire: 255.255.255.255, the subnet's last address, or no address of our own.
+    let all = dst_ip == [255; 4] || our_ip == [0; 4] || (local && (0..4).all(|i| dst_ip[i] | mask[i] == 255));
+    if all {
+        super::ethernet::send_frame([0xFF; 6], super::ethernet::ETHERTYPE_IPV4, pkt);
+    } else if local {
+        super::arp::send_to(dst_ip, pkt);
+    } else {
+        // Route via the gateway; its MAC is kept even when the cache entry is old.
+        let (gw_ip, gw_mac) = unsafe { (super::GATEWAY_IP, super::GATEWAY_MAC) };
+        let mac = super::arp::cache_lookup(gw_ip).unwrap_or(gw_mac);
+        super::ethernet::send_frame(mac, super::ethernet::ETHERTYPE_IPV4, pkt);
+    }
+}
 
-    // Send via Ethernet
-    super::ethernet::send_frame(dst_mac, super::ethernet::ETHERTYPE_IPV4, &pkt[..total_len]);
+/// Loopback packets not yet delivered. Bounded: a full queue drops, like a NIC ring.
+static LOOPBACK: crate::core::sync::IrqSpinLock<alloc::collections::VecDeque<alloc::vec::Vec<u8>>> =
+    crate::core::sync::IrqSpinLock::new("net.loopback", crate::core::sync::rank::DEV, alloc::collections::VecDeque::new());
+const LOOPBACK_MAX: usize = 256;
+
+fn loopback_push(pkt: &[u8]) {
+    let mut q = LOOPBACK.lock();
+    if q.len() < LOOPBACK_MAX {
+        q.push_back(pkt.to_vec());
+    }
+}
+
+/// Deliver queued loopback packets (called from `poll_rx`). Bounded per call;
+/// packets the deliveries queue in turn wait for the next call.
+pub fn drain_loopback() {
+    for _ in 0..LOOPBACK_MAX {
+        let pkt = LOOPBACK.lock().pop_front();
+        match pkt {
+            Some(p) => handle_ipv4(&p),
+            None => break,
+        }
+    }
 }
 
 /// Build and send an IPv4 packet with the default TTL of 64.
 pub fn send_ipv4(protocol: u8, dst_ip: [u8; 4], payload: &[u8]) {
     send_ipv4_ttl(protocol, dst_ip, payload, 64);
-}
-
-/// Resolve MAC for IP: check ARP cache first, then fall back to gateway/broadcast
-fn resolve_mac(dst_ip: [u8; 4]) -> [u8; 6] {
-    let our_ip = unsafe { super::OUR_IP };
-    let mask   = unsafe { super::SUBNET_MASK };
-
-    // 1. Loopback check
-    if dst_ip[0] == 127 { return [0, 0, 0, 0, 0, 0]; }
-    if dst_ip == our_ip { return unsafe { super::OUR_MAC }; }
-
-    // 2. Direct cache look-up — covers both local and remote (via gateway ARP)
-    if let Some(mac) = super::arp::cache_lookup(dst_ip) {
-        return mac;
-    }
-
-    // 3. Check if destination is on our subnet
-    let same_subnet = (dst_ip[0] & mask[0]) == (our_ip[0] & mask[0])
-        && (dst_ip[1] & mask[1]) == (our_ip[1] & mask[1])
-        && (dst_ip[2] & mask[2]) == (our_ip[2] & mask[2])
-        && (dst_ip[3] & mask[3]) == (our_ip[3] & mask[3]);
-
-    if same_subnet {
-        // Send ARP request and wait briefly for reply
-        super::arp::send_request(dst_ip);
-        for _ in 0..100 {
-            super::poll_rx();
-            if let Some(mac) = super::arp::cache_lookup(dst_ip) {
-                return mac;
-            }
-            for _ in 0..50_000u32 { unsafe { core::arch::asm!("pause"); } }
-        }
-        [0xFF; 6] // fallback: broadcast
-    } else {
-        // Route via gateway — use cached gateway MAC or broadcast
-        let gw_ip = unsafe { super::GATEWAY_IP };
-        if let Some(mac) = super::arp::cache_lookup(gw_ip) {
-            return mac;
-        }
-        unsafe { super::GATEWAY_MAC }
-    }
 }
 
 /// Compute IP checksum (one's complement of one's complement sum of 16-bit words)

@@ -14,7 +14,7 @@ Kernel synchronization primitives. Rules and lock order: docs/en/kernel.md.
   irq_save / irq_restore / without_interrupts   raw IRQ-off sections.
 
 Every IrqSpinLock has a rank. Locks must be taken in increasing rank order; the kernel
-checks this at run time (bitmask of held ranks, one CPU today) and panics on a violation,
+checks this at run time (bitmask of held ranks, one per CPU) and panics on a violation,
 on recursion, and on `sys_yield`/`park` with a lock held.
 
 None of the asm below is `nomem`: each statement is a compiler barrier, so loads and
@@ -43,27 +43,37 @@ pub mod rank {
     pub const HEAP: u8 = 40; // innermost
 }
 
-/// Ranks of the locks held on this CPU (bit n = rank n). Per-CPU once there are more CPUs.
-static HELD: AtomicU64 = AtomicU64::new(0);
+/// Ranks of the locks held on this CPU (bit n = rank n): the `held` field of the per-CPU block.
+#[inline(always)]
+fn held_mask() -> &'static AtomicU64 {
+    &crate::arch::x86_64::percpu::this().held
+}
 
 /// True if this CPU holds any ranked lock (code that would take OBJ must not run then).
 pub fn locks_held() -> bool {
-    HELD.load(Ordering::Relaxed) != 0
+    held_mask().load(Ordering::Relaxed) != 0
 }
 
 #[inline(always)]
-fn note_acquire(name: &'static str, rank: u8) {
+fn note_acquire(name: &'static str, rank: u8, flags: u64) {
     let bit = 1u64 << rank;
-    let held = HELD.load(Ordering::Relaxed);
+    let cpu = crate::arch::x86_64::percpu::this();
+    let held = cpu.held.load(Ordering::Relaxed);
     if held & !(bit - 1) != 0 {
         order_violation(name, rank, held);
     }
-    HELD.store(held | bit, Ordering::Relaxed);
+    if held == 0 {
+        cpu.outer_irq_flags.store(flags, Ordering::Relaxed);
+    }
+    cpu.held.store(held | bit, Ordering::Relaxed);
 }
 
 #[inline(always)]
-fn note_release(rank: u8) {
-    HELD.store(HELD.load(Ordering::Relaxed) & !(1u64 << rank), Ordering::Relaxed);
+fn note_release(rank: u8) -> u64 {
+    let cpu = crate::arch::x86_64::percpu::this();
+    let remaining = cpu.held.load(Ordering::Relaxed) & !(1u64 << rank);
+    cpu.held.store(remaining, Ordering::Relaxed);
+    if remaining == 0 { cpu.outer_irq_flags.load(Ordering::Relaxed) } else { 0 }
 }
 
 #[cold]
@@ -78,7 +88,7 @@ fn order_violation(name: &'static str, rank: u8, held: u64) -> ! {
 /// Panic if this CPU holds any spinlock. Called by code that sleeps.
 #[inline]
 pub fn assert_no_locks(what: &'static str) {
-    let held = HELD.load(Ordering::Relaxed);
+    let held = held_mask().load(Ordering::Relaxed);
     if held != 0 {
         crate::arch::x86_64::serial::write_str("[SYNC] sleeping with a lock held: ");
         crate::arch::x86_64::serial::write_str(what);
@@ -138,7 +148,6 @@ unsafe impl<T: Send> Send for IrqSpinLock<T> {}
 
 pub struct IrqSpinLockGuard<'a, T> {
     lock: &'a IrqSpinLock<T>,
-    flags: u64,
 }
 
 impl<T> IrqSpinLock<T> {
@@ -152,9 +161,9 @@ impl<T> IrqSpinLock<T> {
     #[inline]
     pub fn lock(&self) -> IrqSpinLockGuard<'_, T> {
         let flags = irq_save();
-        note_acquire(self.name, self.rank);
+        note_acquire(self.name, self.rank, flags);
         self.spin();
-        IrqSpinLockGuard { lock: self, flags }
+        IrqSpinLockGuard { lock: self }
     }
 
     #[inline]
@@ -167,6 +176,11 @@ impl<T> IrqSpinLock<T> {
         {
             core::hint::spin_loop();
             spins += 1;
+            // A CPU spinning with interrupts off cannot take the TLB shootdown IPI; the CPU
+            // that sent it would wait for us while we wait for the lock it holds.
+            if spins & 0x3FF == 0 {
+                crate::arch::x86_64::smp::poll_tlb();
+            }
             if spins > SPIN_LIMIT {
                 stuck(self.name);
             }
@@ -182,8 +196,8 @@ impl<T> IrqSpinLock<T> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            note_acquire(self.name, self.rank);
-            Some(IrqSpinLockGuard { lock: self, flags })
+            note_acquire(self.name, self.rank, flags);
+            Some(IrqSpinLockGuard { lock: self })
         } else {
             irq_restore(flags);
             None
@@ -212,12 +226,12 @@ impl<T> IrqSpinLock<T> {
         self.data.get_mut()
     }
 
-    /// Take the lock again with interrupts already off; `flags` is what `irq_save`
-    /// returned originally (so the final drop restores the outermost state).
+    /// Take the lock again with interrupts already off, passing the flags returned by
+    /// `unlock_keep_irq_off` so the final drop restores the caller's interrupt state.
     pub fn relock_with(&self, flags: u64) -> IrqSpinLockGuard<'_, T> {
-        note_acquire(self.name, self.rank);
+        note_acquire(self.name, self.rank, flags);
         self.spin();
-        IrqSpinLockGuard { lock: self, flags }
+        IrqSpinLockGuard { lock: self }
     }
 }
 
@@ -231,14 +245,14 @@ fn stuck(name: &'static str) -> ! {
 }
 
 impl<'a, T> IrqSpinLockGuard<'a, T> {
-    /// Release the lock but keep interrupts disabled, and return the saved flags.
+    /// Release the lock but keep interrupts disabled. If this is the last guard,
+    /// return the outermost flags; otherwise the remaining guards own restoration.
     /// Pair with `IrqSpinLock::relock_with` to continue the same critical section later
     /// (used around `park`, which needs interrupts off but the lock free).
     pub fn unlock_keep_irq_off(self) -> (&'a IrqSpinLock<T>, u64) {
         let lock = self.lock;
-        let flags = self.flags;
         core::mem::forget(self);
-        note_release(lock.rank);
+        let flags = note_release(lock.rank);
         lock.locked.store(false, Ordering::Release);
         (lock, flags)
     }
@@ -264,9 +278,9 @@ impl<T> DerefMut for IrqSpinLockGuard<'_, T> {
 impl<T> Drop for IrqSpinLockGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        note_release(self.lock.rank);
+        let flags = note_release(self.lock.rank);
         self.lock.locked.store(false, Ordering::Release);
-        irq_restore(self.flags);
+        irq_restore(flags);
     }
 }
 
@@ -361,7 +375,7 @@ pub fn yield_lock(flag: &AtomicBool) {
     let mut spins: u64 = 0;
     while flag.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         spins += 1;
-        if crate::core::scheduler::is_initialized() && HELD.load(Ordering::Relaxed) == 0 {
+        if crate::core::scheduler::is_initialized() && held_mask().load(Ordering::Relaxed) == 0 {
             crate::core::scheduler::sys_yield();
         } else {
             core::hint::spin_loop();

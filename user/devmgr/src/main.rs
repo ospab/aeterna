@@ -457,8 +457,8 @@ fn daemon() -> i32 {
                 dirty = true;
             }
         }
-        if insts.iter().all(|i| matches!(i.state, State::Stopped | State::Failed | State::Backoff(_))) {
-            unsafe { sys::syscall1(21, 50) }; // sleep_ms: nothing to watch
+        {
+            unsafe { sys::syscall1(21, 50) }; // sleep_ms: 50 ms between monitoring iterations
         }
 
         if dirty || t % 100 == 0 {

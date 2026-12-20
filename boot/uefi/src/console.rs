@@ -48,7 +48,11 @@ impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         unsafe {
             if !BOOT_SERVICES_ACTIVE {
-                serial_write(s);
+                // After the exit COM1 is the only output, and only with `serial = yes`: no
+                // port access at all otherwise.
+                if SERIAL_MIRROR {
+                    serial_write(s);
+                }
                 return Ok(());
             }
             if SERIAL_MIRROR {
@@ -91,7 +95,34 @@ unsafe fn serial_write(s: &str) {
     }
 }
 
+/// COM1 state: 0 not checked yet, 1 a UART answered, 2 none.
+static mut UART: u8 = 0;
+
+/// Whether a UART is at COM1 (scratch register and line status, checked once). Laptops
+/// usually have none; every poll of a missing port is a slow bus timeout, so writing to it
+/// anyway took minutes after ExitBootServices.
+unsafe fn uart_present() -> bool {
+    if UART == 0 {
+        let inb = |port: u16| {
+            let v: u8;
+            core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack));
+            v
+        };
+        let outb = |port: u16, v: u8| core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack));
+        let lsr = inb(0x3FD);
+        outb(0x3FF, 0xA5);
+        let a = inb(0x3FF);
+        outb(0x3FF, 0x5A);
+        let b = inb(0x3FF);
+        UART = if lsr != 0xFF && a == 0xA5 && b == 0x5A { 1 } else { 2 };
+    }
+    UART == 1
+}
+
 unsafe fn serial_byte(b: u8) {
+    if !uart_present() {
+        return;
+    }
     for _ in 0..100_000 {
         let lsr: u8;
         core::arch::asm!("in al, dx", out("al") lsr, in("dx") 0x3FDu16, options(nomem, nostack));
@@ -119,12 +150,42 @@ macro_rules! println {
 
 pub const PAGE: u64 = 4096;
 
+/// Use the ospab memory types (0x8000_0000+) with the firmware (`loader.memtypes=ospab`).
+/// Off by default: some firmware hangs in ExitBootServices on OS-defined memory types, so
+/// everything is allocated as LoaderData and the kernel ranges are recorded here instead.
+static mut OSPAB_TYPES: bool = false;
+
+const MAX_KERNEL_RANGES: usize = 64;
+static mut KERNEL_RANGES: [(u64, u64); MAX_KERNEL_RANGES] = [(0, 0); MAX_KERNEL_RANGES];
+static mut KERNEL_RANGE_COUNT: usize = 0;
+
+pub fn set_ospab_memtypes(on: bool) {
+    unsafe { OSPAB_TYPES = on };
+}
+
+/// Ranges (base, length) allocated as `OSPAB_KERNEL_MEMORY` while the firmware saw them as
+/// LoaderData; `convert_map` marks them kernel-and-modules.
+pub fn kernel_ranges() -> &'static [(u64, u64)] {
+    // SAFETY: written only before ExitBootServices, read after it; one thread.
+    unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(KERNEL_RANGES) as *const (u64, u64), KERNEL_RANGE_COUNT) }
+}
+
 /// Allocate `pages` zeroed 4 KiB pages anywhere, tagged with `mem_type`.
 pub fn alloc_pages(pages: usize, mem_type: u32) -> u64 {
     let mut addr = 0u64;
-    let s = unsafe { (bs().allocate_pages)(ALLOCATE_ANY_PAGES, mem_type, pages, &mut addr) };
+    let fw_type = if mem_type >= 0x8000_0000 && unsafe { !OSPAB_TYPES } { LOADER_DATA } else { mem_type };
+    let s = unsafe { (bs().allocate_pages)(ALLOCATE_ANY_PAGES, fw_type, pages, &mut addr) };
     if is_error(s) {
         panic!("out of memory ({} pages)", pages);
+    }
+    if mem_type == OSPAB_KERNEL_MEMORY && fw_type != mem_type {
+        unsafe {
+            if KERNEL_RANGE_COUNT == MAX_KERNEL_RANGES {
+                panic!("too many kernel memory ranges");
+            }
+            KERNEL_RANGES[KERNEL_RANGE_COUNT] = (addr, pages as u64 * PAGE);
+            KERNEL_RANGE_COUNT += 1;
+        }
     }
     unsafe { ptr::write_bytes(addr as *mut u8, 0, pages * PAGE as usize) };
     addr

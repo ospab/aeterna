@@ -10,6 +10,7 @@ the shapes of types.rs.
 */
 pub mod ospab;
 pub mod ospab_proto;
+pub mod postcode;
 pub mod types;
 
 pub use types::{
@@ -24,6 +25,10 @@ pub use types::{
 /// # Safety
 /// Call once, first thing in the kernel entry point.
 pub unsafe fn early_init(arg0: u64, arg1: u64, arg2: u64) {
+    if arg1 == ospab_proto::OSPAB_BOOT_MAGIC && arg0 != 0 && arg2 != 0 {
+        postcode::setup(arg0, arg2);
+        postcode::mark(postcode::ENTRY);
+    }
     if ospab::early_init(arg0, arg1, arg2) {
         return;
     }

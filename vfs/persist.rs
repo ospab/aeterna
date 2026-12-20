@@ -25,7 +25,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{DirEntry, FileSystem};
+use super::{DirEntry, FileSystem, Times};
 use super::aeternafs as aefs;
 use super::disk_sync;
 use super::ramfs::{RamFs, RamNode};
@@ -62,6 +62,9 @@ impl FileSystem for SwitchFs {
     fn stat(&self, path: &str) -> Option<DirEntry> { self.t().stat(path) }
     fn remove(&self, path: &str) -> bool { self.t().remove(path) }
     fn rename(&self, from: &str, to: &str) -> bool { self.t().rename(from, to) }
+    fn truncate(&self, path: &str, size: usize) -> bool { self.t().truncate(path, size) }
+    fn times(&self, path: &str) -> Option<Times> { self.t().times(path) }
+    fn set_times(&self, path: &str, atime: i64, mtime: i64) -> bool { self.t().set_times(path, atime, mtime) }
 }
 
 // ─── Result of the boot-time setup ──────────────────────────────────────────

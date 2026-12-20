@@ -21,9 +21,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
+#[cfg(test)]
+mod image_qa;
+
 const TMT_MAGIC: [u8; 8] = [b'T', b'M', b'T', 0x01, 0, 0, 0, 0];
 const TMT_VERSION: u32 = 1;
 const TMT_HEADER_SIZE: usize = 156;
+const BOOT_SET_MAGIC: &[u8; 8] = b"AETPKG1\0";
+const BOOT_SET_ZLIB_MAGIC: &[u8; 8] = b"AETPKZ1\0";
 const ARCH_DIR: &str = "x86_64";
 
 type Res<T> = Result<T, String>;
@@ -35,6 +40,7 @@ fn main() {
         Some("pack") => cmd_pack(&args[1..]),
         Some("list") => cmd_list(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
+        Some("bootset") => cmd_bootset(&args[1..]),
         Some("repo") => cmd_repo(&args[1..]),
         _ => {
             usage();
@@ -54,6 +60,7 @@ fn usage() {
   tmt pack <manifest.toml> [-o OUTDIR]
   tmt list <file.tmt>
   tmt verify <file.tmt>
+  tmt bootset [--zlib] <out.tpa> <file.tmt>...
   tmt repo add <repo-dir> <file.tmt>...
   tmt repo index <repo-dir>
   tmt repo sign <repo-dir> [--key FILE]
@@ -152,10 +159,14 @@ struct Manifest {
     description: String,
     arch: String,
     depends: Vec<String>,
+    /// GUI flag: "true", "false", "both", "gui", "cli", etc.
+    gui: String,
     /// "" (ordinary package) or "system": files go to the EFI System Partition (kernel and
     /// loaders), dest is one of esp:kernel, esp:loader, esp:bios.
     kind: String,
     files: Vec<(String, String)>, // (src, dest)
+    /// What the programs of the package may do without asking (docs/en/rights.md).
+    rights: Vec<String>,
     /// `[driver]` table: match rules (`pci:VVVV:DDDD`, `pci-class:CC:SS`, hex) and the
     /// executable (default: the first file). A package with rules is a driver package.
     driver_match: Vec<String>,
@@ -277,6 +288,7 @@ fn parse_manifest(text: &str) -> Res<Manifest> {
                 "description" => m.description = unquote(v).map_err(ctx)?,
                 "arch" => m.arch = unquote(v).map_err(ctx)?,
                 "depends" => m.depends = parse_str_array(v).map_err(ctx)?,
+                "rights" => m.rights = parse_str_array(v).map_err(ctx)?,
                 "kind" => {
                     m.kind = unquote(v).map_err(ctx)?;
                     if m.kind != "system" && m.kind != "normal" {
@@ -284,6 +296,14 @@ fn parse_manifest(text: &str) -> Res<Manifest> {
                     }
                     if m.kind == "normal" {
                         m.kind.clear();
+                    }
+                }
+                "gui" => {
+                    let v = v.trim();
+                    if v == "true" || v == "false" {
+                        m.gui = v.to_string();
+                    } else {
+                        m.gui = unquote(v).map_err(ctx)?;
                     }
                 }
                 _ => return Err(ctx(format!("unknown key `{}`", k))),
@@ -307,6 +327,17 @@ fn valid_driver_match(r: &str) -> bool {
     match p.as_slice() {
         ["pci", v, d] => hex(v, 4) && hex(d, 4),
         ["pci-class", c, s] => hex(c, 2) && hex(s, 2),
+        _ => false,
+    }
+}
+
+/// The same lines as `valid_line` in core/rights.rs.
+fn valid_right(r: &str) -> bool {
+    let (word, rest) = r.split_once(' ').unwrap_or((r, ""));
+    match word {
+        "net" => !rest.contains(' '),
+        "processes" | "files" | "session" => rest.is_empty(),
+        "read" | "write" => rest.starts_with('/') || rest.starts_with("~/"),
         _ => false,
     }
 }
@@ -429,6 +460,56 @@ fn meta_field<'a>(meta: &'a str, key: &str) -> &'a str {
     meta.lines().find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('='))).unwrap_or("")
 }
 
+/// Embed validated application packages as one boot module without changing their bytes or trust.
+fn cmd_bootset(args: &[String]) -> Res<()> {
+    let compress = args.first().is_some_and(|s| s == "--zlib");
+    let args = if compress { &args[1..] } else { args };
+    let (output, inputs) = args.split_first().ok_or("usage: tmt bootset [--zlib] <out.tpa> <file.tmt>...")?;
+    if inputs.is_empty() {
+        return Err("a boot package set needs at least one package".into());
+    }
+    let count = u32::try_from(inputs.len()).map_err(|_| "too many packages for boot-set format")?;
+    let mut bundle = Vec::from(BOOT_SET_MAGIC.as_slice());
+    bundle.extend_from_slice(&count.to_le_bytes());
+    let mut names = std::collections::BTreeSet::new();
+    for path in inputs {
+        let data = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        if data.get(8..12) != Some(TMT_VERSION.to_le_bytes().as_slice()) {
+            return Err(format!("{path}: unsupported TMT format"));
+        }
+        let item = read_tmt(&data).map_err(|e| format!("{path}: {e}"))?;
+        if data.len() != TMT_HEADER_SIZE + le32(&data, 116) + le32(&data, 120) {
+            return Err(format!("{path}: unexpected trailing bytes"));
+        }
+        if item.arch != 1 || item.name.is_empty() || item.version.is_empty() {
+            return Err(format!("{path}: invalid x86-64 package metadata"));
+        }
+        if item.name == "ospab-base" || meta_field(&item.meta, "kind") == "system" {
+            return Err(format!("{path}: system updates are not boot application packages"));
+        }
+        if !names.insert(item.name.clone()) {
+            return Err(format!("{path}: duplicate package {}", item.name));
+        }
+        let len = u32::try_from(data.len()).map_err(|_| format!("{path}: TMT too large"))?;
+        bundle.try_reserve(4 + data.len()).map_err(|_| format!("{path}: no memory for boot package set"))?;
+        bundle.extend_from_slice(&len.to_le_bytes());
+        bundle.extend_from_slice(&data);
+    }
+    let expanded_len = bundle.len();
+    if compress {
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bundle, 6);
+        if compressed.len().saturating_add(16) < expanded_len {
+            let mut wrapped = Vec::from(BOOT_SET_ZLIB_MAGIC.as_slice());
+            wrapped.extend_from_slice(&(expanded_len as u64).to_le_bytes());
+            wrapped.extend_from_slice(&compressed);
+            bundle = wrapped;
+        }
+    }
+    fs::write(output, &bundle).map_err(|e| format!("{output}: {e}"))?;
+    println!("packed {count} boot packages ({} bytes, {expanded_len} unpacked) -> {output}", bundle.len());
+    Ok(())
+}
+
 // --- pack / list / verify ---------------------------------------------------
 
 fn cmd_pack(args: &[String]) -> Res<()> {
@@ -484,6 +565,21 @@ fn cmd_pack(args: &[String]) -> Res<()> {
     if files.is_empty() {
         return Err("manifest lists no files".into());
     }
+    if let Some((d, _)) = files.iter().find(|(d, _)| d.starts_with("/usr/lib/rights/")) {
+        return Err(format!("dest `{}`: use the key `rights`", d));
+    }
+    if !m.rights.is_empty() {
+        if let Some(r) = m.rights.iter().find(|r| !valid_right(r)) {
+            return Err(format!("rights `{}`: use net, net HOST, read PATH, write PATH, files, processes or session", r));
+        }
+        let programs: Vec<String> = files.iter().filter_map(|(d, _)| d.strip_prefix("/usr/bin/")).map(String::from).collect();
+        if programs.is_empty() {
+            return Err("`rights` needs a program in /usr/bin".into());
+        }
+        for p in programs {
+            files.push((format!("/usr/lib/rights/{}", p), format!("{}\n", m.rights.join("\n")).into_bytes()));
+        }
+    }
     if !m.driver_match.is_empty() {
         if m.kind == "system" {
             return Err("a system package cannot be a driver package".into());
@@ -515,6 +611,9 @@ fn cmd_pack(args: &[String]) -> Res<()> {
     }
     if !m.depends.is_empty() {
         meta.push(("depends", m.depends.join(",")));
+    }
+    if !m.gui.is_empty() {
+        meta.push(("gui", m.gui.clone()));
     }
     if !m.driver_match.is_empty() {
         meta.push(("driver_match", m.driver_match.join(",")));

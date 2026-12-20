@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# C compiler wrapper for ospab.os (static ring-3 programs against sysroot/, see
+# docs/en/dev/c-programs.md). Run in WSL/Linux after scripts/build-libc.sh.
+#
+#   scripts/oos-cc hello.c -o hello          compile and link
+#   scripts/oos-cc -c foo.c -o foo.o         compile only (also -S, -E)
+#
+# Env: OOS_CC (default clang), OOS_SYSROOT (default <repo>/sysroot).
+# Everything else is passed to the compiler. Without -c/-S/-E it links statically with the
+# musl start files and scripts/../libc/oos.ld (installed as sysroot/lib/oos.ld).
+set -e
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SYSROOT="${OOS_SYSROOT:-$HERE/../sysroot}"
+CC="${OOS_CC:-clang}"
+[ -f "$SYSROOT/lib/libc.a" ] || { echo "oos-cc: $SYSROOT/lib/libc.a missing, run scripts/build-libc.sh" >&2; exit 1; }
+
+CFLAGS=(--target=x86_64-unknown-none-elf -nostdlibinc -isystem "$SYSROOT/include"
+        -fno-pic -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables)
+
+compile_only=0
+for a in "$@"; do
+    case "$a" in -c|-S|-E) compile_only=1 ;; esac
+done
+
+if [ "$compile_only" = 1 ]; then
+    exec "$CC" "${CFLAGS[@]}" "$@"
+fi
+
+# Compiler support library (128-bit division, etc.), if the toolchain has one.
+RT="$("$CC" --target=x86_64-unknown-none-elf --print-libgcc-file-name 2>/dev/null || true)"
+[ -f "$RT" ] || RT="$(gcc -print-libgcc-file-name 2>/dev/null || true)"
+[ -f "$RT" ] || RT=""
+
+exec "$CC" "${CFLAGS[@]}" -static -nostdlib -nostartfiles -fuse-ld=lld \
+    -Wl,-T,"$SYSROOT/lib/oos.ld" -Wl,-z,norelro -Wl,--gc-sections -Wl,--no-dynamic-linker \
+    "$SYSROOT/lib/crt1.o" "$SYSROOT/lib/crti.o" \
+    "$@" \
+    -L"$SYSROOT/lib" -lc $RT "$SYSROOT/lib/crtn.o"
