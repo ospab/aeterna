@@ -31,6 +31,7 @@ there is not downloaded again. The program is compiled in `/tmp/oos-ports`.
 | `tcc` | 0.9.27 | LGPL-2.1 |
 | `openssl` | 3.5.10 | Apache-2.0 |
 | `openssh` | 10.6p2 | OpenSSH |
+| `aeterna-sshd` | 0.1.0 | AGPL-3.0-only, libssh LGPL-2.1-or-later |
 | `zlib` | 1.4 | Zlib |
 | `zstd` | 1.6.0 | BSD-3-Clause |
 | `libpng` | 1.6.59 | libpng-2.0 |
@@ -61,6 +62,8 @@ through a trusted channel. Try `ssh -4 -T -o StrictHostKeyChecking=yes user@host
 This port ships the client for IPv4 and password authentication. Private-key
 authentication needs file permission reporting that preserves OpenSSH's checks.
 The package has no SSH server, file transfer client or agent.
+
+See [SSH server](ssh-server.md) to accept SSH connections into AETERNA.
 
 The `zlib` build stages `libz.a`, headers and `zlib.pc` under `$OOS_WORK/zlib/dest/usr`
 (default `/tmp/oos-ports/zlib/dest/usr`). Both `pngcheck` and `libpng` build against this

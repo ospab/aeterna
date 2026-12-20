@@ -234,7 +234,8 @@ Implementation: `core/tty.rs`, `core/syscall/kcmd.rs`; wrappers in `user/liboos/
 | 408 | tty_ctl | fd (a Tty descriptor), op, a, b → value |
 | 409 | kcmd | req*, req_len → exit status of the command. Needs Spawn or System, and the rights of the session |
 | 410 | rights | op, a, b, c → value. Needs the rights of the session ([Rights](rights.md)) |
-| 411 | account | op, req*, req_len, out*, out_cap → length of the answer. Needs the rights of the session ([Users and login](accounts.md)) |
+| 411 | account | op, req*, req_len, out*, out_cap → length of the answer. Operations 0–8 need the rights of the session ([Users and login](accounts.md)) |
+| 422 | pty_create | fds_out* (three u32) → 0. Allocates the same descriptors as 407 without registering a console server. The creator can use tty_ctl operations 4, 5 and 7 on this terminal |
 
 `account`: `req` holds the fields, separated by NUL bytes. If the answer is no, the result is -2 and
 `out` holds the reason, ended by a NUL byte.
@@ -250,6 +251,7 @@ Implementation: `core/tty.rs`, `core/syscall/kcmd.rs`; wrappers in `user/liboos/
 | 6 | name, own password | remove a user |
 | 7 | | lock: a shell that gets the console asks for the password |
 | 8 | | log in without a password where the settings allow it |
+| 9 | | return the current user's name in an ordinary session, including to a restricted program. Writes the name without a NUL terminator and returns its length. Requires enough output space |
 
 The slave works with `read`, `write`, `dup`, `spawn` (fd maps) like any descriptor. `read` sleeps
 until the console server has written input; it returns 0 at end of input (a flag set by op 5, or

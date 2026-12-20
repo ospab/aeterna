@@ -22,6 +22,7 @@
 //! (core/rights.rs, `elevate`); the call waits for the answer.
 //! | 7 | | lock: a shell that gets the console asks for the password |
 //! | 8 | | log in without a password where the settings allow it |
+//! | 9 | | return the current user's name in an ordinary session, also for restricted programs |
 
 use alloc::format;
 use alloc::string::String;
@@ -34,6 +35,18 @@ use crate::userspace::plum::account as acc;
 use super::SyscallError as E;
 
 pub fn account(op: u64, req: u64, req_len: u64, out: u64, out_cap: u64) -> i64 {
+    if op == 9 {
+        let Some(user) = rights::user().filter(|_| !rights::changes_system()) else {
+            return E::PermissionDenied as i64;
+        };
+        if req_len != 0 || out_cap < user.name.len() as u64 {
+            return E::InvalidArgument as i64;
+        }
+        return match usercopy::copy_to_user(out, user.name.as_bytes()) {
+            Ok(()) => user.name.len() as i64,
+            Err(e) => E::from(e) as i64,
+        };
+    }
     if !rights::full() { return E::PermissionDenied as i64; }
     if !usercopy::range_ok(out, out_cap as usize) { return E::BadAddress as i64; }
     let req = if req_len == 0 { Vec::new() } else {

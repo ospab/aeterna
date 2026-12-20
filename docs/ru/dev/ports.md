@@ -31,6 +31,7 @@ ports/port.sh build all
 | `tcc` | 0.9.27 | LGPL-2.1 |
 | `openssl` | 3.5.10 | Apache-2.0 |
 | `openssh` | 10.6p2 | OpenSSH |
+| `aeterna-sshd` | 0.1.0 | AGPL-3.0-only, libssh LGPL-2.1-or-later |
 | `zlib` | 1.4 | Zlib |
 | `zstd` | 1.6.0 | BSD-3-Clause |
 | `libpng` | 1.6.59 | libpng-2.0 |
@@ -62,6 +63,8 @@ bash ports/port.sh build curl wget libpng pngcheck
 Порт поддерживает IPv4 и вход по паролю. Для входа по закрытому ключу нужна
 поддержка прав доступа к файлам, совместимая с проверками OpenSSH. В пакет входит
 только клиент `ssh`.
+
+Для входящих подключений к AETERNA см. [Сервер SSH](ssh-server.md).
 
 Сборка `zlib` кладёт `libz.a`, заголовки и `zlib.pc` в `$OOS_WORK/zlib/dest/usr`
 (по умолчанию `/tmp/oos-ports/zlib/dest/usr`). `pngcheck` и `libpng` используют эту целевую

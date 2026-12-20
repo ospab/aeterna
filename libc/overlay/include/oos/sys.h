@@ -51,6 +51,7 @@ extern "C" {
 #define OOS_SYS_WAIT          405
 #define OOS_SYS_GETPPID       406
 #define OOS_SYS_TTY_CTL       408
+#define OOS_SYS_ACCOUNT       411
 #define OOS_SYS_SOCKET        412
 #define OOS_SYS_SOCK_CTL      413
 #define OOS_SYS_SOCK_WRITE    414
@@ -61,6 +62,7 @@ extern "C" {
 #define OOS_SYS_SET_TIMES     419
 #define OOS_SYS_SOCKETPAIR    420
 #define OOS_SYS_FILE_SYNC     421
+#define OOS_SYS_PTY_CREATE    422
 #define OOS_SYS_SET_FS_BASE   380
 #define OOS_SYS_CLOCK_REAL_NS 381
 #define OOS_SYS_FUTEX_WAIT    382

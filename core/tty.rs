@@ -29,6 +29,8 @@ does not spin. `isatty` is true for the slave (`fcntl` kind 5).
   9 GET_FG              -> number of pids in the foreground set
 
 The calls marked (consoled) need the Framebuf or System capability.
+Syscall 422 creates a private terminal without becoming the console server.
+Its creator can use INTR, EOF and SET_SIZE on it.
 */
 
 use alloc::sync::Arc;
@@ -51,6 +53,7 @@ pub struct Tty {
     pub input: Arc<Pipe>,
     /// clients write, consoled reads.
     pub output: Arc<Pipe>,
+    private_owner: Option<u32>,
     mode: AtomicU32,
     size: AtomicU32,
     eof: AtomicBool,
@@ -96,12 +99,13 @@ fn privileged() -> bool {
     scheduler::has_capability(Capability::Framebuf) || scheduler::has_capability(Capability::System)
 }
 
-fn new_tty() -> Option<(Arc<Tty>, Arc<Ofd>, Arc<Ofd>)> {
+fn new_tty(private_owner: Option<u32>) -> Option<(Arc<Tty>, Arc<Ofd>, Arc<Ofd>)> {
     let input = Pipe::new()?;
     let output = Pipe::new()?;
     let tty = Arc::new(Tty {
         input: input.clone(),
         output: output.clone(),
+        private_owner,
         mode: AtomicU32::new(0),
         size: AtomicU32::new(80 << 16 | 25),
         eof: AtomicBool::new(false),
@@ -118,10 +122,18 @@ pub fn tty_create(out_ptr: u64) -> i64 {
     if !privileged() {
         return E::PermissionDenied as i64;
     }
+    create(out_ptr, None)
+}
+
+pub fn pty_create(out_ptr: u64) -> i64 {
+    create(out_ptr, Some(scheduler::current_pid()))
+}
+
+fn create(out_ptr: u64, private_owner: Option<u32>) -> i64 {
     if !usercopy::range_ok(out_ptr, 12) {
         return E::BadAddress as i64;
     }
-    let (tty, mout, min) = match new_tty() {
+    let (tty, mout, min) = match new_tty(private_owner) {
         Some(t) => t,
         None => return E::OutOfMemory as i64,
     };
@@ -159,7 +171,9 @@ pub fn tty_create(out_ptr: u64) -> i64 {
     }
     // A terminal window of the desktop does not make the desktop the console server.
     let (me, console) = (scheduler::current_pid(), console_pid());
-    if !crate::core::superprogram::is(me) && (console == 0 || console == me || !scheduler::task_alive(console)) {
+    if private_owner.is_none() && !crate::core::superprogram::is(me)
+        && (console == 0 || console == me || !scheduler::task_alive(console))
+    {
         CONSOLE_PID.store(me, Ordering::Relaxed);
         READY.store(false, Ordering::Relaxed);
     }
@@ -222,6 +236,7 @@ pub fn tty_ctl(fd: u64, op: u64, a: u64, b: u64) -> i64 {
         Kind::Tty(t) => t,
         _ => return E::WrongType as i64,
     };
+    let controls_terminal = || privileged() || t.private_owner == Some(scheduler::current_pid());
     match op {
         1 => t.mode.load(Ordering::Relaxed) as i64,
         2 => {
@@ -250,7 +265,7 @@ pub fn tty_ctl(fd: u64, op: u64, a: u64, b: u64) -> i64 {
             0
         }
         4 => {
-            if !privileged() {
+            if !controls_terminal() {
                 return E::PermissionDenied as i64;
             }
             let (set, n) = *t.fg.lock();
@@ -264,7 +279,7 @@ pub fn tty_ctl(fd: u64, op: u64, a: u64, b: u64) -> i64 {
             killed
         }
         5 => {
-            if !privileged() {
+            if !controls_terminal() {
                 return E::PermissionDenied as i64;
             }
             t.eof.store(true, Ordering::Release);
@@ -273,14 +288,14 @@ pub fn tty_ctl(fd: u64, op: u64, a: u64, b: u64) -> i64 {
         }
         6 => t.size.load(Ordering::Relaxed) as i64,
         7 => {
-            if !privileged() {
+            if !controls_terminal() {
                 return E::PermissionDenied as i64;
             }
             t.size.store(((a as u32 & 0xFFFF) << 16) | (b as u32 & 0xFFFF), Ordering::Relaxed);
             0
         }
         8 => {
-            if !privileged() {
+            if !privileged() || t.private_owner.is_some() {
                 return E::PermissionDenied as i64;
             }
             READY.store(true, Ordering::Relaxed);

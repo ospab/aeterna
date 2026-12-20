@@ -294,6 +294,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     // Terminals for the ring-3 console server, and the kernel command bridge
     (407, |a| crate::core::tty::tty_create(a.arg1)),
     (408, |a| crate::core::tty::tty_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
+    (422, |a| crate::core::tty::pty_create(a.arg1)),
     (409, |a| kcmd::kcmd(a.arg1, a.arg2)),
     (410, |a| rights_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
     (411, |a| account::account(a.arg1, a.arg2, a.arg3, a.arg4, a.arg5)),
