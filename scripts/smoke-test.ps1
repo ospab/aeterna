@@ -31,8 +31,12 @@
     none (default), hda, ac97 or es1370. Uses a null audio backend.
 .PARAMETER TimeoutSec
     Seconds to wait for the console-ready marker (default 120).
+.PARAMETER Cpus
+    Number of virtual CPUs (default 1).
 .PARAMETER Commands
     Shell commands typed after boot, each followed by Enter.
+.PARAMETER CommandGapMs
+    Wait between guest shell commands in milliseconds (default 1500).
 .PARAMETER Shutdown
     Type `shutdown` at the end; FAIL if QEMU has not exited within 20 s.
 #>
@@ -49,7 +53,11 @@ param(
     [string]$Audio = 'none',
     [ValidateRange(10, 3600)]
     [int]$TimeoutSec = 120,
+    [ValidateRange(1, 16)]
+    [int]$Cpus = 1,
     [string[]]$Commands = @(),
+    [ValidateRange(0, 60000)]
+    [int]$CommandGapMs = 1500,
     [switch]$Shutdown
 )
 
@@ -65,7 +73,6 @@ $OutRoot         = if ($env:OSPAB_SMOKE_OUT) { $env:OSPAB_SMOKE_OUT } else { Joi
 $PlumPromptLine  = '[TERM] prompt drawn, reading line'
 $Ring3StartLine  = '[CONSOLE] ring-3 console is up'
 $KeyDelayMs      = 60     # gap between keystrokes
-$CommandGapMs    = 1500   # time for the shell to run each typed command
 $ShutdownWaitSec = 20
 
 # Character -> QEMU sendkey name (letters and digits are handled separately).
@@ -171,7 +178,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "qemu-img failed to create $DiskImg" }
     }
 
-    $qemuArgs = @('-m', '512M', '-accel', 'tcg,tb-size=64', '-no-reboot', '-display', 'none')
+    $qemuArgs = @('-m', '512M', '-smp', "$Cpus", '-accel', 'tcg,tb-size=64', '-no-reboot', '-display', 'none')
     if ($Firmware -eq 'uefi') {
         $qemuArgs += @('-drive', "if=pflash,format=raw,readonly=on,file=$PflashFw")
     }

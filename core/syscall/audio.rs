@@ -38,7 +38,7 @@ pub fn audio_open(rate: u64, channels: u64) -> i64 {
     if !crate::drivers::audio::is_ready() {
         return E::NotSupported as i64;
     }
-    match mixer::open(scheduler::current_pid(), rate as u32, channels as u8) {
+    match mixer::open(scheduler::current_process_id(), rate as u32, channels as u8) {
         Ok(id) => id as i64,
         Err(e) => e,
     }
@@ -47,7 +47,7 @@ pub fn audio_open(rate: u64, channels: u64) -> i64 {
 /// 272: queue samples; returns the bytes accepted (whole frames, possibly 0 when the buffer
 /// is full). Never blocks.
 pub fn audio_write(stream: u64, ptr: u64, bytes: u64) -> i64 {
-    let pid = scheduler::current_pid();
+    let pid = scheduler::current_process_id();
     let total = (bytes as usize).min(MAX_WRITE);
     if !usercopy::range_ok(ptr, total) {
         return E::BadAddress as i64;
@@ -75,7 +75,7 @@ pub fn audio_write(stream: u64, ptr: u64, bytes: u64) -> i64 {
 /// 273: frames (at the stream's own rate) not yet played by the mixer. The device holds up
 /// to about 60 ms more.
 pub fn audio_queued(stream: u64) -> i64 {
-    match mixer::queued(stream as usize, scheduler::current_pid()) {
+    match mixer::queued(stream as usize, scheduler::current_process_id()) {
         Ok(n) => n as i64,
         Err(e) => e,
     }
@@ -83,7 +83,7 @@ pub fn audio_queued(stream: u64) -> i64 {
 
 /// 274
 pub fn audio_close(stream: u64) -> i64 {
-    match mixer::close(stream as usize, scheduler::current_pid()) {
+    match mixer::close(stream as usize, scheduler::current_process_id()) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -95,7 +95,7 @@ pub fn audio_volume(stream: u64, vol: u64) -> i64 {
     if vol > 100 {
         return E::InvalidArgument as i64;
     }
-    match mixer::set_volume(stream as usize, scheduler::current_pid(), vol as u8) {
+    match mixer::set_volume(stream as usize, scheduler::current_process_id(), vol as u8) {
         Ok(()) => 0,
         Err(e) => e,
     }
