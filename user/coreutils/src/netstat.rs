@@ -4,12 +4,12 @@
 use alloc::string::String;
 use liboos::fs::{read_proc, ProcReadError};
 
-use crate::netstat_format::{self, SourceError, PROC_PATH};
+use crate::netstat_format::{self, SourceError};
 use crate::{bridge, eprint, puts};
 
 /// Read interface counters in ring 3. Bare netstat uses the bridge for the full view.
 pub(crate) fn run(args: &[String]) -> i32 {
-    let report = netstat_format::report(args, || read_proc(PROC_PATH).map_err(|err| match err {
+    let report = netstat_format::report(args, |path| read_proc(path).map_err(|err| match err {
         ProcReadError::TooLarge => SourceError::TooLarge,
         _ => SourceError::Unavailable,
     }));

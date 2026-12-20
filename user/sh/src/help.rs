@@ -53,9 +53,11 @@ fn topic(args: &[String]) -> Result<&'static str, String> {
             "The heap is already included in used physical memory.\n",
         ),
         "netstat" => concat!(
-            "Usage: netstat [-i | --interfaces | --help]\n",
+            "Usage: netstat [-i | --interfaces | --wifi | --wifi-scan-results | --help]\n",
             "  no arguments     interface, ARP cache and default gateway view (kernel)\n",
             "  -i, --interfaces NIC link and stack RX/TX counters from /proc/net/dev\n",
+            "  --wifi           report Wi-Fi status when available\n",
+            "  --wifi-scan-results show cached Wi-Fi networks without starting a scan\n",
             "  -h, --help       show the command's help\n",
         ),
         "wc" => concat!(

@@ -31,6 +31,9 @@ pub mod sntp;
 pub mod tls;
 pub mod resolver;
 pub mod netconsole;
+// This module remains unregistered until a real backend owns the interface.
+#[allow(dead_code)]
+pub(crate) mod wifi_control;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 

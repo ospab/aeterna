@@ -27,6 +27,7 @@ pub mod screen;
 pub mod audio;
 pub mod http;
 pub mod net;
+pub mod wifi;
 pub mod fs;
 pub mod process;
 pub mod account;

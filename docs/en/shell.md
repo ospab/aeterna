@@ -71,6 +71,22 @@ copies to the remaining outputs.
 driver, link state and stack packet and byte counters. It does not show IP addresses, ARP
 or the gateway; plain `netstat` still gives that full view. See `netstat --help`.
 
+`netstat --wifi` reads one Wi-Fi status snapshot. An unreadable snapshot is an error,
+not evidence that there is no hardware. An initialized driver can report zero interfaces.
+The command does not scan for networks, connect to one, or read credentials.
+The status format is `# aeterna-wifi-status v1` on the first line, followed by
+`interface state` rows ending in newlines. States are `unavailable`, `disconnected`,
+`connecting` and `connected`. The current system has no Wi-Fi status producer.
+
+`netstat --wifi-scan-results` does not start a scan. It reads `/proc/net/wifi-scan`.
+The version 1 header is `# aeterna-wifi-scan v1`. Each newline-terminated row is
+`bssid frequency_mhz rssi_dbm security ssid` with single spaces. A BSSID uses six
+colon-separated lowercase hex octets. The SSID is lowercase hex (up to 32 bytes)
+or `-` for a hidden network. Security classes are `open`, `owe`, `wpa2-personal`,
+`wpa3-personal`, `wpa2-wpa3-personal`, `enterprise`, and `other`. This classification
+is a display hint, not a basis for negotiating authentication. A producer publishes
+one row per BSSID and frequency. The current system has no scan-result producer.
+
 `free` reads one `/proc/meminfo` snapshot directly in ring 3. It reports physical allocator
 memory and the kernel heap in binary units. The heap already counts as used physical
 memory; do not add the two rows. Unavailable or invalid data is reported as an error.

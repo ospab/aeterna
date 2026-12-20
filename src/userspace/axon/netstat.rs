@@ -36,8 +36,8 @@ fn draw_mac(mac: &[u8; 6], color: u32) {
 
 /// Use the same interface view as ring 3; bare netstat keeps the full legacy report.
 pub fn run(args: &[String]) {
-    let report = netstat_format::report(args, || {
-        let snapshot = crate::fs::read_file(netstat_format::PROC_PATH)
+    let report = netstat_format::report(args, |path| {
+        let snapshot = crate::fs::read_file(path)
             .ok_or(netstat_format::SourceError::Unavailable)?;
         // Match liboos::fs::read_proc's single-snapshot bound.
         if snapshot.len() >= 64 * 1024 {
