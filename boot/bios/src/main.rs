@@ -107,10 +107,15 @@ fn boot_kernel(vol: &mut Volume, cfg: &Config, entry: &config::Entry, cmdline: &
     let rsdp = hw::find_rsdp();
 
     // Boot info and everything it points to. Allocate it all before the final memory map.
-    let mut strings = StrArena::new();
+    let strings_len = LOADER_NAME.len() + 1 + cmdline.len() + 1
+        + loaded.iter().fold(0usize, |n, (_, path, args)| {
+            n.saturating_add(path.len()).saturating_add(args.len()).saturating_add(2)
+        });
+    let mut strings = StrArena::new(strings_len);
     let info_phys = plat::alloc_pages(1, PageKind::Reclaim);
-    let mods_phys = plat::alloc_pages(1, PageKind::Reclaim);
-    let mods = unsafe { core::slice::from_raw_parts_mut(mods_phys as *mut Module, loaded.len().min(PAGE as usize / 32)) };
+    let mod_pages = (loaded.len() * core::mem::size_of::<Module>()).div_ceil(PAGE as usize).max(1);
+    let mods_phys = plat::alloc_pages(mod_pages, PageKind::Reclaim);
+    let mods = unsafe { core::slice::from_raw_parts_mut(mods_phys as *mut Module, loaded.len()) };
     for (m, (f, path, args)) in mods.iter_mut().zip(loaded.iter()) {
         *m = Module { phys_addr: f.addr, size: f.size, path: strings.push(path), cmdline: strings.push(args) };
     }

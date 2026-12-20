@@ -28,8 +28,10 @@ pub struct StrArena {
 }
 
 impl StrArena {
-    pub fn new() -> Self {
-        StrArena { base: crate::plat::alloc_pages(2, PageKind::Reclaim), used: 0, cap: 2 * PAGE }
+    pub fn new(capacity: usize) -> Self {
+        let cap = (capacity as u64).max(1);
+        let pages = cap.div_ceil(PAGE) as usize;
+        StrArena { base: crate::plat::alloc_pages(pages, PageKind::Reclaim), used: 0, cap: pages as u64 * PAGE }
     }
 
     pub fn push(&mut self, s: &str) -> u64 {

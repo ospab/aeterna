@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 
 pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_ENTRIES: usize = 32;
-pub const MAX_MODULES: usize = 16;
+pub const MAX_MODULES: usize = 512;
 pub const MAX_CMDLINE: usize = 255;
 
 #[derive(Clone, Copy, PartialEq, Debug)]

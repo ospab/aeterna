@@ -14,9 +14,8 @@
 #   ISO_PATH             - output ISO path (default: isos/ospab-os-v2-N.iso)
 #   SKIP_USER_BUILD      - 1: do not rebuild user/ (use the binaries already in user/target)
 #   ISO_PACKAGES         - space-separated list of packages from apps/dist/ to bundle on the ISO.
-#                          Example: ISO_PACKAGES="desktop testbox ostp"
-#                          A name without a version means the newest one in apps/dist/.
-#                          Leave empty ("") to build an ISO without bundled packages.
+#                          Defaults to every package in apps/dist/. A name without a version means
+#                          the newest one; set to "" to build an ISO without bundled packages.
 #
 # Requires: cargo (nightly, rust-src), dd; for the ISO also xorriso, mtools (mcopy, mmd), mkfs.vfat
 # Documentation: docs/en/building.md
@@ -33,10 +32,8 @@ BUILD_IMAGE=false
 
 # --- Packages to include on the ISO (apps/dist/*.tmt) ---
 # User-configurable: specify which packages from apps/dist/ to bundle into the ISO.
-# Example: ISO_PACKAGES="desktop testbox ostp" (or a file name: desktop-0.2.0.tmt). At most 13.
-# Leave empty ("") to build an ISO without bundled packages.
-ISO_PACKAGES="${ISO_PACKAGES-desktop ostp surf sysmon testbox tomato-gui c-examples lua drv-e1000 drv-rtl8139 tcc calc drift}"
-export ISO_PACKAGES
+# Example: ISO_PACKAGES="desktop testbox ostp" (or a file name: desktop-0.2.0.tmt).
+if [ "${ISO_PACKAGES+x}" = x ]; then export ISO_PACKAGES; fi
 
 # --- Auto-increment ISO number ---
 mkdir -p "$ISOS_DIR"
@@ -216,7 +213,7 @@ for tool in xorriso mcopy mkfs.vfat; do
 done
 echo "--- Creating hybrid ISO ---"
 KERNEL="$KERNEL_BIN" LOADER="$LOADER_EFI" BIOS="$BIOS_IMG" CFG="$PROJECT_ROOT/boot/ospab.cfg" \
-    ISO_PACKAGES="$ISO_PACKAGES" bash "$PROJECT_ROOT/scripts/mkiso.sh" "$ISO_PATH"
+    bash "$PROJECT_ROOT/scripts/mkiso.sh" "$ISO_PATH"
 
 echo ""
 echo "DONE. ISO: $ISO_PATH"

@@ -340,6 +340,13 @@ fn fail(msg: &str) -> ! {
 
 /// Boot the kernel of an `ospab` entry. Does not return.
 fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::Entry, cmdline: &str) -> ! {
+    let mut package_vol = entry.modules.iter()
+        .find(|(path, _)| path.starts_with("/packages/"))
+        .and_then(|(path, _)| fs::find_volume(image, &[path]));
+    let vol = package_vol
+        .as_mut()
+        .and_then(|v| if v.exists(&entry.kernel) { Some(v) } else { None })
+        .unwrap_or(vol);
     println!("Booting '{}' from {} volume", entry.title, vol.kind());
     println!("Build: {}", BUILD_ID);
     let debug = cmdline.split_whitespace().any(|t| t == "debug=1" || t == "debug");
@@ -377,10 +384,15 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
     let rsdp = find_rsdp();
 
     // Boot info and everything it points to.
-    let mut strings = StrArena::new();
+    let strings_len = LOADER_NAME.len() + 1 + cmdline.len() + 1
+        + loaded.iter().fold(0usize, |n, (_, path, args)| {
+            n.saturating_add(path.len()).saturating_add(args.len()).saturating_add(2)
+        });
+    let mut strings = StrArena::new(strings_len);
     let info_phys = alloc_pages(1, OSPAB_RECLAIM_MEMORY);
-    let mods_phys = alloc_pages(1, OSPAB_RECLAIM_MEMORY);
-    let mods = unsafe { core::slice::from_raw_parts_mut(mods_phys as *mut Module, loaded.len().min(PAGE as usize / 32)) };
+    let mod_pages = (loaded.len() * core::mem::size_of::<Module>()).div_ceil(PAGE as usize).max(1);
+    let mods_phys = alloc_pages(mod_pages, OSPAB_RECLAIM_MEMORY);
+    let mods = unsafe { core::slice::from_raw_parts_mut(mods_phys as *mut Module, loaded.len()) };
     for (m, (f, path, args)) in mods.iter_mut().zip(loaded.iter()) {
         *m = Module { phys_addr: f.addr, size: f.size, path: strings.push(path), cmdline: strings.push(args) };
     }

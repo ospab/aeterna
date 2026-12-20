@@ -721,7 +721,7 @@ fn decode_chunked(data: &[u8]) -> alloc::vec::Vec<u8> {
 }
 
 /// Upper bound on a buffered HTTP response.
-const MAX_RESPONSE: usize = 512 * 1024;
+const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 
 /// True once `acc` holds a complete HTTP response (by Content-Length, the
 /// final chunk, or headers-only for HEAD / bodiless statuses). Used to stop
@@ -777,7 +777,7 @@ pub fn cmd_curl(args: &str) {
     if args.is_empty() {
         err("curl: missing URL\n");
         dim("Usage: curl [-IiLvs] [-o file] [-H hdr] [-X method] [-d data] <URL>\n");
-        dim("  -o / --output    write the body to a file (up to 512 KiB)\n");
+        dim("  -o / --output    write the body to a file (up to 64 MiB)\n");
         dim("  -I / --head      HEAD request: print headers only\n");
         dim("  -i / --include   Include response headers in output\n");
         dim("  -v / --verbose   Verbose (show request + response)\n");
@@ -890,6 +890,7 @@ pub fn cmd_curl(args: &str) {
         }
 
         // ── Connect, send, and receive the full response ─────────────────────
+        let mut response_too_large = false;
         let raw: Vec<u8> = 'conn: {
             if use_tls {
                 let mut tls = match crate::userspace::net::tls::handshake::tls_connect(conn, &host) {
@@ -915,11 +916,11 @@ pub fn cmd_curl(args: &str) {
                             break;
                         }
                     }
-                    if http_response_complete(&acc, head_only) { break; }
                     if acc.len() > MAX_RESPONSE {
-                        if !silent { err("curl: response truncated at 512 KiB\n"); }
+                        response_too_large = true;
                         break;
                     }
+                    if http_response_complete(&acc, head_only) { break; }
                 }
                 tls.close();
                 break 'conn acc;
@@ -945,17 +946,21 @@ pub fn cmd_curl(args: &str) {
                             break;
                         }
                     }
-                    if http_response_complete(&acc, head_only) { break; }
                     if acc.len() > MAX_RESPONSE {
-                        if !silent { err("curl: response truncated at 512 KiB\n"); }
+                        response_too_large = true;
                         break;
                     }
+                    if http_response_complete(&acc, head_only) { break; }
                 }
                 crate::userspace::net::tcp::tcp_close(conn);
                 break 'conn acc;
             }
         };
 
+        if response_too_large {
+            if !silent { err("curl: response exceeds the 64 MiB limit\n"); }
+            return;
+        }
         if raw.is_empty() {
             if !silent { err("curl: empty response\n"); }
             return;
@@ -1023,10 +1028,12 @@ pub fn cmd_curl(args: &str) {
         }
 
         // ── Decode body ───────────────────────────────────────────────────────
+        let decoded_body;
         let body = if is_chunked {
-            decode_chunked(body_raw)
+            decoded_body = decode_chunked(body_raw);
+            decoded_body.as_slice()
         } else {
-            body_raw.to_vec()
+            body_raw
         };
 
         // ── Display based on mode ─────────────────────────────────────────────

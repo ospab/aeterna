@@ -41,8 +41,8 @@ wsl.exe -d Debian -e bash -lc 'cd /mnt/d/ospab-projects/ospab.os-v2 && ./build.s
 ## Packages on the ISO
 
 `ISO_PACKAGES` is a space-separated list of packages from `apps/dist/`. A name without a version
-(`desktop`) means the newest file, a file name (`desktop-0.2.0.tmt`) this one. Without the variable
-the list in `build.sh` is used. The live system installs
+(`desktop`) means the newest file, a file name (`desktop-0.2.0.tmt`) this one. Without the variable,
+all packages in `apps/dist/` are included. The live system installs
 these packages at boot (log line `Packages: N from the boot medium installed`), and the installer
 offers them without a network.
 
@@ -52,8 +52,9 @@ ISO_PACKAGES="desktop testbox ostp" ./build.sh
 ISO_PACKAGES="" ./build.sh          # no packages
 ```
 
-- An ISO holds at most 13 packages: the loader takes 16 modules per entry and 3 are used. The
-  script prints a warning and skips the rest.
+- By default, all packages in `apps/dist/` are included. `ISO_PACKAGES` can select a subset or be
+  set to an empty string to omit packages. Each boot entry supports 512 modules (509 packages plus
+  the three core modules). Package files stay in the ISO9660 tree; the UEFI boot image remains small.
 - A name that is not in `apps/dist/` is skipped with a warning.
 - The EFI image inside the ISO must stay under 31 MiB; `scripts/mkiso.sh` stops otherwise.
 - The disk image (`./build.sh image`) contains no packages.

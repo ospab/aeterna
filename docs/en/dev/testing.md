@@ -34,7 +34,7 @@ Details are in [Building](../building.md). Things that matter when testing:
   and the date. Check it when behaviour looks stale. A Windows build and a WSL build that share
   `target/` can leave an old kernel behind.
 - `scripts/mkiso.sh [OUT.iso]` assembles an ISO from already built parts (env `KERNEL`, `LOADER`,
-  `BIOS`, `CFG`, `ISO_ROOT`, `PKG_DIR`). It packs the `.tmt` files from `apps/dist/` (at most 13)
+  `BIOS`, `CFG`, `ISO_ROOT`, `PKG_DIR`). By default it packs all `.tmt` files from `apps/dist/`
   into the ISO for the installer. An old `apps/dist/` ends up in your ISO.
 - `scripts/bios-image.sh [OUT]` builds the BIOS loader image (default
   `boot/bios/target/bios.img`). `scripts/checksum.sh <file> [output-dir]` writes SHA-256,

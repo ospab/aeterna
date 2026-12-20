@@ -13,7 +13,7 @@ use super::types::{BootFile, Framebuffer, MemmapEntry, MemmapIterator, ModuleIte
 use super::ospab_proto::*;
 
 const MAX_MEMMAP: usize = 512;
-const MAX_MODULES: usize = 16;
+const MAX_MODULES: usize = crate::config::MAX_MODULES;
 
 static mut ACTIVE: bool = false;
 static mut HHDM: u64 = 0;

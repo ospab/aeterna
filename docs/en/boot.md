@@ -206,7 +206,7 @@ The id is 1..32 characters of letters, digits, `-`, `_`, `.`, unique.
 | `type` | all | `ospab`, `efi-chainload`, `memtest`, `firmware`, `reboot`, `poweroff`; required |
 | `kernel` | ospab | absolute path of the kernel ELF, default `/boot/KERNEL` |
 | `cmdline` | ospab, memtest | command line, max 255 bytes |
-| `module` | ospab | `<absolute path> [name]`; repeatable, max 16 |
+| `module` | ospab | `<absolute path> [name]`; repeatable, max 512 |
 | `path` | efi-chainload | absolute path of an EFI application on a FAT volume |
 | `hidden` | all | yes: not shown in the menu (can still be `default`) |
 

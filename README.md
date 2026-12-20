@@ -73,8 +73,8 @@ Requirements: Rust nightly with `rust-src`; for the ISO also `xorriso`, `mtools`
 ./build.sh image    # GPT disk image with ospab-boot, no WSL needed
 ```
 
-The build number `N` appears in `uname -a`. `ISO_PACKAGES` selects the packages from
-`apps/dist/` that go on the ISO (at most 13). Details: [docs/en/building.md](docs/en/building.md).
+The build number `N` appears in `uname -a`. By default, all packages from `apps/dist/` go on the ISO.
+`ISO_PACKAGES` can select a subset. Details: [docs/en/building.md](docs/en/building.md).
 
 ## Documentation
 

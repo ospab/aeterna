@@ -36,16 +36,21 @@ cp "$CFG"    "$STAGE/root/boot/ospab.cfg"
 cp "$BIOS"   "$STAGE/root/boot/bios.img"
 
 # Packages for the installer to preinstall offline: apps/dist/*.tmt -> /packages/, each one loaded as
-# a module by the entries that load bios.img (live, desktop, installer, debug). The loader allows
-# 16 modules per entry, 3 are taken, so at most 13 packages are used.
+# a module by the entries that load bios.img (live, desktop, installer, debug). Three core modules
+# are already listed in each entry; the loader supports up to 512 modules total.
 PKG_DIR="${PKG_DIR:-$ROOT/apps/dist}"
 PKGS=""
+MAX_ISO_PACKAGES=509
 
 # Select packages: use explicit $ISO_PACKAGES if defined; otherwise fallback to *.tmt in $PKG_DIR
 if [ -n "${ISO_PACKAGES+x}" ]; then
     PKG_LIST="$ISO_PACKAGES"
 else
-    PKG_LIST="$(ls "$PKG_DIR"/*.tmt 2>/dev/null | xargs -n1 basename 2>/dev/null | head -n 13 || true)"
+    PKG_LIST=""
+    for p in "$PKG_DIR"/*.tmt; do
+        [ -f "$p" ] || continue
+        PKG_LIST="$PKG_LIST $(basename "$p")"
+    done
 fi
 
 if [ -n "$PKG_LIST" ]; then
@@ -63,8 +68,8 @@ if [ -n "$PKG_LIST" ]; then
             echo "WARN: package $pkg not found in $PKG_DIR (skipping)"
             continue
         fi
-        if [ "$N" -ge 13 ]; then
-            echo "WARN: an ISO holds 13 packages; $pkg and the rest are left out"
+        if [ "$N" -ge "$MAX_ISO_PACKAGES" ]; then
+            echo "WARN: an ISO entry holds at most $MAX_ISO_PACKAGES packages; $pkg and the rest are left out"
             break
         fi
         N=$((N + 1))
@@ -85,7 +90,7 @@ fi
 # EFI system image: FAT16 (firmware reads FAT12/16/32 on removable media), payload + 4 MiB, at least
 # 16 MiB. It must stay below 32 MiB: the El Torito sector count is 16 bits (65535 sectors) and
 # some firmware (OVMF) refuses a FAT volume larger than that.
-PAYLOAD_KB=$(du -sk "$STAGE/root" | cut -f1)
+PAYLOAD_KB=$(du -sk "$STAGE/root/EFI" "$STAGE/root/boot" | awk '{ total += $1 } END { print total }')
 IMG_MB=$(( PAYLOAD_KB / 1024 + 4 ))
 [ "$IMG_MB" -lt 16 ] && IMG_MB=16
 [ "$IMG_MB" -gt 31 ] && { echo "payload too big for the 31 MiB EFI image ($PAYLOAD_KB KiB)" >&2; exit 1; }
@@ -94,10 +99,6 @@ dd if=/dev/zero of="$IMG" bs=1M count="$IMG_MB" status=none
 mkfs.vfat -F 16 -n OSPAB "$IMG" >/dev/null
 export MTOOLS_SKIP_CHECK=1
 mmd -i "$IMG" ::/EFI ::/EFI/BOOT ::/EFI/OSPAB ::/boot
-if [ -d "$STAGE/root/packages" ]; then
-    mmd -i "$IMG" ::/packages
-    for p in "$STAGE"/root/packages/p*.tmt; do mcopy -i "$IMG" "$p" ::/packages/; done
-fi
 mcopy -i "$IMG" "$STAGE/root/EFI/BOOT/BOOTX64.EFI"   ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$IMG" "$STAGE/root/EFI/OSPAB/OSPABLDR.EFI" ::/EFI/OSPAB/OSPABLDR.EFI
 mcopy -i "$IMG" "$STAGE/root/boot/KERNEL"            ::/boot/KERNEL
