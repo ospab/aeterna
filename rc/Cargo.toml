@@ -1,0 +1,9 @@
+[package]
+name = "ospab-rc"
+version = "0.1.0"
+edition = "2021"
+autoexamples = false
+
+[[bin]]
+name = "rc"
+path = "src/main.rs"

@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#08090b">
+    <title>AETERNA | ospab FOUNDATION</title>
+    <link rel="stylesheet" crossorigin="anonymous" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,500;0,600;1,300;1,400&amp;family=Inter:wght@300;400;500&amp;display=swap">
+    <style>
+        :root {
+            color-scheme: dark;
+            --bg: #08090b;
+            --ink: #ece9e4;
+            --muted: #82868f;
+            --faint: #4e525a;
+            --brass: #c2a878;
+            --line: #292a2e;
+            --display: "Cormorant Garamond", "Times New Roman", serif;
+            font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+            background: var(--bg);
+            color: var(--ink);
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            min-height: 100vh;
+            isolation: isolate;
+            font-weight: 300;
+            -webkit-font-smoothing: antialiased;
+        }
+        body::before, body::after { content: ""; position: fixed; inset: 0; pointer-events: none; }
+        body::before {
+            z-index: -2;
+            background: radial-gradient(120% 80% at 50% -20%, #c2a8781a 0%, #c2a87808 35%, transparent 70%);
+        }
+        body::after {
+            z-index: -1;
+            --cell: 96px;
+            background-image:
+                repeating-linear-gradient(to right, #ece9e40d 0 1px, transparent 1px var(--cell)),
+                repeating-linear-gradient(to bottom, #ece9e40d 0 1px, transparent 1px var(--cell));
+            mask-image: radial-gradient(90% 70% at 50% 30%, #000 0%, transparent 78%);
+        }
+        a { color: inherit; text-decoration: none; }
+        a:hover { color: var(--ink); }
+        :focus-visible { outline: 1px solid var(--brass); outline-offset: 4px; }
+        .site-header {
+            position: sticky;
+            top: 0;
+            z-index: 1;
+            background: #08090bb3;
+            backdrop-filter: blur(24px);
+            border-bottom: 1px solid #ece9e414;
+        }
+        .header-inner {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 1.25rem;
+            max-width: 72rem;
+            margin: auto;
+            padding: 1.15rem clamp(1.5rem, 4vw, 2.5rem);
+        }
+        .brand { display: flex; align-items: baseline; gap: .75rem; }
+        .brand-name { font: 400 1.5rem var(--display); letter-spacing: .04em; }
+        .brand-rule { width: 1px; height: .75rem; background: #ece9e433; }
+        .brand-sub, nav, .eyebrow, button, .toolbar-label, summary {
+            font-size: .6875rem;
+            font-weight: 400;
+            letter-spacing: .22em;
+            text-transform: uppercase;
+        }
+        .brand-sub, nav { color: var(--muted); }
+        nav { display: flex; flex-wrap: wrap; gap: 2rem; }
+        nav a:hover { text-decoration: underline; text-underline-offset: .35rem; }
+        main { max-width: 72rem; margin: auto; padding: 0 clamp(1.5rem, 4vw, 2.5rem) 3rem; }
+        .intro { padding: clamp(2.3rem, 6vw, 5rem) 0 clamp(1.65rem, 4vw, 3rem); }
+        .eyebrow { display: flex; gap: 1rem; align-items: center; margin: 0; color: var(--brass); }
+        .eyebrow::before { content: ""; width: 2.5rem; height: 1px; background: #c2a87866; }
+        h1 {
+            font-family: var(--display);
+            font-size: clamp(3.5rem, 10.5vw, 8rem);
+            line-height: .92;
+            font-weight: 300;
+            letter-spacing: -.02em;
+            margin: clamp(1.4rem, 4vw, 2.5rem) 0 0;
+        }
+        #viewer {
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+            border: 1px solid var(--line);
+            background: var(--bg);
+        }
+        .toolbar, #key-form, .modifiers {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: .55rem;
+        }
+        .toolbar { padding: .8rem; border-bottom: 1px solid var(--line); }
+        .toolbar-label { color: var(--brass); margin-right: auto; padding: .3rem; }
+        button, select {
+            font: inherit;
+            color: var(--ink);
+            background: #111216;
+            border: 1px solid #38393e;
+            border-radius: 0;
+            padding: .65rem .8rem;
+        }
+        button { font-size: .68rem; letter-spacing: .12em; font-weight: 600; cursor: pointer; }
+        button:hover:not(:disabled) { border-color: #ece9e466; background: #ece9e40d; }
+        button:disabled { opacity: .45; cursor: not-allowed; }
+        #start { border-color: #ece9e44d; }
+        .screen-area {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 12rem;
+            background: #030405;
+            overflow: hidden;
+        }
+        #screen { display: block; max-width: 100%; height: auto; background: #030405; }
+        #viewer:fullscreen { width: 100%; height: 100%; border: 0; overflow: auto; }
+        #viewer:fullscreen .screen-area { flex: 1 1 0; min-height: 0; }
+        #viewer:fullscreen #screen { width: 100%; height: 100%; object-fit: contain; }
+        #viewer:fullscreen .toolbar, #viewer:fullscreen .input-panel,
+        #viewer:fullscreen #status { flex: 0 0 auto; }
+        #status, #input-status, #disk-status { color: var(--muted); font-size: .85rem; }
+        #status { margin: 0; padding: .85rem 1rem; border-top: 1px solid var(--line); }
+        .input-panel { padding: .9rem 1rem; border-top: 1px solid var(--line); }
+        .modifiers label { display: inline-flex; align-items: center; gap: .2rem; font-size: .8rem; }
+        input { accent-color: var(--brass); }
+        #input-status, #disk-status { margin: .45rem 0 0; }
+        details { border: 1px solid var(--line); margin-top: 1rem; padding: 1rem; background: var(--bg); }
+        summary { cursor: pointer; color: var(--muted); }
+        pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; color: var(--muted); }
+        dialog { max-width: min(30rem, calc(100% - 2rem)); border: 1px solid var(--line); background: var(--bg); color: var(--ink); padding: 1.5rem; }
+        dialog::backdrop { background: #08090bbf; backdrop-filter: blur(5px); }
+        dialog h2 { font: 400 2rem var(--display); margin: 0; }
+        dialog p { color: var(--muted); line-height: 1.5; }
+        dialog form { display: flex; justify-content: end; flex-wrap: wrap; gap: .55rem; }
+        @media (max-width: 600px) {
+            body::after { --cell: 52px; }
+            .toolbar-label { width: 100%; }
+            nav { gap: .9rem; }
+            #viewer:fullscreen .input-panel { padding: .45rem; }
+        }
+    </style>
+</head>
+<body>
+    <header class="site-header">
+        <div class="header-inner">
+            <a class="brand" href="https://ospab.org/" aria-label="ospab Foundation home">
+                <span class="brand-name">ospab</span><span class="brand-rule" aria-hidden="true"></span><span class="brand-sub">Foundation</span>
+            </a>
+            <nav aria-label="Project links">
+                <a href="https://ospab.org/#projects">Projects</a>
+                <a href="https://docs.ospab.org/aeterna/">Docs</a>
+                <a href="https://forum.ospab.org/aeterna">Forum</a>
+                <a href="https://github.com/ospab/aeterna">Source</a>
+            </nav>
+        </div>
+    </header>
+    <main>
+        <section class="intro" aria-labelledby="title">
+            <p class="eyebrow">Browser demo</p>
+            <h1 id="title">AETERNA</h1>
+        </section>
+        <section id="viewer" aria-label="AETERNA viewer">
+            <div class="toolbar" aria-label="Viewer controls">
+                <span class="toolbar-label">Display</span>
+                <button id="start" type="button">Load ISO</button>
+                <button id="capture" type="button">Capture mouse</button>
+                <button id="fullscreen" type="button">Fullscreen</button>
+                <button id="save-disk" type="button" disabled>Save disk</button>
+                <button id="restart" type="button" disabled>Restart</button>
+            </div>
+            <div class="screen-area">
+                <canvas id="screen" width="640" height="400" tabindex="0" aria-label="AETERNA screen"></canvas>
+            </div>
+            <p id="status" role="status">Ready to start.</p>
+            <div class="input-panel">
+                <form id="key-form">
+                    <label for="key">Send key</label>
+                    <select id="key" aria-label="Key to send"></select>
+                    <div class="modifiers">
+                        <label><input id="ctrl" type="checkbox"> Ctrl</label>
+                        <label><input id="alt" type="checkbox"> Alt</label>
+                        <label><input id="shift" type="checkbox"> Shift</label>
+                        <label><input id="meta" type="checkbox"> Meta</label>
+                    </div>
+                    <button type="submit">Send</button>
+                </form>
+                <p id="input-status" role="status"></p>
+                <p id="disk-status" role="status"></p>
+                <p id="network-status" role="status"></p>
+            </div>
+            <dialog id="restart-dialog" aria-labelledby="restart-title">
+                <h2 id="restart-title">Restart AETERNA?</h2>
+                <p>Save your work in AETERNA first. Restarting closes open programs and discards anything held only in guest memory.</p>
+                <p id="restart-error" role="status"></p>
+                <form method="dialog">
+                    <button value="cancel" autofocus>Cancel</button>
+                    <button value="restart">Save disk and restart</button>
+                </form>
+            </dialog>
+        </section>
+        <details>
+            <summary>QEMU log</summary>
+            <pre id="log"></pre>
+        </details>
+    </main>
+    <script type="module" src="boot.js"></script>
+</body>
+</html>
