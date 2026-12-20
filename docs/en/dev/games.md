@@ -274,7 +274,8 @@ There is no vertical sync and no flip. You wait yourself.
   `apps/beeb/src/keymap.rs`). The scancode table is in the liboos reference.
 - Arrow keys arrive with `extended = true`. The same codes with `extended = false` are the keypad.
 - Offer a quit key (Esc or F12). Ctrl+C always works, but it does not let you save or clean up.
-- There is no mouse interface for ring 3. Games are keyboard only.
+- The mouse is read with `screen::mouse_poll` while the program owns the screen
+  ([liboos reference](liboos.md), "Screen"). `drift` and `beeb` use only the keyboard.
 
 ## Sound
 
@@ -306,7 +307,7 @@ There is no vertical sync and no flip. You wait yourself.
   about 12 MiB plus `w * h * 4` bytes, tries the native size and falls back to 1/2, 1/3, 1/4.
 - The VM needs the RAM for it. [drift](../drift.md) quotes about 32 MiB of heap for its 1080p
   default.
-- The stack is 64 KiB. Large arrays belong on the heap.
+- The stack is 1 MiB. Large arrays belong on the heap.
 
 ## Performance of a software renderer
 

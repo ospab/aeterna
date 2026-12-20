@@ -1,31 +1,97 @@
 # Graphical session: architecture
 
 The GUI is the crate `gui/` (`oos-ui`, `no_std` + `alloc`). Everything is drawn in software
-into ARGB8888 surfaces. There is no GPU path. The kernel only copies finished pixels to the
-framebuffer.
+into ARGB8888 surfaces. There is no GPU path.
 
-Start it with the `desktop` command, or boot with the kernel parameter `session=desktop`.
-Log out (launcher menu) returns to the console.
+The desktop is the ring-3 package `desktop` (`apps/desktop`, version 0.3.0). Install it with
+`tomato install desktop` and run `desktop`. With the kernel parameter `session=desktop`, or the
+same line in `/etc/login.conf`, it starts instead of the console. If nobody is logged in, it shows
+the login form first ([Users and login](accounts.md)).
+
+![Files, the editor and the terminal on the desk](../../gui/mockups/desk.png)
+
+## The desk
+
+The desk is a plane without an end. Every window has a place on it, and windows do not overlap
+(a dialog lies on its window). The screen is a camera over the plane. The desk starts empty.
+There is no task bar, no tray and no minimise. What replaces them:
+
+- The prompt (`Æ`, the Windows key): one line that finds programs, settings pages, files
+  (`/path`) and session actions. Any other text can be run as a command in a terminal window.
+- Markers: a label on the screen edge for each window out of view, on the side where it lies.
+  A click goes there.
+- The overview (`Æ` + Space): the whole desk at once. Windows are picked and moved there.
+- The corner: position and scale (can be switched off) and the clock.
+
+| Key | Action |
+|---|---|
+| `Æ` | open the prompt |
+| `Æ` + arrow | go to the next window on that side |
+| `Æ` + Shift + arrow | move the window to that side |
+| an arrow held while a window opens | the window opens on that side of the active one |
+| `Æ` + Space | see the whole desk, and back |
+| `Æ` + Enter | fill the screen above the bottom bar, or the old size |
+| `Æ` + Tab | the window used before |
+| `Æ` + Home | the middle of the desk |
+| `Æ` + Q, Alt + F4 | close the window |
+| `Æ` + L | lock the screen |
+| `Æ` + T, F, E, W, P, M, S | Terminal, Files, Text Editor, Surf, Packages, System Monitor, Settings |
+| wheel on the desk | zoom (with `Æ`: anywhere) |
+| drag the desk | look around (middle button: anywhere; a middle click without a drag goes to the window) |
+| double click on the desk | open something at that place |
+| Ctrl + Alt + Backspace | end a desktop that hangs |
+
+Settings > Keys shows the same list from the same table (`KEYS` in `gui/src/desktop.rs`, `APPS`
+in `apps/desktop/src/shell.rs`).
+
+Ctrl+C is an ordinary key in the desktop: it copies, or ends the command in a terminal window.
+The desktop is a superprogram ([System calls](syscall-abi.md), `superprogram`).
+
+## Style
+
+Settings > Look changes the style. It applies at once and is saved in
+`~/.config/desktop.conf`. Who has no such file gets the style of `/etc/desktop.conf`, which the
+login form has too:
+
+| Line | Values |
+|---|---|
+| `theme=` | `day`, `night` |
+| `accent=` | `blue`, `teal`, `orange`, `red`, `violet`, `grey` |
+| `background=` | `waves` (default), `clouds`, `contours`, `grid`, `plain` |
+| `place=` | `yes`, `no`: position and scale in the corner |
+
+`gui/src/style.rs` reads and writes these lines, `theme.rs` makes the colours from them.
+Window greys are neutral. The accent is the only colour; it also picks the colours of the
+background.
+
+`waves`, `clouds` and `contours` are computed, not stored (`backdrop.rs`): one tile of the size of
+the screen whose edges fit together. Painting copies rows of the tile, shifted by a part of the
+camera position, so the background has no end and costs the same as a plain copy.
 
 ## Layers
 
 | Layer | Modules | Job |
 |---|---|---|
-| Pixels | `surface`, `canvas`, `blend`, `shadow`, `damage` | Surfaces, clipping, anti-aliased shapes, soft shadows, damage lists |
+| Pixels | `surface`, `canvas`, `blend`, `shadow`, `damage` | Surfaces, clipping, anti-aliased shapes, damage lists |
 | Text | `text`, `fonts` | fontdue rasteriser, glyph cache, kerning, Inter + JetBrains Mono (bundled) |
-| Design | `theme`, `icons` | Tokens (colours, radii, spacing, type scale, motion), vector icons |
+| Design | `theme`, `style`, `backdrop`, `icons` | Colours, sizes, the style the user chose, backgrounds, vector icons |
 | Widgets | `ui`, `menu` | Retained widget tree, layout, input, focus, per-widget damage |
 | Application API | `app` | `Application`, `Ctx`, `WindowSpec`, dialogs, timers, clipboard, `Platform` |
-| Window | `window` | Client-side window: surface, title bar, chrome buttons, protocol glue |
+| Window | `window` | Client-side window: surface, title strip, protocol glue |
 | Protocol | `proto` | Messages between apps and the window manager |
-| Window manager | `desktop`, `session` | Compositor, stacking, focus, top bar, dock, launcher, Alt+Tab |
+| Window manager | `desktop`, `session` | Places, camera, focus, prompt, markers, compositor |
 
-The split that matters: apps use only `app` and the widget types it re-exports. The window
-manager (`desktop`) and the session loop never appear in app code.
+Apps use only `app` and the widget types it re-exports. The window manager (`desktop`) and the
+session loop never appear in app code.
+
+The desk does not know any program. It reports `ShellAction` (the prompt text changed, entry
+number n was chosen, a key) and the program `desktop` answers with a list of entries. Every entry
+on the screen and the code it runs come from one table, `apps/desktop/src/shell.rs`.
 
 ## Processes today
 
-One kernel thread runs everything (`src/userspace/axon/desktop/`):
+One ring-3 process runs everything: the window manager and all applications
+(`apps/desktop/src/`). It owns the screen (`screen_acquire`), the raw keyboard and the mouse.
 
 ```
 keyboard / mouse ──> Session::input ──> Desktop (WM) ──ToClient──> Bus
@@ -39,16 +105,26 @@ keyboard / mouse ──> Session::input ──> Desktop (WM) ──ToClient─�
 
 Per frame (`Session::frame`):
 
-1. Device input goes to the window manager. It handles chrome, focus and shortcuts itself;
-   everything else becomes `ToClient::Input` for the window under the pointer or the focused window.
+1. Device input goes to the window manager. It handles the desk keys itself; everything else
+   becomes `ToClient::Input` for the window under the pointer or the focused window.
 2. Each `AppHost` takes the messages for its windows, lets the widget tree handle them and calls
    `Application::event` for what the tree did not consume.
 3. Timers and `Application::tick` run; every window repaints its damaged rectangles and sends
    `ToServer::Damage`.
 4. The window manager applies the requests, composites only the damaged screen rectangles and
-   returns them; the kernel copies those rectangles to the framebuffer.
+   returns them. The program waits for the vertical blank where the display driver can report it
+   (`screen_wait_vblank`), copies those rectangles to the framebuffer and calls
+   `screen_flush_rect`.
 
-If nothing changed, the frame costs almost nothing and the loop executes `hlt`.
+At most one frame per 1/60 s is drawn. When nothing moves, the loop sleeps for one timer tick.
+
+Other programs:
+
+- The terminal window runs `/bin/sh` on a terminal of its own (`tty_create`).
+- Settings, Packages and the clock run the same commands a user would (`ip`, `date`, `vol`,
+  `tomato`, ...) in the background and read their output (`job.rs`).
+- A program that draws on the whole screen (for example `drift`) gets the screen and the keyboard
+  until it ends. Ctrl+C ends it and the desktop comes back.
 
 ## Window-manager protocol (`gui/src/proto.rs`)
 
@@ -56,13 +132,13 @@ Client to server (`ToServer`):
 
 | Message | Meaning |
 |---|---|
-| `Create { id, title, icon, size, min, resizable, surface }` | Map a window. The client allocates the surface and is its only writer |
+| `Create { id, title, icon, size, min, resizable, parent, surface }` | Map a window; with a `parent` it is a dialog. The client allocates the surface and is its only writer |
 | `SetTitle { id, title }` | New title |
 | `Damage { id, rects }` | These rectangles (window coordinates) changed |
-| `BeginMove { id }` | Start an interactive move (title-bar press) |
-| `Minimize { id }`, `ToggleMaximize { id }` | Ask for a state change |
+| `BeginMove { id }` | Start an interactive move (title strip press) |
+| `ToggleFill { id }` | Give the window the size of the view, or its own size back |
 | `SetCursor { id, shape }` | Pointer shape over the client area |
-| `Activate { id }` | Raise and focus |
+| `Activate { id }` | Focus |
 | `Destroy { id }` | The window is gone |
 
 Server to client (`ToClient`):
@@ -72,99 +148,64 @@ Server to client (`ToClient`):
 | `Configure { id, w, h }` | The server chose a new size. The client resizes its surface, lays out, sends a full `Damage` |
 | `Input { id, ev }` | Pointer and key events in window coordinates (`Event`) |
 | `Focus { id, focused }` | Keyboard focus changed |
-| `CloseRequested { id }` | Close button, Alt+F4 or the dock asked to close |
+| `CloseRequested { id }` | The user asked to close the window |
 
 Rules that hold for every transport:
 
 * The client owns pixels. The server only reads them, and only the rectangles of the last
   `Damage` are guaranteed up to date.
-* The server owns geometry: position, stacking, size, focus. A client may only ask.
-* The title bar is drawn by the client (`window.rs`), so the look of a window never depends on
-  the server. The server draws the shadow, the border-less compositing and the shell chrome.
+* The server owns geometry: position, size, focus. A client may only ask.
+* The title strip is drawn by the client (`window.rs`).
 
-The in-kernel transport is `proto::Bus` (two queues) and `SharedSurface` is
+The transport today is inside one process: `proto::Bus` (two queues), and `SharedSurface` is
 `Rc<RefCell<Surface>>`.
 
-## Window manager
+## Limits
 
-Implemented in `gui/src/desktop.rs`.
-
-| Feature | Behaviour |
-|---|---|
-| Move | Drag the title bar. Double click zooms |
-| Resize | Drag any edge or corner (cursor changes); minimum size from `WindowSpec` |
-| Minimize / zoom / close | The three round controls on the left of the title bar |
-| Focus and raise | Click, dock icon, or `Activate` |
-| Alt+Tab | Switcher overlay; hold Alt, press Tab to cycle (Shift reverses), release to switch, Esc cancels |
-| Alt+F4 | Sends `CloseRequested` to the focused window |
-| Meta (Windows key) | Opens the launcher menu |
-| Top bar | Launcher button, focused app name, network and OSTP state, volume, clock |
-| Dock | One icon per pinned app; a dot marks a running app; click raises or launches |
-| Redraw | Damage rectangles only: window moves and repaints add the old and new areas |
-
-### Display changes
-
-The session reads `display::generation()` every frame (`drivers/gpu/display.rs`). When it changes
-(Settings > Display, `display` in a terminal window, VMware autofit) the desktop takes the new
-framebuffer (size, pitch), recreates the back buffer and calls `Desktop::resize_screen`: windows
-larger than the work area shrink, all windows are moved back on screen, maximized windows follow
-the work area, and the top bar and dock are laid out for the new width. Apps receive a normal
-`Configure` message. On logout the console is restored from its saved pixels, or redrawn from the
-text shadow if the mode changed meanwhile.
-
-### Scale
-
-Text and controls use fixed pixel sizes from the theme. A UI scale (1x, 1.25x, 1.5x, 2x) is a
-next step: it needs the theme metrics, the type scale, and the pixel constants inside apps to go
-through one factor. Until then, at 2560 px and wider the console font is doubled
-(`display scale`), while the desktop stays at 1x.
-
-The clock uses the time zone from `/etc/timezone` (`UTC+3`, `UTC-5`, `UTC+5:30`).
+- The program takes the framebuffer size once, when it starts. Set the mode in the console
+  (`display`) before you start the desktop.
+- Text and controls have fixed pixel sizes. There is no UI scale.
+- The vertical blank is known only to the AMD display driver. Elsewhere the timer sets the pace
+  and a fast movement can show a torn frame.
 
 ## Frame cost
 
-Software rendering with damage tracking. The session prints its timings on logout (and to the
-serial port). Measured in QEMU TCG without KVM (a slow emulated CPU), 1280x800, five windows:
+On the host (native, 1280x800, `gui/examples/mockups.rs`) a full repaint of the desk with five
+windows takes less than 1 ms. Real hardware has not been measured.
 
-| Measure | Value |
-|---|---|
-| Session init (fonts, theme, compositor) | 209 ms |
-| First frame | 97 ms |
-| Full-screen recomposite | 28 ms |
-| Average frame while using the desktop (487 frames) | 10.9 ms |
-| Average repainted area | 127k px (12% of the screen) |
+The framebuffer is mapped write-combining: writing is fast, reading it is very slow. Nothing
+reads it: the desktop composites in memory and only copies to the screen.
 
-On the host (native, `gui/examples/mockups.rs`) the first frame takes 3.2 ms and a full
-recomposite 1.7 ms. Real hardware has not been measured.
+## One process per application
 
-## Moving the compositor to ring 3
+The compositor runs in ring 3 already. The next step is a process for each application. The
+pieces that change:
 
-Nothing in `oos-ui` needs the kernel. The pieces that change:
-
-| Today | In ring 3 |
+| Today | With separate processes |
 |---|---|
 | `Bus` queues | One IPC channel per client plus the server's listening channel (`user/liboos/src/ipc.rs`). Messages are serialised: they are small enums plus a rectangle list |
 | `SharedSurface = Rc<RefCell<Surface>>` | A shared-memory region handle (`user/liboos/src/mem.rs`). The client maps it read-write, the server maps a read-only duplicate. `Create` carries the handle |
 | `Session::pump` calls `AppHost` in turn | The server waits on its channels; each client process runs its own `AppHost` loop and blocks on its channel |
-| `Platform` forwards to the VFS | `Platform` is implemented with liboos system calls (file I/O, spawn) |
-| Keyboard and mouse read in the kernel loop | A ring-3 input driver (I/O ports and IRQ handles already exist) forwards events to the server |
-| Framebuffer copy in `Fb::present` | The server maps the framebuffer as a memory region with the MMIO resource |
 
 The client side is already separate: `AppHost` produces only `ToServer` messages and consumes
-only `ToClient` messages. A ring-3 `AppHost` replaces the in-process `Bus` with a channel, and
-nothing else in the app changes. `apps/hello-gui` builds for `x86_64-unknown-oos` today and runs
-its app against an in-process session; it is the template for this move.
+only `ToClient` messages. An `AppHost` in its own process replaces the in-process `Bus` with a
+channel, and nothing else in the app changes. `apps/hello-gui` builds for `x86_64-unknown-oos`
+today and runs its app against an in-process session; it is the template for this move.
 
-Open work: message encoding, the surface handle in `Create`, an input driver, and a client
-library entry (`oos_ui::run(app)`) that connects to the server.
+Open work: message encoding, the surface handle in `Create`, a way to connect two programs
+with a channel, and a client library entry (`oos_ui::run(app)`) that connects to the server.
 
 ## Build and test
 
+Run the host commands from outside the repository root, or the kernel's `.cargo/config.toml`
+forces `build-std`.
+
 | Task | Command |
 |---|---|
-| Host check of the toolkit | `cargo check --manifest-path gui/Cargo.toml --features std --examples` (run from outside the repository root, or the kernel's `.cargo/config.toml` forces `build-std`) |
-| Refresh PNG mockups | `cargo run --manifest-path gui/Cargo.toml --features std --example mockups` (writes `gui/mockups/*.png`) |
-| Build for ring 3 | `cd apps && cargo +nightly build --release -p hello-gui` |
-| Kernel with desktop | `./build.sh kernel` |
+| Tests of the toolkit | `cargo test --manifest-path <repo>/gui/Cargo.toml --release --features std --lib` |
+| Preview and click-through | `cargo run --manifest-path <repo>/gui/Cargo.toml --release --features std --example mockups [outdir]` (default `gui/mockups`) |
+| Desktop package | `apps\build.ps1 -Only desktop` or `bash apps/build.sh` |
 
-Mockups are rendered by the same session, window manager and widgets as the kernel desktop.
+The preview runs the real desk, shell and applications of `apps/desktop` on a small made-up file
+system with recorded command output, clicks through them and writes pictures. The pictures show
+sample data, not a running system.

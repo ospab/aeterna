@@ -58,8 +58,9 @@ try {
         # Without Visual C++ Build Tools the msvc target has no link.exe; use the GNU toolchain.
         if ($hostTriple -like '*-msvc' -and -not (Get-Command link.exe -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*Git*' })) {
             $hostTriple = 'x86_64-pc-windows-gnu'
-            $toolchain = @('+stable-x86_64-pc-windows-gnu')
         }
+        # Name the toolchain: rust-toolchain.toml says only "stable", which may be the msvc one.
+        if ($hostTriple -eq 'x86_64-pc-windows-gnu') { $toolchain = @('+stable-x86_64-pc-windows-gnu') }
         Push-Location $TmtDir
         try { Run 'Building tmt' { cargo @toolchain build --release --target $hostTriple } } finally { Pop-Location }
         New-Item -ItemType Directory -Force (Split-Path $Tmt) | Out-Null
@@ -91,6 +92,10 @@ try {
         elseif ($Only) { $manifests = $manifests | Where-Object { $Only -contains $_.BaseName } }
         foreach ($m in $manifests) {
             Run "Packing $($m.Name)" { & $Tmt pack $m.FullName -o $dist }
+        }
+        # Programs of others, built by ports/port.sh in WSL.
+        if (-not $Only -and -not $baseOnly) {
+            Get-ChildItem (Join-Path $Root 'ports\out\*.tmt') -ErrorAction SilentlyContinue | Copy-Item -Destination $dist
         }
         if ($Base) {
             $ver = ((Select-String -Path (Join-Path $Root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value)

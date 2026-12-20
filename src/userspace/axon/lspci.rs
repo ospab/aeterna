@@ -1,5 +1,5 @@
 /*
- * lspci — AXON hardware inventory utility for ospab.os (AETERNA)
+ * lspci — AXON hardware inventory utility for ospab.os (æterna)
  *
  * Queries the kernel PCI scan table (populated at boot by pci::enumerate())
  * and displays all detected PCI devices with vendor/class names.

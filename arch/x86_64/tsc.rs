@@ -17,15 +17,19 @@
  * Wait for a 100 Hz PIT edge (rising TIMER_TICKS), then count RDTSC cycles
  * for exactly 10 consecutive ticks (100 ms).  Gives TSC MHz with < 0.5 %
  * error on QEMU, VMware, and bare metal (invariant TSCs assumed).
+ * When the ticks come, the counter of PIT channel 2 gives the value that is used: the ticks of
+ * a virtual machine can be late.
  */
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// TSC cycles per microsecond  (set by calibrate()).
 static TSC_MHZ: AtomicU64 = AtomicU64::new(0);
 /// TSC value at the moment calibrate() finished.
 static TSC_BASE: AtomicU64 = AtomicU64::new(0);
+/// Nothing told the frequency: TSC_MHZ is a guess.
+static GUESSED: AtomicBool = AtomicBool::new(false);
 
 // ─────────────────────────────────────────────────────────────
 // Low-level RDTSC
@@ -68,6 +72,33 @@ fn cpuid_tsc_mhz() -> Option<u64> {
     None
 }
 
+/// TSC cycles per microsecond, measured with channel 2 of the PIT: its output goes up after 50 ms.
+/// No interrupts are involved, which a virtual machine may deliver late. None without a PIT.
+fn pit_tsc_mhz() -> Option<u64> {
+    use crate::arch::x86_64::io::{inb, outb};
+    const COUNT: u64 = 59_659; // 50 ms at 1.193182 MHz
+    // SAFETY: the ports of the PIT and of the speaker gate, early in boot on one CPU.
+    let (cycles, polls) = unsafe {
+        let gate = inb(0x61);
+        outb(0x61, gate & !0x03); // gate closed, speaker off
+        outb(0x43, 0xB0); // channel 2, low and high byte, mode 0
+        outb(0x42, COUNT as u8);
+        outb(0x42, (COUNT >> 8) as u8);
+        let t0 = read();
+        outb(0x61, gate & !0x02 | 0x01); // gate open: count
+        let mut polls = 0u32;
+        // 2^30 cycles: 200 ms at 5 GHz.
+        while inb(0x61) & 0x20 == 0 && read().wrapping_sub(t0) < 1 << 30 { polls += 1; }
+        let t1 = read();
+        outb(0x61, gate);
+        (t1.wrapping_sub(t0), polls)
+    };
+    // An output that is up at once or never: no such channel.
+    if polls < 10 || cycles >= 1 << 30 { return None; }
+    let mhz = cycles / 50_000;
+    (200..=10_000).contains(&mhz).then_some(mhz)
+}
+
 /// Calibrate TSC against the 100 Hz PIT timer.
 /// Blocks for ~100 ms (10 PIT ticks) — call early in boot before any UI.
 pub fn calibrate() {
@@ -98,11 +129,15 @@ pub fn calibrate() {
     let tsc1 = read();
     let mhz = if start_tick != t0 && !expired() {
         // 10 ticks = 100 ms = 100_000 µs  → MHz = cycles / 100_000
-        tsc1.wrapping_sub(tsc0) / 100_000
+        let by_ticks = tsc1.wrapping_sub(tsc0) / 100_000;
+        pit_tsc_mhz().unwrap_or(by_ticks)
     } else {
         crate::arch::x86_64::idt::PIT_ALIVE.store(false, Ordering::Relaxed);
         crate::arch::x86_64::serial::write_str("[TSC] No PIT ticks: frequency from CPUID; ticks will come from the APIC timer\r\n");
-        cpuid_tsc_mhz().unwrap_or(2000)
+        cpuid_tsc_mhz().unwrap_or_else(|| {
+            GUESSED.store(true, Ordering::Relaxed);
+            2000
+        })
     };
     let mhz = if mhz == 0 { 1 } else { mhz };  // safety: never divide-by-zero
 
@@ -180,6 +215,13 @@ pub fn busy_wait_us(us: u64) {
         if now.wrapping_sub(start) >= target.wrapping_sub(start) { break; }
         unsafe { asm!("pause", options(nomem, nostack)); }
     }
+}
+
+/// Steps of 10 ms since calibration. None while the frequency is not known.
+pub fn ticks_100hz() -> Option<u64> {
+    let mhz = TSC_MHZ.load(Ordering::Relaxed);
+    if mhz == 0 || GUESSED.load(Ordering::Relaxed) { return None; }
+    Some(read().wrapping_sub(TSC_BASE.load(Ordering::Relaxed)) / (mhz * 10_000))
 }
 
 /// Returns calibrated TSC MHz (0 if not yet calibrated).

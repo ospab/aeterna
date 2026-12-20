@@ -35,27 +35,38 @@ cp "$KERNEL" "$STAGE/root/boot/KERNEL"
 cp "$CFG"    "$STAGE/root/boot/ospab.cfg"
 cp "$BIOS"   "$STAGE/root/boot/bios.img"
 
-# Packages for the installer to preinstall offline: apps/dist/*.tmt -> /packages/, each one loaded as
-# a module by the entries that load bios.img (live, desktop, installer, debug). The loader allows
-# 16 modules per entry, 3 are taken, so at most 13 packages are used.
+# Carry all offline application packages as a single module. This leaves the loader's
+# module limit unchanged. Each TMT remains an independent, byte-identical package.
 PKG_DIR="${PKG_DIR:-$ROOT/apps/dist}"
-PKGS=""
-if ls "$PKG_DIR"/*.tmt >/dev/null 2>&1; then
-    mkdir -p "$STAGE/root/packages"
-    # The BIOS loader reads ISO9660 primary names (8.3), so the files are stored as p1.tmt, p2.tmt, ...;
-    # the installer takes name and version from the package header.
-    N=0
-    for p in $(ls "$PKG_DIR"/*.tmt | head -n 13); do
-        N=$((N + 1))
-        cp "$p" "$STAGE/root/packages/p$N.tmt"
-        PKGS="$PKGS $(basename "$p")"
+TMT_BIN="${TMT_BIN:-$ROOT/tools/tmt/bin/tmt}"
+PKGS=()
+
+# Select packages: use explicit $ISO_PACKAGES if defined; otherwise fallback to *.tmt in $PKG_DIR
+if [ -n "${ISO_PACKAGES+x}" ]; then
+    PKG_LIST="$ISO_PACKAGES"
+else
+    PKG_LIST="$(find "$PKG_DIR" -maxdepth 1 -type f -name '*.tmt' ! -name 'ospab-base-*.tmt' \
+        -printf '%f\n' 2>/dev/null | sort -V || true)"
+fi
+
+if [ -n "$PKG_LIST" ]; then
+    for pkg in $PKG_LIST; do
+        p="$PKG_DIR/$pkg"
+        # A name without a version: the newest file of that package.
+        case "$pkg" in
+            *.tmt) ;;
+            *) p="$(ls "$PKG_DIR/$pkg"-[0-9]*.tmt 2>/dev/null | sort -V | tail -n 1)" ;;
+        esac
+        [ -f "$p" ] || { echo "Missing ISO package: $pkg in $PKG_DIR" >&2; exit 1; }
+        PKGS+=("$p")
     done
-    awk -v n="$N" '
+    [ -x "$TMT_BIN" ] || { echo "Build the host tmt tool first: bash tools/tmt/build.sh" >&2; exit 1; }
+    mkdir -p "$STAGE/root/packages"
+    "$TMT_BIN" bootset --zlib "$STAGE/root/packages/pkgset.tpa" "${PKGS[@]}"
+    awk '
         { print }
-        /^module = \/boot\/bios.img bios/ {
-            for (i = 1; i <= n; i++) print "module = /packages/p" i ".tmt pkg" i
-        }' "$CFG" > "$STAGE/root/boot/ospab.cfg"
-    echo "packages on the ISO:$PKGS"
+        /^module = \/boot\/bios.img bios/ { print "module = /packages/pkgset.tpa pkgset" }
+    ' "$CFG" > "$STAGE/root/boot/ospab.cfg"
 fi
 
 # EFI system image: FAT16 (firmware reads FAT12/16/32 on removable media), payload + 4 MiB, at least
@@ -72,7 +83,7 @@ export MTOOLS_SKIP_CHECK=1
 mmd -i "$IMG" ::/EFI ::/EFI/BOOT ::/EFI/OSPAB ::/boot
 if [ -d "$STAGE/root/packages" ]; then
     mmd -i "$IMG" ::/packages
-    for p in "$STAGE"/root/packages/p*.tmt; do mcopy -i "$IMG" "$p" ::/packages/; done
+    mcopy -i "$IMG" "$STAGE/root/packages/pkgset.tpa" ::/packages/pkgset.tpa
 fi
 mcopy -i "$IMG" "$STAGE/root/EFI/BOOT/BOOTX64.EFI"   ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$IMG" "$STAGE/root/EFI/OSPAB/OSPABLDR.EFI" ::/EFI/OSPAB/OSPABLDR.EFI

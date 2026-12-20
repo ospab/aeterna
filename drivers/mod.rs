@@ -23,7 +23,7 @@ pub mod audio;
 pub mod gpu;
 pub mod nvme;
 pub mod virtio_blk;
-pub mod gpt;
+pub mod parttab;
 pub mod block;
 pub mod driver_trait;
 pub mod registry;
@@ -157,6 +157,29 @@ pub fn disk_info_count_before(idx: usize, kind: DiskKind) -> usize {
 /// Read sectors from disk n (unified, handles ATA or AHCI).
 /// ATA: batched in 128-sector chunks to stay within u8 limit.
 pub fn read(disk: usize, lba: u64, count: u32, buf: &mut [u8]) -> bool {
+    let ok = read_raw(disk, lba, count, buf);
+    if ok && disk < 8 {
+        use core::sync::atomic::Ordering::Relaxed;
+        IO_STATS[disk][0].fetch_add(1, Relaxed);
+        IO_STATS[disk][1].fetch_add(count as u64, Relaxed);
+    }
+    ok
+}
+
+/// Per-disk I/O counters: [read ops, sectors read, write ops, sectors written].
+/// Counted for successful requests through `read` / `write` (for /proc/diskstats).
+static IO_STATS: [[core::sync::atomic::AtomicU64; 4]; 8] =
+    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 4] }; 8];
+
+/// Counters of disk `n`: (reads, sectors_read, writes, sectors_written).
+pub fn io_stats(n: usize) -> (u64, u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if n >= 8 { return (0, 0, 0, 0); }
+    let s = &IO_STATS[n];
+    (s[0].load(Relaxed), s[1].load(Relaxed), s[2].load(Relaxed), s[3].load(Relaxed))
+}
+
+fn read_raw(disk: usize, lba: u64, count: u32, buf: &mut [u8]) -> bool {
     let d = match disk_info(disk) { Some(d) => *d, None => return false };
     if buf.len() < count as usize * 512 { return false; }
     match d.kind {
@@ -191,6 +214,16 @@ pub fn read(disk: usize, lba: u64, count: u32, buf: &mut [u8]) -> bool {
 /// Write sectors to disk n.
 /// ATA: batched in 128-sector chunks to stay within u8 limit.
 pub fn write(disk: usize, lba: u64, count: u32, data: &[u8]) -> bool {
+    let ok = write_raw(disk, lba, count, data);
+    if ok && disk < 8 {
+        use core::sync::atomic::Ordering::Relaxed;
+        IO_STATS[disk][2].fetch_add(1, Relaxed);
+        IO_STATS[disk][3].fetch_add(count as u64, Relaxed);
+    }
+    ok
+}
+
+fn write_raw(disk: usize, lba: u64, count: u32, data: &[u8]) -> bool {
     let d = match disk_info(disk) { Some(d) => *d, None => return false };
     if data.len() < count as usize * 512 { return false; }
     match d.kind {
@@ -222,8 +255,8 @@ pub fn write(disk: usize, lba: u64, count: u32, data: &[u8]) -> bool {
     }
 }
 
-/// Flush the device write cache of disk n: NVMe Flush, virtio FLUSH, ATA FLUSH CACHE (EXT)
-/// through AHCI. The legacy PIO ATA driver flushes after every write command itself.
+/// Flush the device write cache of disk n: NVMe Flush, virtio FLUSH, or ATA FLUSH CACHE
+/// via AHCI or PIO. PIO also flushes as part of each successful write command.
 /// When this returns true, everything written to the disk before is durable.
 pub fn flush(disk: usize) -> bool {
     match disk_info(disk) {
@@ -231,7 +264,7 @@ pub fn flush(disk: usize) -> bool {
             DiskKind::Nvme => nvme::flush(),
             DiskKind::Virtio => virtio_blk::flush(kind_index(disk)),
             DiskKind::Ahci => ahci::flush_cache(kind_index(disk)),
-            DiskKind::Ata => true,
+            DiskKind::Ata => ata::flush_cache(kind_index(disk)),
         },
         None => false,
     }
@@ -251,11 +284,12 @@ pub fn bus_label(kind: DiskKind) -> &'static str {
 pub fn dev_name_for_index(idx: usize) -> &'static str {
     if let Some(d) = disk_info(idx) {
         let before = disk_info_count_before(d.index, d.kind);
+        // As many names as DISKS has places.
         match d.kind {
-            DiskKind::Ahci => match before { 0 => "sda", 1 => "sdb", 2 => "sdc", _ => "sdX" },
-            DiskKind::Ata  => match before { 0 => "hda", 1 => "hdb", 2 => "hdc", _ => "hdX" },
+            DiskKind::Ahci => ["sda", "sdb", "sdc", "sdd", "sde", "sdf", "sdg", "sdh"][before],
+            DiskKind::Ata  => ["hda", "hdb", "hdc", "hdd", "hde", "hdf", "hdg", "hdh"][before],
             DiskKind::Nvme => "nvme0n1",
-            DiskKind::Virtio => match before { 0 => "vda", 1 => "vdb", 2 => "vdc", 3 => "vdd", _ => "vdX" },
+            DiskKind::Virtio => ["vda", "vdb", "vdc", "vdd", "vde", "vdf", "vdg", "vdh"][before],
         }
     } else {
         "unknown"

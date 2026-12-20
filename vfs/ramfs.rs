@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use alloc::vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::{DirEntry, FileSystem, NodeType};
+use super::{DirEntry, FileSystem, NodeType, Times};
 
 // ─── RamFS node types ───────────────────────────────────────────────────────
 
@@ -40,6 +40,8 @@ pub enum RamNode {
 
 pub struct RamFs {
     tree: core::cell::UnsafeCell<BTreeMap<String, RamNode>>,
+    /// Times of what was written since the start; under the same lock as `tree`.
+    times: core::cell::UnsafeCell<BTreeMap<String, Times>>,
     lock: AtomicBool,
     pub is_dirty: AtomicBool,
     pub is_readonly: bool,
@@ -53,6 +55,7 @@ impl RamFs {
     pub fn new() -> Self {
         Self {
             tree: core::cell::UnsafeCell::new(BTreeMap::new()),
+            times: core::cell::UnsafeCell::new(BTreeMap::new()),
             lock: AtomicBool::new(false),
             is_dirty: AtomicBool::new(false),
             is_readonly: false,
@@ -73,6 +76,19 @@ impl RamFs {
 
     fn unlock(&self) {
         self.lock.store(false, Ordering::Release);
+    }
+
+    /// The contents of `path` changed just now.
+    fn stamp(&self, path: &str) {
+        let now = crate::time::now();
+        self.lock();
+        // SAFETY: under the lock.
+        let times = unsafe { &mut *self.times.get() };
+        match times.get_mut(path) {
+            Some(t) => { t.mtime = now; t.ctime = now; }
+            None => { times.insert(String::from(path), Times { atime: now, mtime: now, ctime: now }); }
+        }
+        self.unlock();
     }
 
     fn populate_defaults(&self) {
@@ -112,8 +128,8 @@ impl RamFs {
                         "ID=ospab\n",
                         "VERSION=\"", env!("OSPAB_VERSION"), "\"\n",
                         "VERSION_ID=", env!("OSPAB_VERSION"), "\n",
-                        "PRETTY_NAME=\"ospab.os ", env!("OSPAB_VERSION"), " (kernel AETERNA)\"\n",
-                        "KERNEL=AETERNA\n",
+                        "PRETTY_NAME=\"ospab.os ", env!("OSPAB_VERSION"), " (kernel æterna)\"\n",
+                        "KERNEL=æterna\n",
                         "LICENSE=AGPL-3.0-only\n",
                     ).as_bytes() as &[u8],
                 )),
@@ -123,7 +139,7 @@ impl RamFs {
             tree.insert(
                 String::from("/etc/motd"),
                 RamNode::File(Vec::from(
-                    b"Welcome to ospab.os (AETERNA Microkernel)\nType 'help' for available commands.\n" as &[u8],
+                    "Welcome to ospab.os (æterna Microkernel)\nType 'help' for available commands.\n".as_bytes(),
                 )),
             );
 
@@ -256,14 +272,14 @@ impl FileSystem for RamFs {
                         }
                         let mut file_data = vec![0u8; offset + data.len()];
                         file_data[offset..offset + data.len()].copy_from_slice(data);
-                        tree.insert(path, RamNode::File(file_data));
+                        tree.insert(path.clone(), RamNode::File(file_data));
                         true
                     }
                 }
             }
         };
         self.unlock();
-        if ok { self.mark_dirty(); }
+        if ok { self.stamp(&path); self.mark_dirty(); }
         ok
     }
 
@@ -297,12 +313,12 @@ impl FileSystem for RamFs {
                 if par != "/" && !tree.contains_key(&par) {
                     self.mkdir_internal_locked(tree, &par);
                 }
-                tree.insert(path, RamNode::File(Vec::from(data)));
+                tree.insert(path.clone(), RamNode::File(Vec::from(data)));
                 true
             }
         };
         self.unlock();
-        if ok { self.mark_dirty(); }
+        if ok { self.stamp(&path); self.mark_dirty(); }
         ok
     }
 
@@ -323,13 +339,13 @@ impl FileSystem for RamFs {
                     if par != "/" && !tree.contains_key(&par) {
                         self.mkdir_internal_locked(tree, &par);
                     }
-                    tree.insert(path, RamNode::File(Vec::from(data)));
+                    tree.insert(path.clone(), RamNode::File(Vec::from(data)));
                     true
                 }
             }
         };
         self.unlock();
-        if ok { self.mark_dirty(); }
+        if ok { self.stamp(&path); self.mark_dirty(); }
         ok
     }
 
@@ -396,7 +412,7 @@ impl FileSystem for RamFs {
             self.mkdir_internal_locked(tree, &path)
         };
         self.unlock();
-        if ok { self.mark_dirty(); }
+        if ok { self.stamp(&path); self.mark_dirty(); }
         ok
     }
 
@@ -413,13 +429,52 @@ impl FileSystem for RamFs {
                 if par != "/" && !tree.contains_key(&par) {
                     self.mkdir_internal_locked(tree, &par);
                 }
-                tree.insert(path, RamNode::File(Vec::new()));
+                tree.insert(path.clone(), RamNode::File(Vec::new()));
                 true
             }
         };
         self.unlock();
-        if ok { self.mark_dirty(); }
+        if ok { self.stamp(&path); self.mark_dirty(); }
         ok
+    }
+
+    fn truncate(&self, path: &str, size: usize) -> bool {
+        if self.is_readonly { return false; }
+        let path = normalize(path);
+        self.lock();
+        // SAFETY: under the lock.
+        let ok = match unsafe { (*self.tree.get()).get_mut(&path) } {
+            Some(RamNode::File(d)) => {
+                let room = d.try_reserve_exact(size.saturating_sub(d.len())).is_ok();
+                if room {
+                    d.resize(size, 0);
+                    d.shrink_to_fit();
+                }
+                room
+            }
+            _ => false,
+        };
+        self.unlock();
+        if ok { self.stamp(&path); self.mark_dirty(); }
+        ok
+    }
+
+    fn times(&self, path: &str) -> Option<Times> {
+        self.lock();
+        // SAFETY: under the lock.
+        let t = unsafe { (*self.times.get()).get(&normalize(path)).copied() };
+        self.unlock();
+        t
+    }
+
+    fn set_times(&self, path: &str, atime: i64, mtime: i64) -> bool {
+        if self.is_readonly || !self.exists(path) { return false; }
+        let ctime = crate::time::now();
+        self.lock();
+        // SAFETY: under the lock.
+        unsafe { (*self.times.get()).insert(normalize(path), Times { atime, mtime, ctime }) };
+        self.unlock();
+        true
     }
 
     fn exists(&self, path: &str) -> bool {
@@ -475,6 +530,7 @@ impl FileSystem for RamFs {
                     return false;
                 }
             }
+            (*self.times.get()).remove(&path);
             tree.remove(&path).is_some()
         };
         self.unlock();
@@ -515,6 +571,14 @@ impl FileSystem for RamFs {
                 }
                 for (path, node) in moves {
                     tree.insert(path, node);
+                }
+                let times = &mut *self.times.get();
+                times.remove(&to_path);
+                let old: Vec<String> = times.keys().filter(|k| **k == from_path || k.starts_with(&prefix)).cloned().collect();
+                for k in old {
+                    if let Some(t) = times.remove(&k) {
+                        times.insert(alloc::format!("{}{}", to_path, &k[from_path.len()..]), t);
+                    }
                 }
                 true
             }

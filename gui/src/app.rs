@@ -51,7 +51,7 @@ pub use crate::icons::Icon;
 pub use crate::menu::MenuItem;
 pub use crate::proto::WinId;
 pub use crate::theme::Theme;
-pub use crate::ui::{Action, Align, Axis, BoxStyle, ButtonKind, Column, Length, ListItem, NodeId, Span, TextRole, Ui};
+pub use crate::ui::{Action, Align, Axis, BoxStyle, ButtonKind, Column, Length, ListItem, NodeId, Span, StripTab, TextRole, Ui};
 pub use crate::window::AppEvent;
 
 /// `use oos_ui::app::prelude::*;` brings the whole app API into scope.
@@ -83,12 +83,17 @@ pub struct WindowSpec {
     pub resizable: bool,
     /// Defaults to the app icon.
     pub icon: Option<Icon>,
+    /// Height of the title strip if the widgets draw it.
+    pub strip: Option<i32>,
 }
 
 impl WindowSpec {
     pub fn new(title: &str, w: i32, h: i32) -> WindowSpec {
-        WindowSpec { title: title.into(), size: (w, h), min: (240, 160), resizable: true, icon: None }
+        WindowSpec { title: title.into(), size: (w, h), min: (240, 160), resizable: true, icon: None, strip: None }
     }
+    /// The top `h` pixels of the widget tree are the title strip: make the first widget a
+    /// [`Ui::tab_strip`] of this height.
+    pub fn strip(mut self, h: i32) -> Self { self.strip = Some(h); self }
     pub fn min_size(mut self, w: i32, h: i32) -> Self { self.min = (w, h); self }
     pub fn fixed(mut self) -> Self { self.resizable = false; self.min = self.size; self }
     pub fn icon(mut self, i: Icon) -> Self { self.icon = Some(i); self }
@@ -104,6 +109,8 @@ pub enum DialogResult {
     Cancel,
     /// A file was chosen in an open-file dialog.
     Path(String),
+    /// The text entered in a [`Ctx::ask`] dialog (never empty).
+    Text(String),
 }
 
 /// One directory entry from [`Platform::list_dir`].
@@ -124,8 +131,22 @@ pub trait Platform {
     fn rename(&mut self, _from: &str, _to: &str) -> bool { false }
     fn remove(&mut self, _path: &str) -> bool { false }
     fn mkdir(&mut self, _path: &str) -> bool { false }
-    /// Ask the session to start another app (by id) with an optional argument.
+    /// Directory of the user, without a slash at the end.
+    fn home(&mut self) -> String { "/home".into() }
+    /// Ask the session to start another app (by id) with an optional argument. An id that starts
+    /// with `/` is a program file: it runs in a terminal window.
     fn launch(&mut self, _app: &str, _arg: Option<&str>) -> bool { false }
+    /// Start a command in the background and collect its output. Returns a job number for
+    /// [`Platform::poll`], or None if it could not be started.
+    fn run(&mut self, _argv: &[&str]) -> Option<u32> { None }
+    /// Exit status and output of a finished job; None while it runs. Returns the result once.
+    fn poll(&mut self, job: u32) -> Option<(i32, String)> {
+        self.poll_bytes(job).map(|(s, b)| (s, String::from_utf8_lossy(&b).into_owned()))
+    }
+    /// Like [`Platform::poll`], for output that is not text.
+    fn poll_bytes(&mut self, _job: u32) -> Option<(i32, Vec<u8>)> { None }
+    /// Nobody waits for this job any more: its output is thrown away.
+    fn forget(&mut self, _job: u32) {}
     /// Wall-clock time as "HH:MM" etc. is app business; this is ms since boot.
     fn uptime_ms(&mut self) -> u64 { 0 }
 }
@@ -171,6 +192,7 @@ struct Timer {
 
 enum DialogKind {
     Message,
+    Ask { field: NodeId },
     OpenFile { dir: String, list: NodeId, path: NodeId, up: NodeId, items: Vec<DirItem> },
 }
 
@@ -226,7 +248,8 @@ impl<'a> Ctx<'a> {
     /// Create a window showing `ui`. Returns its id.
     pub fn open_window(&mut self, spec: WindowSpec, ui: Ui) -> WinId {
         let icon = spec.icon.unwrap_or(self.st.icon);
-        let w = ClientWindow::new(self.out, &spec.title, icon, spec.size.0, spec.size.1, spec.min, spec.resizable, ui);
+        let mut w = ClientWindow::new(self.out, &spec.title, icon, spec.size.0, spec.size.1, spec.min, spec.resizable, None, ui);
+        if let Some(h) = spec.strip { w.set_own_strip(h); }
         let id = w.id;
         self.st.windows.push(w);
         id
@@ -286,14 +309,13 @@ impl<'a> Ctx<'a> {
 
     fn new_dialog_id(&mut self) -> DialogId { self.st.next += 1; self.st.next }
 
-    fn dialog_ui(&self, title: &str, message: &str, ok: &str, cancel: Option<&str>, danger: bool) -> (Ui, NodeId, Option<NodeId>) {
+    fn dialog_ui(&self, message: &str, ok: &str, cancel: Option<&str>, danger: bool) -> (Ui, NodeId, Option<NodeId>) {
         let t = self.theme;
         let mut ui = Ui::new(Axis::Column, t.color.bg1);
         let root = ui.root();
-        ui.padding(root, Insets::new(24, 18, 24, 18));
+        ui.padding(root, Insets::new(20, 18, 20, 16));
         ui.gap(root, 10);
-        ui.label(root, title, TextRole::Title);
-        let p = ui.paragraph(root, message, TextRole::Secondary);
+        let p = ui.paragraph(root, message, TextRole::Body);
         ui.width(p, Length::Fill(1));
         ui.spacer(root);
         let row = ui.row(root);
@@ -307,21 +329,42 @@ impl<'a> Ctx<'a> {
 
     fn push_dialog(&mut self, parent: WinId, title: &str, ui: Ui, ok: NodeId, cancel: Option<NodeId>, kind: DialogKind, size: (i32, i32)) -> DialogId {
         let id = self.new_dialog_id();
-        let win = ClientWindow::new(self.out, title, self.st.icon, size.0, size.1, size, false, ui);
+        let win = ClientWindow::new(self.out, title, self.st.icon, size.0, size.1, size, false, Some(parent), ui);
         self.st.dialogs.push(Dialog { id, parent, win, ok, cancel, kind });
         id
     }
 
     /// Message box with one button. Result: `DialogResult::Ok`.
     pub fn alert(&mut self, parent: WinId, title: &str, message: &str) -> DialogId {
-        let (ui, ok, _) = self.dialog_ui(title, message, "OK", None, false);
-        self.push_dialog(parent, title, ui, ok, None, DialogKind::Message, (400, 190))
+        let (ui, ok, _) = self.dialog_ui(message, "OK", None, false);
+        self.push_dialog(parent, title, ui, ok, None, DialogKind::Message, (400, 170))
     }
 
     /// Two-button question. Result: `Ok` or `Cancel`.
     pub fn confirm(&mut self, parent: WinId, title: &str, message: &str, ok: &str, destructive: bool) -> DialogId {
-        let (ui, o, c) = self.dialog_ui(title, message, ok, Some("Cancel"), destructive);
-        self.push_dialog(parent, title, ui, o, c, DialogKind::Message, (420, 200))
+        let (ui, o, c) = self.dialog_ui(message, ok, Some("Cancel"), destructive);
+        self.push_dialog(parent, title, ui, o, c, DialogKind::Message, (420, 170))
+    }
+
+    /// Ask for one line of text. Result: `Text(..)` or `Cancel`.
+    pub fn ask(&mut self, parent: WinId, title: &str, message: &str, initial: &str, ok: &str) -> DialogId {
+        let t = self.theme;
+        let mut ui = Ui::new(Axis::Column, t.color.bg1);
+        let root = ui.root();
+        ui.padding(root, Insets::new(20, 18, 20, 16));
+        ui.gap(root, 10);
+        ui.label(root, message, TextRole::Body);
+        let field = ui.text_field(root, initial, "");
+        ui.width(field, Length::Fill(1));
+        ui.spacer(root);
+        let row = ui.row(root);
+        ui.align(row, Align::End, Align::Center);
+        ui.gap(row, 8);
+        let c = ui.button(row, "Cancel", ButtonKind::Secondary);
+        let o = ui.button(row, ok, ButtonKind::Primary);
+        ui.set_focus(Some(field));
+        ui.select_all(field);
+        self.push_dialog(parent, title, ui, o, Some(c), DialogKind::Ask { field }, (420, 180))
     }
 
     /// Pick a file. Result: `Path(..)` or `Cancel`. Uses [`Platform::list_dir`].
@@ -334,7 +377,7 @@ impl<'a> Ctx<'a> {
         ui.padding(bar, Insets::xy(10, 8));
         ui.align(bar, Align::Start, Align::Center);
         ui.gap(bar, 6);
-        let up = ui.icon_button(bar, Icon::ChevronLeft);
+        let up = ui.icon_button(bar, Icon::ArrowUp);
         let path = ui.label(bar, start_dir, TextRole::Strong);
         ui.width(path, Length::Fill(1));
         ui.separator(root);
@@ -426,10 +469,16 @@ impl AppHost {
         let mut cd: Option<String> = None;
         let mut choose: Option<usize> = None;
         match ev {
-            AppEvent::Action(Action::Clicked(n)) if *n == ok => {
-                if let DialogKind::OpenFile { list, .. } = &self.st.dialogs[di].kind {
-                    choose = self.st.dialogs[di].win.ui.selected(*list);
-                } else { result = Some(DialogResult::Ok); }
+            AppEvent::Action(Action::Clicked(n) | Action::Submitted(n)) if *n == ok || matches!(ev, AppEvent::Action(Action::Submitted(_))) => {
+                let d = &self.st.dialogs[di];
+                match &d.kind {
+                    DialogKind::OpenFile { list, .. } => choose = d.win.ui.selected(*list),
+                    DialogKind::Ask { field } => {
+                        let s = d.win.ui.text(*field).trim();
+                        if !s.is_empty() { result = Some(DialogResult::Text(s.into())); }
+                    }
+                    DialogKind::Message => result = Some(DialogResult::Ok),
+                }
             }
             AppEvent::Action(Action::Clicked(n)) if Some(*n) == cancel => result = Some(DialogResult::Cancel),
             AppEvent::CloseRequested => result = Some(DialogResult::Cancel),

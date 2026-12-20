@@ -1,0 +1,22 @@
+tcc 0.9.27 fills the GOT of a static program after tidy_section_headers, which has already
+dropped the relocation sections (a static program does not keep them). The GOT stays zero and
+the first access to an extern variable through it reads address 0. Fill it before.
+
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -2212,13 +2212,13 @@
+         ret = final_sections_reloc(s1);
+         if (ret)
+             goto the_end;
+-	tidy_section_headers(s1, sec_order);
+-
+         /* Perform relocation to GOT or PLT entries */
++        /* Before tidy_section_headers: it drops the relocation sections of a static program. */
+         if (file_type == TCC_OUTPUT_EXE && s1->static_link)
+             fill_got(s1);
+         else if (s1->got)
+             fill_local_got_entries(s1);
++	tidy_section_headers(s1, sec_order);
+     }
+
+     /* Create the ELF file with name 'filename' */

@@ -120,6 +120,37 @@ fn main() {
     println!("cargo:rerun-if-changed=user/target/x86_64-unknown-oos/release/devmgr");
     println!("cargo::rustc-check-cfg=cfg(user_devmgr)");
 
+    // seed, the first service process (user/seed), started at boot; proctest (user/proctest),
+    // the boot self-test of the process model.
+    let seed = Path::new(&manifest).join("user/target/x86_64-unknown-oos/release/seed");
+    let proctest = Path::new(&manifest).join("user/target/x86_64-unknown-oos/release/proctest");
+    if seed.exists() {
+        println!("cargo:rustc-cfg=user_seed");
+        println!("cargo:rustc-env=OOS_USER_SEED={}", seed.display());
+    }
+    if seed.exists() && proctest.exists() {
+        println!("cargo:rustc-cfg=user_proctest");
+        println!("cargo:rustc-env=OOS_USER_PROCTEST={}", proctest.display());
+    }
+    println!("cargo:rerun-if-changed=user/target/x86_64-unknown-oos/release/seed");
+    println!("cargo:rerun-if-changed=user/target/x86_64-unknown-oos/release/proctest");
+    // The ring-3 console stack (ROADMAP item 15): console server, shell, coreutils and the
+    // kernel command bridge in one program.
+    let cdir = Path::new(&manifest).join("user/target/x86_64-unknown-oos/release");
+    let (consoled, shbin, coreutils) = (cdir.join("consoled"), cdir.join("sh"), cdir.join("coreutils"));
+    if consoled.exists() && shbin.exists() && coreutils.exists() {
+        println!("cargo:rustc-cfg=user_console");
+        println!("cargo:rustc-env=OOS_USER_CONSOLED={}", consoled.display());
+        println!("cargo:rustc-env=OOS_USER_SH={}", shbin.display());
+        println!("cargo:rustc-env=OOS_USER_COREUTILS={}", coreutils.display());
+    }
+    for n in ["consoled", "sh", "coreutils"] {
+        println!("cargo:rerun-if-changed=user/target/x86_64-unknown-oos/release/{}", n);
+    }
+    println!("cargo::rustc-check-cfg=cfg(user_console)");
+    println!("cargo::rustc-check-cfg=cfg(user_seed)");
+    println!("cargo::rustc-check-cfg=cfg(user_proctest)");
+
     // Declare custom cfg names so rustc doesn't warn about unexpected_cfgs
     println!("cargo::rustc-check-cfg=cfg(doom_wad_present)");
     println!("cargo::rustc-check-cfg=cfg(doom_supported)");

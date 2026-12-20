@@ -8,27 +8,27 @@
 //!   anti-aliased shapes, scaled blits, cached soft shadows;
 //! * [`text`], [`fonts`] — fontdue rasterisation, glyph cache, GPOS kerning,
 //!   measuring, ellipsis, wrapping; bundled Inter + JetBrains Mono subsets;
-//! * [`theme`] — design tokens (dark minimalism);
+//! * [`theme`], [`style`], [`backdrop`] — design tokens, what the user chose, backgrounds;
 //! * [`ui`], [`menu`], [`window`] — retained widget tree with layout, input,
 //!   focus and damage tracking; client-side window chrome;
 //! * [`proto`], [`session`], [`desktop`] — the window-system protocol, the
-//!   session loop and the compositor / window manager;
-//! * [`demo`] — the reference desktop used by the PNG mockups and `guidemo`.
+//!   session loop and the compositor / window manager.
 //!
 //! The `std` feature is for host tools and tests only.
 
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![allow(clippy::too_many_arguments)]
+#![allow(static_mut_refs)]
 
 extern crate alloc;
 
 mod blend;
 pub mod app;
+pub mod backdrop;
 pub mod canvas;
 pub mod color;
 pub mod cursor;
 pub mod damage;
-pub mod demo;
 pub mod desktop;
 pub mod event;
 pub mod fonts;
@@ -36,9 +36,11 @@ pub mod geom;
 pub mod icons;
 pub mod math;
 pub mod menu;
+pub mod page;
 pub mod proto;
 pub mod session;
 pub mod shadow;
+pub mod style;
 pub mod surface;
 pub mod text;
 pub mod theme;
@@ -51,7 +53,7 @@ pub use event::{CursorShape, Event, Key, Modifiers, MouseButton};
 pub use geom::{Insets, Point, Rect, Size};
 pub use surface::{Pixels, PixelsMut, Surface};
 pub use text::TextEngine;
-pub use theme::{Theme, DARK};
+pub use theme::{Theme, DAY, NIGHT};
 
 /// Convert a premultiplied opaque pixel to 0x00RRGGBB for a framebuffer.
 #[inline(always)]

@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 use alloc::collections::BTreeMap;
 
 pub mod upgrade;
+pub mod custom;
 
 const ALIGN: u64 = 2048; // 1 MiB
 /// The persistence area (vfs/disk_sync.rs) needs 8 MiB + the identity sectors.
@@ -81,15 +82,20 @@ fn type_name(g: &[u8; 16]) -> &'static str {
 struct Ov {
     disk: usize,
     map: BTreeMap<u64, ([u8; 512], &'static str)>,
+    /// [start, end) LBA ranges that are about to be formatted: unmapped sectors there read as zeros.
+    zero: Vec<(u64, u64)>,
 }
 
 impl Ov {
-    fn new(disk: usize) -> Ov { Ov { disk, map: BTreeMap::new() } }
+    fn new(disk: usize) -> Ov { Ov { disk, map: BTreeMap::new(), zero: Vec::new() } }
+
+    fn is_zero(&self, lba: u64) -> bool { self.zero.iter().any(|&(s, e)| lba >= s && lba < e) }
 
     /// Current content of a sector (overlay first, then the disk).
     fn read(&self, lba: u64) -> Result<[u8; 512], String> {
         if let Some((s, _)) = self.map.get(&lba) { return Ok(*s); }
         let mut b = [0u8; 512];
+        if self.is_zero(lba) { return Ok(b); }
         if disk_read(self.disk, lba, 1, &mut b) { Ok(b) } else { Err(format!("cannot read LBA {}", lba)) }
     }
 
@@ -97,7 +103,7 @@ impl Ov {
     fn edit(&mut self, lba: u64, label: &'static str) -> Result<&mut [u8; 512], String> {
         if !self.map.contains_key(&lba) {
             let mut b = [0u8; 512];
-            if !disk_read(self.disk, lba, 1, &mut b) { return Err(format!("cannot read LBA {}", lba)); }
+            if !self.is_zero(lba) && !disk_read(self.disk, lba, 1, &mut b) { return Err(format!("cannot read LBA {}", lba)); }
             self.map.insert(lba, (b, label));
         }
         Ok(&mut self.map.get_mut(&lba).unwrap().0)
@@ -1009,14 +1015,18 @@ fn execute(d: &VDisk, g: &Gpt, mut plan: Plan, cfg: &Config, img: &Images) {
 
     let mut w = Writer { disk: d.index, allowed: &plan.allowed, total: plan.total_sectors, done: 0, last_pm: u64::MAX, errors: 0 };
     macro_rules! die {
-        ($i:expr, $msg:expr) => {{ install_failed($i, $msg); return; }}
+        ($i:expr, $msg:expr) => {{ install_failed($i, $msg, DiskState::WritesAttempted); return; }}
     }
 
+    let (mut store_img, pk_done) = match provision::prepare_store(cfg, img, &mut plan.tree, "[ALONGSIDE]") {
+        Ok(store) => store,
+        Err(why) => { install_failed(4, &why, DiskState::NoWrites); return; }
+    };
     // 0 — re-validate: the disk must still look exactly as it did when planned
     step_begin(0, 0);
     match parse_gpt(d) {
         Ok(g2) if g2.entries == g.entries && g2.hdr == g.hdr && g2.bak_hdr == g.bak_hdr => {}
-        _ => die!(0, "the partition table changed since the review; nothing was written"),
+        _ => { install_failed(0, "The partition table changed since review.", DiskState::NoWrites); return; }
     }
     step_end(0, St::Ok, "GPT unchanged since review");
 
@@ -1059,16 +1069,10 @@ fn execute(d: &VDisk, g: &Gpt, mut plan: Plan, cfg: &Config, img: &Images) {
     // 4 — the new partition's own sectors (inside free space we are about to claim)
     step_begin(4, 0);
     if !w.write(plan.new_start, &plan.identity) { die!(4, "cannot write the identity record"); }
-    // The live session must not write its own changes into the new partition.
-    ospab_os::fs::disk_sync::set_read_only(true);
-    let (pk_done, pk_bad) = provision::add_packages(cfg, img, &mut plan.tree);
-    for p in &pk_bad { slog("[ALONGSIDE] package problem: "); slog(p); slog("\r\n"); }
-    let mut store_img = provision::serialize(&plan.tree);
-    if store_img.len() > provision::MAX_STORE_BYTES { die!(4, "the packages do not fit into the 8 MiB saved layer"); }
     let store_lba = plan.new_start + provision::STORE_OFFSET;
     if !provision::write_store(store_lba, &store_img, &mut |l, dd| w.write(l, dd)) { die!(4, "cannot write the saved layer"); }
     disk_flush(d.index);
-    step_end(4, St::Ok, &format!("identity + {} files, {} package(s)", plan.tree.len(), pk_done.len()));
+    step_end(4, St::Ok, &format!("identity + {} files, {} package(s)", plan.tree.len(), pk_done));
 
     // 5 — GPT last: backup entry, backup header, primary entry, primary header
     step_begin(5, 0);

@@ -10,6 +10,10 @@ pub mod nr {
     pub const OPEN: u64 = 3;
     pub const CLOSE: u64 = 4;
     pub const SEEK: u64 = 5;
+    pub const MKDIR: u64 = 6;
+    pub const REMOVE: u64 = 7;
+    pub const RENAME: u64 = 8;
+    pub const STAT: u64 = 9;
     pub const YIELD: u64 = 20;
     pub const SLEEP: u64 = 21;
     pub const GETPID: u64 = 22;
@@ -45,14 +49,55 @@ pub mod nr {
     pub const SCREEN_ACQUIRE: u64 = 260;
     pub const SCREEN_RELEASE: u64 = 261;
     pub const SCREEN_FLUSH: u64 = 262;
+    pub const SCREEN_FLUSH_RECT: u64 = 266;
+    pub const SCREEN_WAIT_VBLANK: u64 = 310;
     pub const KBD_MODE: u64 = 263;
     pub const KBD_EVENT: u64 = 264;
+    pub const MOUSE_POLL: u64 = 265;
     pub const CLOCK_NS: u64 = 270;
     pub const AUDIO_OPEN: u64 = 271;
     pub const AUDIO_WRITE: u64 = 272;
     pub const AUDIO_QUEUED: u64 = 273;
     pub const AUDIO_CLOSE: u64 = 274;
     pub const AUDIO_VOLUME: u64 = 275;
+    pub const HTTP: u64 = 280;
+    pub const FS_READDIR: u64 = 297;
+    pub const PROC_SIGNAL: u64 = 300;
+    pub const SUPERPROGRAM: u64 = 301;
+    pub const SOCK_OPEN: u64 = 340;
+    pub const SOCK_BIND: u64 = 341;
+    pub const SOCK_CONNECT: u64 = 342;
+    pub const SOCK_LISTEN: u64 = 343;
+    pub const SOCK_ACCEPT: u64 = 344;
+    pub const SOCK_SEND: u64 = 345;
+    pub const SOCK_SENDTO: u64 = 346;
+    pub const SOCK_RECV: u64 = 347;
+    pub const SOCK_RECVFROM: u64 = 348;
+    pub const SOCK_CLOSE: u64 = 349;
+    pub const SOCK_POLL: u64 = 350;
+    pub const SOCK_INFO: u64 = 351;
+    pub const CLOCK_UNIX: u64 = 352;
+    pub const GETRANDOM: u64 = 353;
+    pub const NET_RESOLVE: u64 = 354;
+    pub const PIPE: u64 = 400;
+    pub const DUP: u64 = 401;
+    pub const DUP3: u64 = 402;
+    pub const FCNTL: u64 = 403;
+    pub const SPAWN: u64 = 404;
+    pub const WAIT: u64 = 405;
+    pub const GETPPID: u64 = 406;
+    pub const TTY_CREATE: u64 = 407;
+    pub const TTY_CTL: u64 = 408;
+    pub const KCMD: u64 = 409;
+    pub const RIGHTS: u64 = 410;
+    pub const ACCOUNT: u64 = 411;
+}
+
+/// Send `signal` (9 kill, 15 terminate, 19 stop, 18 continue) to the ring-3 process `pid`.
+/// Returns 0, or a negative value: -2 no capability, -1 protected or unknown pid.
+pub fn proc_signal(pid: u32, signal: u32) -> i64 {
+    // SAFETY: plain value arguments, no pointers.
+    unsafe { syscall2(nr::PROC_SIGNAL, pid as u64, signal as u64) }
 }
 
 /// Kernel error codes (negated in RAX).
@@ -64,12 +109,17 @@ pub mod err {
     pub const BUSY: i64 = -5;
     pub const OUT_OF_MEMORY: i64 = -6;
     pub const NOT_SUPPORTED: i64 = -7;
+    pub const IO_ERROR: i64 = -8;
     pub const BAD_ADDRESS: i64 = -10;
     pub const BAD_HANDLE: i64 = -11;
     pub const WRONG_TYPE: i64 = -12;
     pub const PEER_CLOSED: i64 = -13;
     pub const TABLE_FULL: i64 = -14;
     pub const TIMEOUT: i64 = -15;
+    /// Non-blocking read or write on an empty or full pipe.
+    pub const WOULD_BLOCK: i64 = -16;
+    /// `wait`: no such child.
+    pub const NO_CHILD: i64 = -17;
 }
 
 #[inline(always)]
@@ -101,5 +151,21 @@ pub unsafe fn syscall3(n: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     let r: i64;
     core::arch::asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a1, in("rsi") a2,
         in("rdx") a3, out("rcx") _, out("r11") _, options(nostack));
+    r
+}
+
+#[inline(always)]
+pub unsafe fn syscall4(n: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    let r: i64;
+    core::arch::asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a1, in("rsi") a2,
+        in("rdx") a3, in("r10") a4, out("rcx") _, out("r11") _, options(nostack));
+    r
+}
+
+#[inline(always)]
+pub unsafe fn syscall5(n: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let r: i64;
+    core::arch::asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a1, in("rsi") a2,
+        in("rdx") a3, in("r10") a4, in("r8") a5, out("rcx") _, out("r11") _, options(nostack));
     r
 }

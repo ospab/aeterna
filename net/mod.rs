@@ -30,7 +30,7 @@ pub mod dns;
 pub mod sntp;
 pub mod tls;
 pub mod resolver;
-pub mod ostp;
+pub mod netconsole;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -65,6 +65,8 @@ pub const NIC_PCNET: u8 = 4;
 pub const NIC_VMXNET3: u8 = 5;
 /// A NIC driver in ring 3 feeding the stack through net/ext.rs.
 pub const NIC_EXT: u8 = 6;
+/// USB network adapter on the xHCI driver: phone tethering (RNDIS, NCM), CDC-ECM.
+pub const NIC_USB: u8 = 7;
 pub const NIC_NONE: u8 = 0xFF;
 static ACTIVE_NIC_ID: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(NIC_NONE);
 
@@ -155,8 +157,52 @@ pub fn link_up() -> bool {
         NIC_PCNET   => pcnet::link_up(),
         NIC_VMXNET3 => vmxnet3::link_up(),
         NIC_EXT     => ext::link_up(),
+        NIC_USB     => crate::xhci::usbnet::link_up(),
         _ => false,
     }
+}
+
+/// A USB network adapter appeared or went away (called from `xhci::poll` on the console
+/// input path). On arrival the stack switches to it unless another NIC has a working
+/// link, then runs DHCP.
+pub fn usb_link_changed() {
+    use crate::xhci::usbnet;
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::Acquire) {
+        return;
+    }
+    let s = crate::arch::x86_64::serial::write_str;
+    // Printed by the line editor above its prompt, not into the line the user is typing.
+    let show = |msg: &str| {
+        if crate::core::syscall::console_stdout() {
+            crate::userspace::plum::io::notice(msg);
+        }
+    };
+    if !usbnet::link_up() {
+        if active_nic() == NIC_USB {
+            s("[NET] USB network adapter removed\r\n");
+            crate::klog::boot("USB network adapter removed");
+            show("[net] USB network adapter removed\n");
+        }
+    } else if active_nic() != NIC_NONE && active_nic() != NIC_USB && link_up() {
+        s("[NET] USB network adapter found, keeping the current NIC\r\n");
+    } else {
+        ACTIVE_NIC_ID.store(NIC_USB, Ordering::Relaxed);
+        unsafe {
+            OUR_MAC = usbnet::mac_address();
+            GATEWAY_MAC = [0xFF; 6];
+        }
+        s("[NET] switching to ");
+        s(usbnet::nic_model());
+        s("\r\n");
+        configure_ip();
+        let ip = unsafe { OUR_IP };
+        show(&alloc::format!("[net] {}: {}.{}.{}.{}{}\n", usbnet::nic_name(), ip[0], ip[1], ip[2], ip[3],
+            if ip[0] == 169 && ip[1] == 254 { " (DHCP failed)" } else { "" }));
+        crate::klog::boot("USB network adapter up");
+    }
+    RUNNING.store(false, Ordering::Release);
+    netconsole::flush();
 }
 
 /// Switch the stack to the ring-3 NIC driver (net/ext.rs).
@@ -168,7 +214,7 @@ pub(crate) fn switch_to_ext() {
 /// (it polls on its own when it resumes). Used by netdrv_ctl(POLL) with interrupts off.
 pub(crate) fn poll_if_idle() {
     if NET_BUSY.load(Ordering::Acquire) == 0 {
-        poll_rx();
+        drain_rx();
     }
 }
 
@@ -182,6 +228,14 @@ fn release_e1000() -> bool {
     e1000::release()
 }
 
+fn release_rtl8139() -> bool {
+    if active_nic() != NIC_RTL8139 {
+        return false;
+    }
+    ACTIVE_NIC_ID.store(NIC_EXT, Ordering::Relaxed);
+    rtl8139::release()
+}
+
 /// Tell the PCI claim table which function the in-kernel NIC driver uses.
 fn claim_active_nic(nic: u8) {
     use crate::core::pcidev::kernel_claim;
@@ -192,7 +246,7 @@ fn claim_active_nic(nic: u8) {
             let b = e1000::pci_bdf();
             if b != 0xFFFF { kernel_claim(b, Some(release_e1000)); }
         }
-        NIC_RTL8139 => if let Some(b) = find(0x10EC, 0x8139) { kernel_claim(b, None) },
+        NIC_RTL8139 => if let Some(b) = find(0x10EC, 0x8139) { kernel_claim(b, Some(release_rtl8139)) },
         NIC_RTL8169 => {
             if let Some(b) = find(0x10EC, 0x8169).or_else(|| find(0x10EC, 0x8168)) { kernel_claim(b, None) }
         }
@@ -310,8 +364,11 @@ pub fn init() -> bool {
         NIC_PCNET
     } else if vmxnet3::probe_and_init() {
         NIC_VMXNET3
+    } else if crate::xhci::usbnet::link_up() {
+        let _ = crate::xhci::usbnet::take_link_event();
+        NIC_USB
     } else {
-        s("[NET] No supported NIC found (supported: RTL8139, Intel e1000 family, RTL8169/8111, virtio-net, AMD PCnet = VMware vlance, VMware vmxnet3)\r\n");
+        s("[NET] No supported NIC found (supported: RTL8139, Intel e1000 family, RTL8169/8111, virtio-net, AMD PCnet = VMware vlance, VMware vmxnet3, USB RNDIS/NCM/ECM)\r\n");
         return false;
     };
 
@@ -329,6 +386,7 @@ pub fn init() -> bool {
         NIC_E1000   => e1000::mac_address(),
         NIC_RTL8169 => rtl8169::mac_address(),
         NIC_PCNET   => pcnet::mac_address(),
+        NIC_USB     => crate::xhci::usbnet::mac_address(),
         _           => vmxnet3::mac_address(),
     };
     unsafe {
@@ -341,6 +399,13 @@ pub fn init() -> bool {
         if i < 5 { crate::arch::x86_64::serial::write_byte(b':'); }
     }
     crate::arch::x86_64::serial::write_str("\r\n");
+    configure_ip();
+    netconsole::flush();
+    true
+}
+
+/// DHCP (or the static settings), ARP for the gateway, then mark the stack up.
+fn configure_ip() {
 
     // Step 2: DHCP — obtain IP configuration from the network
     let conf = load_conf();
@@ -420,7 +485,6 @@ pub fn init() -> bool {
 
     NET_UP.store(true, Ordering::Relaxed);
     crate::arch::x86_64::serial::write_str("[NET] Network stack ready\r\n");
-    true
 }
 
 /// Nesting depth of non-ISR network code (poll_rx / send_raw). While it is
@@ -445,10 +509,21 @@ impl Drop for BusyGuard {
     fn drop(&mut self) { NET_BUSY.fetch_sub(1, Ordering::Release); }
 }
 
-/// Poll for received packets — dispatches to the active NIC
+/// Poll for received packets — dispatches to the active NIC, then delivers
+/// packets queued on the loopback path (127/8 and our own address). Also runs the timers of
+/// TCP connections that no call waits for.
 pub fn poll_rx() {
     NET_BUSY.fetch_add(1, Ordering::Acquire);
+    drain_rx();
+    tcp::housekeep();
+    NET_BUSY.fetch_sub(1, Ordering::Release);
+}
+
+/// The part of `poll_rx` that may run with interrupts off.
+fn drain_rx() {
+    NET_BUSY.fetch_add(1, Ordering::Acquire);
     poll_rx_inner();
+    ipv4::drain_loopback();
     NET_BUSY.fetch_sub(1, Ordering::Release);
 }
 
@@ -475,6 +550,7 @@ fn poll_rx_inner() {
         NIC_PCNET   => drain(pcnet::receive_packet),
         NIC_VMXNET3 => drain(vmxnet3::receive_packet),
         NIC_EXT     => drain(ext::receive_packet),
+        NIC_USB     => drain(crate::xhci::usbnet::receive_packet),
         _ => {}
     }
 }
@@ -492,6 +568,7 @@ pub fn send_raw(buf: &[u8], len: usize) {
         NIC_PCNET   => pcnet::send_packet(buf, len),
         NIC_VMXNET3 => vmxnet3::send_packet(buf, len),
         NIC_EXT     => ext::send_packet(buf, len),
+        NIC_USB     => crate::xhci::usbnet::send_packet(buf, len),
         _ => {}
     }
     NET_BUSY.fetch_sub(1, Ordering::Release);
@@ -515,9 +592,7 @@ pub fn handle_net_irq() {
         NIC_VMXNET3 => vmxnet3::handle_irq(),
         _ => return,
     }
-    if NET_BUSY.load(Ordering::Acquire) == 0 {
-        poll_rx();
-    }
+    poll_if_idle();
 }
 
 /// Diagnostic registers for the active NIC
@@ -544,6 +619,7 @@ pub fn nic_name() -> &'static str {
         NIC_PCNET   => "AMD PCnet",
         NIC_VMXNET3 => "vmxnet3",
         NIC_EXT     => "ring-3 driver",
+        NIC_USB     => crate::xhci::usbnet::nic_name(),
         _           => "none",
     }
 }
@@ -558,6 +634,7 @@ pub fn nic_model() -> &'static str {
         NIC_PCNET   => "AMD PCnet-PCI II Am79C970A (1022:2000, VMware vlance)",
         NIC_VMXNET3 => "VMware vmxnet3 (15ad:07b0)",
         NIC_EXT     => "NIC driver in ring 3 (net/ext.rs)",
+        NIC_USB     => crate::xhci::usbnet::nic_model(),
         _           => "none",
     }
 }

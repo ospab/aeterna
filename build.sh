@@ -12,6 +12,11 @@
 #   TARGET               - rust target of the kernel (e.g. x86_64-unknown-none; empty = custom json)
 #   ISO_ROOT             - staging directory for the ISO (default: a temp dir)
 #   ISO_PATH             - output ISO path (default: isos/ospab-os-v2-N.iso)
+#   SKIP_USER_BUILD      - 1: do not rebuild user/ (use the binaries already in user/target)
+#   ISO_PACKAGES         - space-separated list of packages from apps/dist/ to bundle on the ISO.
+#                          Example: ISO_PACKAGES="desktop testbox ostp"
+#                          A name without a version means the newest one in apps/dist/.
+#                          Leave empty ("") to build an ISO without bundled packages.
 #
 # Requires: cargo (nightly, rust-src), dd; for the ISO also xorriso, mtools (mcopy, mmd), mkfs.vfat
 # Documentation: docs/en/building.md
@@ -25,6 +30,13 @@ BUILD_ISO=true
 BUILD_IMAGE=false
 [ "$1" = "kernel" ] && BUILD_ISO=false
 [ "$1" = "image" ] && { BUILD_ISO=false; BUILD_IMAGE=true; }
+
+# --- Packages to include on the ISO (apps/dist/*.tmt) ---
+# User-configurable: specify which packages from apps/dist/ to bundle into the ISO.
+# Example: ISO_PACKAGES="desktop testbox ostp" (or a file name: desktop-0.2.0.tmt).
+# Leave empty ("") to build an ISO without bundled packages.
+ISO_PACKAGES="${ISO_PACKAGES-desktop ostp surf sysmon testbox tomato-gui c-examples lua drv-e1000 drv-rtl8139 tcc calc drift}"
+export ISO_PACKAGES
 
 # --- Auto-increment ISO number ---
 mkdir -p "$ISOS_DIR"
@@ -74,11 +86,44 @@ fi
 
 # --- Build user programs (user/, target x86_64-unknown-oos, runtime liboos) ---
 # Must run without RUSTFLAGS: it would override user/.cargo/config.toml (linker script).
-echo "--- Building user programs ---"
-( cd "$PROJECT_ROOT/user" && env -u RUSTFLAGS cargo +$NIGHTLY build --release ) || {
-    echo "ERROR: user programs failed to build" >&2
-    exit 1
-}
+# SKIP_USER_BUILD=1 uses the binaries already in user/target (built by another toolchain, for
+# example on Windows when the WSL nightly is too old for them).
+if [ "${SKIP_USER_BUILD:-0}" = 1 ]; then
+    echo "--- User programs: using the existing build (SKIP_USER_BUILD=1) ---"
+else
+    echo "--- Building user programs ---"
+    ( cd "$PROJECT_ROOT/user" && env -u RUSTFLAGS cargo +$NIGHTLY build --release ) || {
+        echo "ERROR: user programs failed to build" >&2
+        exit 1
+    }
+fi
+
+# --- Build apps & packaging for ISO (apps/, target x86_64-unknown-oos) ---
+if [ "$BUILD_ISO" = true ] && [ -n "$ISO_PACKAGES" ]; then
+    echo "--- Building apps and updating ISO packages ---"
+    ( cd "$PROJECT_ROOT/apps" && env -u RUSTFLAGS cargo +$NIGHTLY build --release ) || {
+        echo "WARN: some apps failed to build; proceeding with existing packages in apps/dist"
+    }
+    EXE=tmt; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=tmt.exe;; esac
+    # Always: an old tmt does not know newer manifest keys and leaves them out.
+    bash "$PROJECT_ROOT/tools/tmt/build.sh" || { echo "ERROR: tools/tmt failed to build" >&2; exit 1; }
+    TMT="$PROJECT_ROOT/tools/tmt/bin/$EXE"
+    if [ -x "$TMT" ]; then
+        mkdir -p "$PROJECT_ROOT/apps/dist"
+        for pkg_toml in "$PROJECT_ROOT"/apps/pkg/*.toml; do
+            [ "$(basename "$pkg_toml")" = "ospab-base.toml" ] && continue
+            "$TMT" pack "$pkg_toml" -o "$PROJECT_ROOT/apps/dist" >/dev/null 2>&1 \
+                || echo "WARN: $(basename "$pkg_toml" .toml) could not be packed (tools/tmt/bin/$EXE pack $pkg_toml says why)"
+        done
+        # Programs of others, built earlier by ports/port.sh: in place of an older version.
+        for pkg_tmt in "$PROJECT_ROOT"/ports/out/*.tmt; do
+            [ -f "$pkg_tmt" ] || continue
+            pkg_name="$(basename "$pkg_tmt")"
+            rm -f "$PROJECT_ROOT/apps/dist/${pkg_name%%-[0-9]*}"-[0-9]*.tmt
+            cp "$pkg_tmt" "$PROJECT_ROOT/apps/dist/"
+        done
+    fi
+fi
 
 # --- Build kernel (custom target needs build-std; -A warnings avoids nightly ICE on bin crate) ---
 export RUSTFLAGS="${RUSTFLAGS:--A warnings}"
@@ -112,6 +157,12 @@ else
 fi
 
 [ "$BUILD_ISO" = false ] && [ "$BUILD_IMAGE" = false ] && exit 0
+
+# Build identity shown by the loader (menu and boot screen): ISO name, commit, time (UTC).
+GIT_REV="$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+git -C "$PROJECT_ROOT" diff --quiet HEAD 2>/dev/null || GIT_REV="$GIT_REV+dirty"
+export OSPAB_BUILD_ID="$(basename "$ISO_PATH" .iso) $GIT_REV $(date -u '+%Y-%m-%d %H:%M')"
+echo "Build ID: $OSPAB_BUILD_ID"
 
 # --- Loaders: both have their own .cargo/config.toml, so RUSTFLAGS must not leak in ---
 echo "--- Building UEFI loader (boot/uefi) ---"
@@ -165,7 +216,7 @@ for tool in xorriso mcopy mkfs.vfat; do
 done
 echo "--- Creating hybrid ISO ---"
 KERNEL="$KERNEL_BIN" LOADER="$LOADER_EFI" BIOS="$BIOS_IMG" CFG="$PROJECT_ROOT/boot/ospab.cfg" \
-    bash "$PROJECT_ROOT/scripts/mkiso.sh" "$ISO_PATH"
+    ISO_PACKAGES="$ISO_PACKAGES" bash "$PROJECT_ROOT/scripts/mkiso.sh" "$ISO_PATH"
 
 echo ""
 echo "DONE. ISO: $ISO_PATH"

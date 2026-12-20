@@ -1,0 +1,12 @@
+--- a/Lib/sysconfig/__init__.py
++++ b/Lib/sysconfig/__init__.py
+@@ -188,5 +188,9 @@
+ def _safe_realpath(path):
+     try:
++        if sys.platform == "aeterna" and not hasattr(os, "readlink"):
++            # The current AETERNA filesystem has no symlinks. Unlike
++            # realpath(), abspath() does not depend on readlink.
++            return os.path.abspath(path)
+         return realpath(path)
+     except OSError:
+         return path

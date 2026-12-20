@@ -1,0 +1,9 @@
+[package]
+name = "seed"
+description = "First ring-3 process: starts the services of /etc/seed.conf and restarts the ones marked restart"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+liboos = { path = "../liboos" }

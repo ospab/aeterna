@@ -9,6 +9,7 @@ edition = "2021"
 # Базовые структуры данных без стандартной библиотеки
 volatile = "0.6.1"
 spin = "0.10.0"
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 bitflags = "2.4"
 lazy_static = { version = "1.4", features = ["spin_no_std"] }
 linked_list_allocator = "0.10"
@@ -16,14 +17,13 @@ linked_list_allocator = "0.10"
 # Для будущего парсинга конфигов ИИ
 crossbeam-utils = { version = "0.8", default-features = false }
 
-# OSTP protocol core (no_std + alloc; branch no-std-core of the ostp repo)
-ostp-core = { git = "https://github.com/ospab/ostp", branch = "no-std-core", default-features = false }
-
 # tomato: verify the Ed25519 signature of the tmt.ospab.org package index (no_std)
 ed25519-dalek = { version = "2", default-features = false }
 
 # AeternaFS v2: copy-on-write filesystem (no_std + alloc, no host devices)
 aeternafs = { path = "fs/aeternafs", default-features = false }
+# FAT12/16/32 (no_std + alloc)
+oos-fat = { path = "fs/fat" }
 
 # oos-ui: software UI toolkit (gui/), used by the guidemo command
 oos-ui = { path = "gui" }

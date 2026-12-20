@@ -34,6 +34,10 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+#[path = "offline_plan.rs"]
+mod offline_plan;
+pub use offline_plan::{plan_offline_package, OfflinePackagePlan, OfflinePlanError, PlannedPathKind};
+
 use crate::userspace::plum::io;
 
 const LOCAL_PATH: &str = "/var/lib/tomato/local";
@@ -646,6 +650,9 @@ fn info(name: &str, files_only: bool) {
     io::out(&alloc::format!("Name           : {}\n", name));
     io::out(&alloc::format!("Version        : {}\n", record_field(&rec, "version").unwrap_or("?")));
     io::out(&alloc::format!("Description    : {}\n", record_field(&rec, "description").unwrap_or("")));
+    if let Some(gui) = record_field(&rec, "gui") {
+        io::out(&alloc::format!("GUI            : {}\n", gui));
+    }
     io::out(&alloc::format!("Depends on     : {}\n", record_field(&rec, "depends").filter(|d| !d.is_empty()).unwrap_or("None")));
     io::out(&alloc::format!("Installed from : {}\n", record_field(&rec, "installed_from").unwrap_or("?")));
     io::out(&alloc::format!("Files          : {}\n", files));
@@ -1011,10 +1018,48 @@ fn sha256_zeroed(data: &[u8], zero_from: usize, zero_to: usize) -> [u8; 32] {
 
 fn safe_path(p: &str) -> Option<String> {
     let p = if p.starts_with('/') { String::from(p) } else { alloc::format!("/{}", p) };
-    if p.split('/').any(|c| c == "..") || p == "/" || p.starts_with("/proc") {
+    // One spelling per path: the checks below and the file system must mean the same file.
+    if p.split('/').skip(1).any(|c| c.is_empty() || c == "." || c == "..") || p.starts_with("/proc") {
+        return None;
+    }
+    // Programs here act with the rights of whoever starts them, and /etc/rights holds what the
+    // user decided (core/rights.rs): neither comes from a package.
+    const RESERVED: [&str; 5] = ["/bin", "/sbin", "/usr/sbin", "/usr/lib/sh", "/etc/rights"];
+    if RESERVED.iter().any(|d| p.strip_prefix(d).map_or(false, |r| r.is_empty() || r.starts_with('/'))) {
         return None;
     }
     Some(p)
+}
+
+/// Where a package declares what its programs may do: one file per program of /usr/bin.
+const RIGHTS_DIR: &str = "/usr/lib/rights/";
+
+/// Show the rights that the programs of the package get. False: the package declares rights for
+/// a program that is not in it, or an update wants more than before and the user refuses.
+fn rights_accepted(hdr: &TmtHeader, entries: &[(String, &[u8])], update: bool) -> bool {
+    let mut more = false;
+    for (p, d) in entries {
+        let Some(prog) = p.strip_prefix(RIGHTS_DIR) else { continue };
+        let exe = alloc::format!("/usr/bin/{}", prog);
+        if !entries.iter().any(|(e, _)| *e == exe) {
+            io::err(&alloc::format!("tomato: the package declares rights for {}, which is not in it; nothing installed\n", exe));
+            return false;
+        }
+        let old = crate::fs::read_file(p).unwrap_or_default();
+        let old = String::from_utf8_lossy(&old).into_owned();
+        io::out(&alloc::format!(":: {} may, without asking:\n", prog));
+        for line in String::from_utf8_lossy(d).lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let new = update && !old.lines().any(|o| o.trim() == line);
+            more |= new;
+            io::out_c(&alloc::format!("     {}{}\n", crate::userspace::axon::rights::explain(line), if new { "   (new)" } else { "" }),
+                if new { io::FG_WARN } else { io::FG });
+        }
+    }
+    if more && !confirm(&alloc::format!("{} asks for more rights than before. Allow?", hdr.name)) {
+        io::err("tomato: not allowed (-y allows it); nothing installed\n");
+        return false;
+    }
+    true
 }
 
 fn le_u32(b: &[u8], at: usize) -> usize {
@@ -1040,6 +1085,31 @@ pub fn tmt_install(vfs_path: &str) -> bool {
 pub fn install_package_bytes(data: &[u8], source: &str) -> bool {
     ensure_dirs();
     install_blob(data, source, false)
+}
+
+fn render_progress_bar(_pkg: &str, current: usize, total: usize, item: &str) {
+    let width = 24;
+    let pct = if total > 0 { (current * 100) / total } else { 100 };
+    let filled = if total > 0 { (current * width) / total } else { width };
+    let mut bar = alloc::string::String::with_capacity(32);
+    bar.push('[');
+    for i in 0..width {
+        if i < filled {
+            bar.push('=');
+        } else if i == filled && current < total {
+            bar.push('>');
+        } else {
+            bar.push('.');
+        }
+    }
+    bar.push(']');
+    let display_item = if item.len() > 32 {
+        &item[item.len() - 32..]
+    } else {
+        item
+    };
+    let line = alloc::format!("\r{:>3}% {} ({}/{}) {:<32}", pct, bar, current, total, display_item);
+    io::out(&line);
 }
 
 /// Verify the package's own checksum and extract it. `source` is recorded as `installed_from`.
@@ -1128,10 +1198,17 @@ fn install_blob(data: &[u8], source: &str, trusted: bool) -> bool {
         }
     }
 
+    if !rights_accepted(&hdr, &entries, old.is_some()) { return false; }
+
     let mut rec = alloc::format!("name={}\nversion={}\ninstalled_from={}\n", hdr.name, hdr.pkg_version, vfs_path);
     if let Some(d) = record_field(&meta, "description") {
         rec.push_str("description=");
         rec.push_str(d);
+        rec.push('\n');
+    }
+    if let Some(g) = record_field(&meta, "gui") {
+        rec.push_str("gui=");
+        rec.push_str(g);
         rec.push('\n');
     }
     if let Some(d) = record_field(&meta, "depends") {
@@ -1146,8 +1223,12 @@ fn install_blob(data: &[u8], source: &str, trusted: bool) -> bool {
             }
         }
     }
+    let total = entries.len();
+    io::out(&alloc::format!(":: Installing {} {} ({} file(s))...\n", hdr.name, hdr.pkg_version, total));
+    render_progress_bar(&hdr.name, 0, total, "preparing");
     let mut n = 0;
     for (p, d) in &entries {
+        render_progress_bar(&hdr.name, n, total, p);
         if let Some(slash) = p.rfind('/') {
             // Every missing parent, outermost first (driver packages go to /usr/lib/drivers/<name>/).
             let mut at = 0;
@@ -1159,7 +1240,7 @@ fn install_blob(data: &[u8], source: &str, trusted: bool) -> bool {
             }
         }
         if !crate::fs::write_file(p, d) {
-            io::err("tomato: failed to write ");
+            io::err("\ntomato: failed to write ");
             io::err(p);
             io::err("\n");
             continue;
@@ -1168,9 +1249,12 @@ fn install_blob(data: &[u8], source: &str, trusted: bool) -> bool {
         rec.push_str(p);
         rec.push('\n');
         n += 1;
+        render_progress_bar(&hdr.name, n, total, p);
     }
+    render_progress_bar(&hdr.name, total, total, "completed");
+    io::out("\n");
     crate::fs::write_file(&record_path(&hdr.name), rec.as_bytes());
-    io::out(&alloc::format!("installed {} {} ({} file(s))\n", hdr.name, hdr.pkg_version, n));
+    io::out_c(&alloc::format!("installed {} {} ({} file(s))\n", hdr.name, hdr.pkg_version, n), io::FG_OK);
     true
 }
 

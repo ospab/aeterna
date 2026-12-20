@@ -16,6 +16,7 @@ extern crate alloc;
 
 #[macro_use]
 mod console;
+mod diag;
 mod efi;
 mod fs;
 mod memtest_ui;
@@ -58,6 +59,12 @@ use paging::{PageTables, NX, W};
 use proto::*;
 
 const LOADER_NAME: &str = "ospab-boot 0.2 (UEFI)";
+/// Which build this is: ISO name, git commit (+dirty), build time UTC. Set by build.sh, so a
+/// wrongly written USB stick shows up before anything boots.
+const BUILD_ID: &str = match option_env!("OSPAB_BUILD_ID") {
+    Some(s) => s,
+    None => "dev build",
+};
 const CONFIG_PATH: &str = "/boot/ospab.cfg";
 const DEFAULT_KERNEL: &str = "/boot/KERNEL";
 const LOADER_ON_MEDIA: &str = "/EFI/OSPAB/OSPABLDR.EFI";
@@ -220,7 +227,7 @@ fn alloc_map_buffer() -> RawMap {
     let mut size = 0usize;
     let (mut key, mut dsize, mut ver) = (0usize, 0usize, 0u32);
     unsafe { (bs().get_memory_map)(&mut size, ptr::null_mut(), &mut key, &mut dsize, &mut ver) };
-    let bytes = size as u64 + 64 * dsize.max(48) as u64;
+    let bytes = size as u64 + 128 * dsize.max(48) as u64 + 4 * PAGE;
     let pages = ((bytes + PAGE - 1) / PAGE) as usize;
     RawMap { buf: alloc_pages(pages, LOADER_DATA), buf_pages: pages, size: 0, desc_size: dsize.max(48), key: 0 }
 }
@@ -283,6 +290,21 @@ fn convert_map(map: &RawMap, fb: &FramebufferInfo, out: &mut [MemoryRegion]) -> 
         out[n] = MemoryRegion { base: fb_start, length: (fb_end - fb_start + PAGE - 1) & !(PAGE - 1), kind: MEM_FRAMEBUFFER };
         n += 1;
     }
+    // Kernel and module pages the firmware only knows as LoaderData (console::alloc_pages):
+    // cut them out of the region holding them.
+    for &(kb, kl) in console::kernel_ranges() {
+        let ke = kb + kl;
+        if let Some(i) = (0..n).find(|&i| out[i].base <= kb && ke <= out[i].base + out[i].length) {
+            let r = out[i];
+            out[i] = MemoryRegion { base: kb, length: kl, kind: MEM_KERNEL_AND_MODULES };
+            for (s, e) in [(r.base, kb), (ke, r.base + r.length)] {
+                if s < e && n < out.len() {
+                    out[n] = MemoryRegion { base: s, length: e - s, kind: r.kind };
+                    n += 1;
+                }
+            }
+        }
+    }
     // Insertion sort (a few hundred entries at most).
     for i in 1..n {
         let mut j = i;
@@ -319,6 +341,9 @@ fn fail(msg: &str) -> ! {
 /// Boot the kernel of an `ospab` entry. Does not return.
 fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::Entry, cmdline: &str) -> ! {
     println!("Booting '{}' from {} volume", entry.title, vol.kind());
+    println!("Build: {}", BUILD_ID);
+    let debug = cmdline.split_whitespace().any(|t| t == "debug=1" || t == "debug");
+    console::set_ospab_memtypes(cmdline.split_whitespace().any(|t| t == "loader.memtypes=ospab"));
 
     // Kernel file; it is also a module when the entry lists it (installer).
     let kernel_is_module = entry.modules.iter().any(|(p, _)| *p == entry.kernel);
@@ -401,6 +426,7 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
         pt.map_2m_range(HHDM_OFFSET + start, start, end - start, W | NX);
     }
     pt.identity(handoff::ospab_handoff as *const () as u64, 2 * PAGE);
+    let trace = setup_trace(&mut pt, &fb);
 
     let cr4: u64;
     unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4) };
@@ -408,34 +434,96 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
         fail("firmware runs with 5-level paging, not supported yet");
     }
 
+    println!(
+        "Boot handoff: pml4 {:#x}, stack {:#x}, info {:#x}, memmap buffer {:#x} ({} bytes)",
+        pt.pml4, stack_phys + KERNEL_STACK, info_phys, map.buf, map.size
+    );
     println!("Kernel entry {:#x}, phys base {:#x}, HHDM up to {} GiB", kernel.entry, kernel.phys_base, top / GIB);
+    if debug {
+        diag::print(&fb, cmdline);
+        println!(
+            "Debug: memory map {} entries ({} bytes, {} per entry), buffer {} bytes",
+            map.size / map.desc_size.max(1), map.size, map.desc_size, map.buf_pages * PAGE as usize
+        );
+        println!(
+            "Debug: trampoline {:#x}, trace pages {:#x}, kernel stack top {:#x}",
+            handoff::ospab_handoff as *const () as u64, trace, stack_phys + KERNEL_STACK
+        );
+        println!("Debug: next, squares mid-screen (left to right; the last one shows where it stopped):");
+        println!("Debug:   row 1 (32 px) loader: 1 orange start, 2 yellow memory map, 3 green boot services left,");
+        println!("Debug:     4 cyan console off, 5 blue map converted, 6 white jump next; small red = failed exit tries");
+        println!("Debug:   row 2 (40 px) magenta = jump, white = kernel page tables on");
+        println!("Debug:   row 3 (60 px) kernel steps 1-7; red squares + bit rows below = CPU exception");
+    }
     println!("Exiting boot services...");
 
-    // ExitBootServices: the map key must be fresh; retry once if it went stale.
+    // This marker must be written while the firmware page tables are still active.
+    // After ExitBootServices the physical framebuffer address is not necessarily
+    // identity-mapped; the kernel maps it through the HHDM after the handoff.
+    if fb.phys_addr != 0 && fb.bpp == 32 {
+        println!("Handoff marker: drawing pre-exit framebuffer bar");
+        for y in 0..6u64 {
+            for x in 0..fb.width.min(320) {
+                unsafe { ptr::write_volatile((fb.phys_addr + y * fb.pitch + x * 4) as *mut u32, 0x0000C000) };
+            }
+        }
+    } else {
+        println!("Handoff marker: framebuffer bar unavailable");
+    }
+
+    // ExitBootServices: the map key must be fresh; retry if it went stale.
+    // UEFI spec requirement: do NOT call any UEFI Boot Services functions (including
+    // println / OutputString) between GetMemoryMap and ExitBootServices, as doing so
+    // alters the memory map and invalidates the map key.
+    //
+    // Stage squares (loader_mark): the console is gone after the exit, so each step draws a
+    // 32x32 square in a row 160 px above the middle of the screen. Failed exit attempts add
+    // small red squares below the row.
+    loader_mark(&fb, 1, 0x00FF8000);
+    // `loader.exit=cli`: interrupts off before ExitBootServices (some firmware has timer
+    // handlers that race with its own exit teardown).
+    if cmdline.split_whitespace().any(|t| t == "loader.exit=cli") {
+        unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    }
     let mut tries = 0;
     loop {
-        if is_error(get_map(&mut map)) {
-            fail("GetMemoryMap failed");
+        let gs = get_map(&mut map);
+        if is_error(gs) {
+            if tries == 0 {
+                fail("GetMemoryMap failed");
+            }
+            loader_fail(&fb, tries, 0x00FF0000);
         }
+        loader_mark(&fb, 2, 0x00FFFF00);
         let s = unsafe { (bs().exit_boot_services)(image, map.key) };
         if !is_error(s) {
             break;
         }
         tries += 1;
+        loader_fail(&fb, tries, 0x00FF0000);
         if tries > 4 {
-            fail("ExitBootServices failed");
+            // Boot services are half torn down now: no console, only the screen.
+            loader_fail(&fb, 6, 0x00FFFFFF);
+            halt();
         }
     }
+    loader_mark(&fb, 3, 0x0000FF00);
     console::boot_services_done();
+    println!("Post-exit: firmware services disabled");
+    loader_mark(&fb, 4, 0x0000FFFF);
 
     let regions = unsafe { core::slice::from_raw_parts_mut(regions_phys as *mut MemoryRegion, MAX_REGIONS) };
     info.memmap_count = convert_map(&map, &fb, regions) as u64;
+    loader_mark(&fb, 5, 0x004060FF);
+    println!("Post-exit: converted {} memory regions", info.memmap_count);
+    println!("Post-exit: switching to kernel page tables {:#x}", pt.pml4);
+    loader_mark(&fb, 6, 0x00FFFFFF);
 
-    // No console after ExitBootServices: a green bar at the top of the screen tells
-    // whoever is looking that the loader got this far and is about to enter the kernel.
+    // No console after ExitBootServices: widen the green bar to confirm we
+    // successfully exited boot services and are entering the kernel.
     if fb.phys_addr != 0 && fb.bpp == 32 {
         for y in 0..6u64 {
-            for x in 0..fb.width.min(320) {
+            for x in 0..fb.width.min(640) {
                 unsafe { ptr::write_volatile((fb.phys_addr + y * fb.pitch + x * 4) as *mut u32, 0x0000C000) };
             }
         }
@@ -449,8 +537,82 @@ fn boot_kernel(image: Handle, vol: &mut Volume, cfg: &Config, entry: &config::En
             pt.pml4,
             HHDM_OFFSET + stack_phys + KERNEL_STACK,
             kernel.entry,
+            trace,
         )
     }
+}
+
+/// Stage square `n` (1-based) of the exit sequence, drawn through the identity-mapped
+/// framebuffer (valid until the kernel page tables are loaded).
+fn loader_mark(fb: &FramebufferInfo, n: u64, color: u32) {
+    if fb.phys_addr == 0 || fb.bpp != 32 || fb.height < 400 || fb.width < 800 {
+        return;
+    }
+    let (x0, y0) = (60 + (n - 1) * 44, fb.height / 2 - 160);
+    for y in y0..y0 + 32 {
+        for x in x0..x0 + 32 {
+            unsafe { ptr::write_volatile((fb.phys_addr + y * fb.pitch + x * 4) as *mut u32, color) };
+        }
+    }
+}
+
+/// Small square `n` in the row below the stage squares: one per failed exit attempt.
+fn loader_fail(fb: &FramebufferInfo, n: u64, color: u32) {
+    if fb.phys_addr == 0 || fb.bpp != 32 || fb.height < 400 || fb.width < 800 {
+        return;
+    }
+    let (x0, y0) = (60 + (n - 1) * 24, fb.height / 2 - 120);
+    for y in y0..y0 + 16 {
+        for x in x0..x0 + 16 {
+            unsafe { ptr::write_volatile((fb.phys_addr + y * fb.pitch + x * 4) as *mut u32, color) };
+        }
+    }
+}
+
+/// Hand-off trace pages (boot/common/handoff.rs): an IDT whose 32 exception gates paint the
+/// fault on the screen, and the screen positions the trampoline draws at. Both pages, the
+/// firmware GDT (the gates use its code selector) and the trampoline are identity-mapped in
+/// the kernel page tables. Returns 0 without a 32-bit framebuffer.
+fn setup_trace(pt: &mut PageTables, fb: &FramebufferInfo) -> u64 {
+    if fb.phys_addr == 0 || fb.bpp != 32 || fb.width < 800 || fb.height < 400 {
+        return 0;
+    }
+    let trace = alloc_pages(2, OSPAB_RECLAIM_MEMORY);
+    pt.identity(trace, 2 * PAGE);
+
+    let mut gdtr = [0u8; 10];
+    let cs: u16;
+    unsafe {
+        core::arch::asm!("sgdt [{}]", in(reg) gdtr.as_mut_ptr(), options(nostack));
+        core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack));
+    }
+    let gdt_limit = u16::from_le_bytes([gdtr[0], gdtr[1]]) as u64;
+    let gdt_base = u64::from_le_bytes(gdtr[2..10].try_into().unwrap());
+    pt.identity(gdt_base, gdt_limit + 1);
+
+    unsafe {
+        let idt = trace as *mut u64;
+        for (v, &handler) in handoff::ospab_fault_table.iter().enumerate() {
+            let lo = (handler & 0xFFFF)
+                | ((cs as u64) << 16)
+                | (0x8E << 40)
+                | ((handler >> 16) & 0xFFFF) << 48;
+            idt.add(v * 2).write(lo);
+            idt.add(v * 2 + 1).write(handler >> 32);
+        }
+        // Row above the kernel's progress squares (which start at height / 2), and the fault
+        // area below them.
+        let mark_row = fb.phys_addr + (fb.height / 2 - 80) * fb.pitch;
+        let fault = fb.phys_addr + (fb.height / 2 + 100) * fb.pitch + 60 * 4;
+        let put = |off: usize, val: u64| ((trace as usize + off) as *mut u64).write(val);
+        put(handoff::TRACE_PRE_MARK, mark_row + 60 * 4);
+        put(handoff::TRACE_PITCH, fb.pitch);
+        put(handoff::TRACE_POST_MARK, HHDM_OFFSET + mark_row + 120 * 4);
+        put(handoff::TRACE_FAULT_HHDM, HHDM_OFFSET + fault);
+        put(handoff::TRACE_FAULT_PHYS, fault);
+        put(handoff::TRACE_KERNEL_CR3, pt.pml4);
+    }
+    trace
 }
 
 
@@ -461,6 +623,7 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
         (bs().set_watchdog_timer)(0, 0, 0, ptr::null());
     }
     println!("{}", LOADER_NAME);
+    println!("Build: {}", BUILD_ID);
 
     // Configuration: next to the loader, then /boot/ospab.cfg, then built-in defaults.
     let mut cfg_candidates: Vec<String> = Vec::new();
@@ -499,6 +662,7 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     // previous kernel, see common/update.rs.
     let mut notice = String::new();
     let mut force_menu = false;
+    let mut recovery = false;
     let mut upd_state: Option<update::State> = None;
     let upd_path = update::state_path(&source);
     if source.starts_with('/') {
@@ -514,7 +678,8 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
                 println!("{}", n);
                 notice = n;
             }
-            force_menu = out.state.failed;
+            force_menu = out.state.failed || out.recovery;
+            recovery = out.recovery;
             upd_state = Some(out.state);
         }
     }
@@ -522,9 +687,9 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     let pal = menu::Palette::new(cfg.theme);
     let mut tm = term::UefiTerm::new();
 
-    // Preselect: remembered entry, else the configured default.
+    // Preselect: remembered entry, else the configured default (Recovery after failed boots).
     let mut selected = cfg.default.min(cfg.entries.len() - 1);
-    if cfg.remember_last {
+    if cfg.remember_last && !recovery {
         let remembered = ops::last_choice()
             .and_then(|id| cfg.entries.iter().position(|e| e.id == id && matches!(e.typ, EntryType::Ospab | EntryType::EfiChainload)));
         if let Some(i) = remembered {
@@ -542,7 +707,8 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
         let (index, mut cmdline) = if skip_menu {
             (selected, cfg.entries[selected].cmdline.clone())
         } else {
-            let info = menu::MenuInfo { loader: LOADER_NAME, source: &source, errors: &errors, selected, notice: &notice };
+            let loader_line = alloc::format!("{}  build {}", LOADER_NAME, BUILD_ID);
+            let info = menu::MenuInfo { loader: &loader_line, source: &source, errors: &errors, selected, notice: &notice };
             let c = menu::run(&mut tm, &pal, &cfg, &info);
             (c.index, c.cmdline)
         };
@@ -550,11 +716,13 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
         let entry = &cfg.entries[index];
         match entry.typ {
             EntryType::Ospab => {
-                if cfg.remember_last {
+                // Recovery is never remembered: the next boot is a normal one again.
+                if cfg.remember_last && !entry.cmdline.split_whitespace().any(|w| w == "mode=recovery") {
                     ops::save_choice(&entry.id);
                 }
-                // Trial boot of an updated kernel: one try is used up before the jump.
-                if let Some(next) = upd_state.as_ref().and_then(|s| update::trial_boot(s, &entry.kernel, &mut cmdline)) {
+                // Trial boot of an updated kernel uses one try; a normal boot is counted, so that
+                // Recovery is chosen after boots that never reach the console.
+                if let Some(next) = upd_state.as_ref().and_then(|s| update::before_boot(s, &entry.kernel, &mut cmdline)) {
                     if let Some(b) = update::encode(&next) {
                         if !vol.write_in_place(&upd_path, &b) {
                             println!("update state: cannot write {}", upd_path);

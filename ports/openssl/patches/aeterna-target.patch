@@ -1,0 +1,12 @@
+--- /dev/null
++++ b/Configurations/99-ospab.conf
+@@ -0,0 +1,9 @@
++my %targets = (
++    "ospab-x86_64" => {
++        inherit_from    => [ "BASE_unix" ],
++        asm_arch        => "x86_64",
++        perlasm_scheme  => "elf",
++        lib_cppflags    => add("-DL_ENDIAN"),
++        bn_ops          => "SIXTY_FOUR_BIT_LONG",
++    },
++);

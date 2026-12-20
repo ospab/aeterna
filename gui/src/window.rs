@@ -2,12 +2,13 @@
 //! Client side of a window: surface, client-side chrome, widget tree, and
 //! the protocol glue (see [`crate::proto`]).
 //!
-//! Chrome: a 38-px title bar in the window's own colour, the title centred,
-//! and three small monochrome round controls on the left (close, minimise,
-//! zoom) that show their glyph only when the pointer is near and turn
-//! red/grey on hover.  Focus is a brighter hairline border, a stronger shadow
-//! (drawn by the server) and primary-coloured title text.  Double-clicking
-//! the title bar zooms.
+//! Chrome: a 28-px strip with the title and two controls, fill the view and
+//! close. The strip of the focused window is inverted (text colour as the
+//! background). There is no minimise: on an endless desk a window is moved
+//! away, not hidden. Double-clicking the strip fills the view.
+//!
+//! An application can draw the strip itself (`WindowSpec::strip`), for example to put its tabs
+//! there. The two controls stay; where no widget is, the strip still moves the window.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -29,8 +30,7 @@ use crate::ui::{Action, Ui};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chrome {
     Close,
-    Minimize,
-    Zoom,
+    Fill,
 }
 
 /// What a window reports to its application after handling a message.
@@ -95,24 +95,31 @@ pub struct ClientWindow {
     last_title_click: u64,
     now: u64,
     cursor: CursorShape,
+    resizable: bool,
+    /// Height of a title strip that the widgets draw themselves (tabs); the two controls lie on it.
+    own_strip: Option<i32>,
 }
 
-const CTRL_R: f32 = 6.0;
-const CTRL_X: [f32; 3] = [20.0, 40.0, 60.0];
-const CTRLS: [Chrome; 3] = [Chrome::Close, Chrome::Minimize, Chrome::Zoom];
+pub(crate) const BTN_W: i32 = 32;
 
 impl ClientWindow {
     /// Create a window and announce it to the server.
-    pub fn new(out: &mut VecDeque<ToServer>, title: &str, icon: Icon, w: i32, h: i32, min: (i32, i32), resizable: bool, ui: Ui) -> ClientWindow {
+    pub fn new(out: &mut VecDeque<ToServer>, title: &str, icon: Icon, w: i32, h: i32, min: (i32, i32), resizable: bool, parent: Option<WinId>, ui: Ui) -> ClientWindow {
         let id = alloc_id();
         let surface = new_surface(w, h);
-        out.push_back(ToServer::Create { id, title: title.into(), icon, size: (w, h), min, resizable, surface: surface.clone() });
+        out.push_back(ToServer::Create { id, title: title.into(), icon, size: (w, h), min, resizable, parent, surface: surface.clone() });
         ClientWindow {
             id, title: title.into(), icon, w, h, surface, ui, focused: false, destroyed: false,
             chrome_hover: None, controls_hover: false, chrome_pressed: None, ui_capture: false,
             damage: Damage::new(), full: true, last_title_click: 0, now: 0, cursor: CursorShape::Arrow,
+            resizable, own_strip: None,
         }
     }
+
+    /// The widgets take the whole window; their top `h` pixels are the title strip.
+    pub fn set_own_strip(&mut self, h: i32) { self.own_strip = Some(h); self.full = true; }
+
+    fn strip_h(&self, theme: &Theme) -> i32 { self.own_strip.unwrap_or(theme.metrics.titlebar_h) }
 
     pub fn local(&self) -> Rect { Rect::from_size(self.w, self.h) }
 
@@ -120,7 +127,7 @@ impl ClientWindow {
         if self.title == title { return; }
         self.title = title.into();
         out.push_back(ToServer::SetTitle { id: self.id, title: title.into() });
-        self.damage.add(Rect::new(0, 0, self.w, theme.metrics.titlebar_h));
+        self.damage.add(Rect::new(0, 0, self.w, self.strip_h(theme)));
     }
 
     pub fn destroy(&mut self, out: &mut VecDeque<ToServer>) {
@@ -133,19 +140,20 @@ impl ClientWindow {
     pub fn invalidate_all(&mut self) { self.full = true; }
 
     fn control_at(&self, x: i32, y: i32, theme: &Theme) -> Option<Chrome> {
-        let cy = theme.metrics.titlebar_h as f32 / 2.0;
-        for (i, &cx) in CTRL_X.iter().enumerate() {
-            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-            if dx * dx + dy * dy <= 9.5 * 9.5 { return Some(CTRLS[i]); }
-        }
-        None
+        let th = self.strip_h(theme);
+        if y < 0 || y >= th || x < self.w - BTN_W * 2 || x >= self.w { return None; }
+        if x >= self.w - BTN_W { return Some(Chrome::Close); }
+        if self.resizable { Some(Chrome::Fill) } else { None }
     }
 
-    fn controls_rect(&self, theme: &Theme) -> Rect { Rect::new(0, 0, 76, theme.metrics.titlebar_h) }
+    fn controls_rect(&self, theme: &Theme) -> Rect {
+        let th = self.strip_h(theme);
+        Rect::new(self.w - BTN_W * 2, 0, BTN_W * 2, th)
+    }
 
     fn invalidate_frame(&mut self, theme: &Theme) {
         let (w, h) = (self.w, self.h);
-        self.damage.add(Rect::new(0, 0, w, theme.metrics.titlebar_h));
+        self.damage.add(Rect::new(0, 0, w, self.strip_h(theme)));
         self.damage.add(Rect::new(0, 0, 1, h));
         self.damage.add(Rect::new(w - 1, 0, 1, h));
         self.damage.add(Rect::new(0, h - 1, w, 1));
@@ -181,7 +189,7 @@ impl ClientWindow {
     }
 
     fn input(&mut self, ev: &Event, text: &mut TextEngine, theme: &Theme, out: &mut VecDeque<ToServer>, evs: &mut Vec<AppEvent>) {
-        let th = theme.metrics.titlebar_h;
+        let th = self.strip_h(theme);
         if self.ui.menu_open() {
             self.ui.handle(ev, text, theme);
             return;
@@ -196,9 +204,10 @@ impl ClientWindow {
                     let r = self.controls_rect(theme);
                     self.damage.add(r);
                 }
-                if self.ui_capture || y >= th { self.ui.handle(ev, text, theme); }
+                let inside = y >= th || (self.own_strip.is_some() && !near);
+                if self.ui_capture || inside { self.ui.handle(ev, text, theme); }
                 else { self.ui.handle(&Event::PointerLeave, text, theme); }
-                let shape = if y >= th { self.ui.cursor_at(x, y) } else { CursorShape::Arrow };
+                let shape = if inside { self.ui.cursor_at(x, y) } else { CursorShape::Arrow };
                 if shape != self.cursor {
                     self.cursor = shape;
                     out.push_back(ToServer::SetCursor { id: self.id, shape });
@@ -210,9 +219,12 @@ impl ClientWindow {
                         self.chrome_pressed = Some(c);
                         let r = self.controls_rect(theme);
                         self.damage.add(r);
+                    } else if self.own_strip.is_some() && self.ui.takes_pointer(x, y) {
+                        self.ui_capture = true;
+                        self.ui.handle(ev, text, theme);
                     } else if button == MouseButton::Left {
                         if self.now.saturating_sub(self.last_title_click) < 400 {
-                            out.push_back(ToServer::ToggleMaximize { id: self.id });
+                            if self.resizable { out.push_back(ToServer::ToggleFill { id: self.id }); }
                             self.last_title_click = 0;
                         } else {
                             self.last_title_click = self.now;
@@ -231,8 +243,7 @@ impl ClientWindow {
                     if y < th && self.control_at(x, y, theme) == Some(p) {
                         match p {
                             Chrome::Close => evs.push(AppEvent::CloseRequested),
-                            Chrome::Minimize => out.push_back(ToServer::Minimize { id: self.id }),
-                            Chrome::Zoom => out.push_back(ToServer::ToggleMaximize { id: self.id }),
+                            Chrome::Fill => out.push_back(ToServer::ToggleFill { id: self.id }),
                         }
                     }
                 }
@@ -275,7 +286,7 @@ impl ClientWindow {
         }
         if self.full {
             self.full = false;
-            let th = theme.metrics.titlebar_h;
+            let th = if self.own_strip.is_some() { 0 } else { theme.metrics.titlebar_h };
             self.ui.layout(text, theme, Rect::new(0, th, local.w, local.h - th));
             self.damage.clear();
             self.damage.add(local);
@@ -291,69 +302,82 @@ impl ClientWindow {
 
     fn paint_rect(&mut self, r: Rect, text: &mut TextEngine, theme: &Theme) {
         let local = self.local();
-        let tb = Rect::new(0, 0, local.w, theme.metrics.titlebar_h);
+        let tb = Rect::new(0, 0, local.w, self.strip_h(theme));
+        let own = self.own_strip.is_some();
         let rad = theme.radius.window;
         let surface = self.surface.clone();
         let mut s = surface.borrow_mut();
         {
             let mut c = Canvas::new(s.view_mut());
             c.set_clip(r);
-            if tb.intersects(&r) {
-                paint_chrome(&mut c, text, theme, &self.title, tb, self.focused, self.chrome_hover, self.controls_hover, self.chrome_pressed);
-            }
+            if tb.intersects(&r) && !own { paint_title(&mut c, text, theme, &self.title, tb, self.focused); }
             let ur = r.intersect(&self.ui.rect());
             if !ur.is_empty() { self.ui.paint_rect(&mut c, text, theme, ur); }
             c.set_clip(r);
-            let border = if self.focused { Color::white_a(30) } else { Color::white_a(18) };
-            c.stroke_round_rect(local, rad, 1, border);
+            if tb.intersects(&r) { paint_controls(&mut c, theme, tb, self.focused, self.resizable, self.chrome_hover, self.chrome_pressed); }
+            let border = if self.focused { theme.color.text } else { theme.color.text_disabled };
+            c.stroke_rect(local, 1, border);
         }
-        let stride = s.stride;
-        mask_corners(&mut s.data, stride, local.w, local.h, r, rad);
+        if rad > 0 {
+            let stride = s.stride;
+            mask_corners(&mut s.data, stride, local.w, local.h, r, rad);
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_chrome(c: &mut Canvas, text: &mut TextEngine, theme: &Theme, title: &str, tb: Rect, focused: bool,
-                hover: Option<Chrome>, near: bool, pressed: Option<Chrome>) {
+fn paint_title(c: &mut Canvas, text: &mut TextEngine, theme: &Theme, title: &str, tb: Rect, focused: bool) {
     let col = &theme.color;
-    c.fill_rect(tb, col.bg1);
-    c.hline(tb.x, tb.right(), tb.bottom() - 1, col.hairline);
+    let (bg, fg) = if focused { (col.text, col.bg1) } else { (col.bg1, col.text_secondary) };
+    c.fill_rect(tb, bg);
+    if !focused { c.hline(tb.x, tb.right(), tb.bottom() - 1, col.hairline_strong); }
+
     let st = theme.text.body_strong;
     let lm = text.metrics(st.font, st.size);
-    let max_w = tb.w - 2 * 90;
-    let tw = text.measure(st.font, st.size, title).min(max_w.max(0));
-    let fg = if focused { col.text } else { col.text_disabled };
+    let max_w = (tb.w - BTN_W * 2 - 18).max(0);
     if max_w > 20 {
-        text.draw_ellipsis(c, tb.x + (tb.w - tw) / 2, tb.y + (tb.h - lm.height) / 2, max_w, st.font, st.size, fg, title);
+        text.draw_ellipsis(c, tb.x + 12, tb.y + (tb.h - lm.height) / 2, max_w, st.font, st.size, fg, title);
     }
-    let cy = tb.h as f32 / 2.0;
-    for (i, &cx) in CTRL_X.iter().enumerate() {
-        let w = CTRLS[i];
+}
+
+/// Fill and close, at the right end of the title strip.
+fn paint_controls(c: &mut Canvas, theme: &Theme, tb: Rect, focused: bool, resizable: bool, hover: Option<Chrome>, pressed: Option<Chrome>) {
+    let col = &theme.color;
+    let fg = if focused { col.bg1 } else { col.text_secondary };
+    let btns = [
+        (Chrome::Fill, Rect::new(tb.right() - BTN_W * 2, tb.y, BTN_W, tb.h)),
+        (Chrome::Close, Rect::new(tb.right() - BTN_W, tb.y, BTN_W, tb.h)),
+    ];
+
+    for (w, r) in btns {
+        if w == Chrome::Fill && !resizable { continue; }
         let hovered = hover == Some(w);
         let down = pressed == Some(w);
-        let fill = match (w, hovered, down) {
-            (Chrome::Close, true, false) => col.danger,
-            (Chrome::Close, _, true) => col.danger.mix(Color::BLACK, 50),
-            (_, true, false) => Color::white_a(80),
-            (_, _, true) => Color::white_a(50),
-            _ if focused => Color::white_a(44),
-            _ => Color::TRANSPARENT,
-        };
-        if fill.a() > 0 { c.fill_circle(cx, cy, CTRL_R, fill); }
-        else { c.stroke_circle(cx, cy, CTRL_R, 1.0, Color::white_a(34)); }
-        if near || hovered {
-            let g = if hovered && w == Chrome::Close { Color::WHITE } else { Color::hex(0x1A1B1E) };
-            match w {
-                Chrome::Close => {
-                    c.line(cx - 2.3, cy - 2.3, cx + 2.3, cy + 2.3, 1.3, g);
-                    c.line(cx + 2.3, cy - 2.3, cx - 2.3, cy + 2.3, 1.3, g);
-                }
-                Chrome::Minimize => c.line(cx - 2.8, cy, cx + 2.8, cy, 1.3, g),
-                Chrome::Zoom => {
-                    c.line(cx - 2.6, cy + 0.6, cx - 2.6, cy - 2.6, 1.2, g);
-                    c.line(cx - 2.6, cy - 2.6, cx + 0.6, cy - 2.6, 1.2, g);
-                    c.line(cx + 2.6, cy - 0.6, cx + 2.6, cy + 2.6, 1.2, g);
-                    c.line(cx + 2.6, cy + 2.6, cx - 0.6, cy + 2.6, 1.2, g);
+
+        if hovered || down {
+            let fill = if w == Chrome::Close {
+                col.danger
+            } else {
+                fg.with_alpha(if down { 80 } else { 45 })
+            };
+            c.fill_rect(r, fill);
+        }
+
+        let glyph_col = if hovered && w == Chrome::Close { Color::WHITE } else { fg };
+        let cx = r.x as f32 + r.w as f32 / 2.0;
+        let cy = r.y as f32 + r.h as f32 / 2.0;
+
+        match w {
+            Chrome::Close => {
+                c.line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, 1.25, glyph_col);
+                c.line(cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, 1.25, glyph_col);
+            }
+            // Four corner marks: the edges of the view.
+            Chrome::Fill => {
+                let (l, t) = (cx as i32 - 6, cy as i32 - 5);
+                let (rr, b) = (l + 12, t + 10);
+                for (x, y, dx, dy) in [(l, t, 1, 1), (rr, t, -1, 1), (l, b, 1, -1), (rr, b, -1, -1)] {
+                    c.fill_rect(Rect::from_ltrb(x.min(x + 3 * dx), y, x.max(x + 3 * dx) + 1, y + 1), glyph_col);
+                    c.fill_rect(Rect::from_ltrb(x, y.min(y + 3 * dy), x + 1, y.max(y + 3 * dy) + 1), glyph_col);
                 }
             }
         }

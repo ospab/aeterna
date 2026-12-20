@@ -19,6 +19,8 @@ use crate::surface::{Pixels, PixelsMut};
 pub enum Filter {
     Nearest,
     Bilinear,
+    /// Mean of up to 4x4 source samples: readable text when shrinking.
+    Average,
 }
 
 /// Saved clip/translation state (see [`Canvas::save`]).
@@ -327,6 +329,30 @@ impl<'a> Canvas<'a> {
                         self.px.data[i] = blend::over(self.px.data[i], sp);
                     }
                 }
+                Filter::Average => {
+                    // Samples per axis: 2 down to half size, 4 below that.
+                    let n: i64 = if step_x.max(step_y) > 2 << 16 { 4 } else { 2 };
+                    let shift = if n == 4 { 4 } else { 2 };
+                    let mut rows = [0usize; 4];
+                    for (k, r) in rows.iter_mut().enumerate().take(n as usize) {
+                        let fy = ((y - dy0) as i64 * step_y + step_y * (2 * k as i64 + 1) / (2 * n)) >> 16;
+                        *r = (sr.y as i64 + fy).min(max_y) as usize * src.stride + sr.x as usize;
+                    }
+                    for x in d.x..d.right() {
+                        let (mut rb, mut ag) = (0u64, 0u64);
+                        for k in 0..n {
+                            let fx = (((x - dx0) as i64 * step_x + step_x * (2 * k + 1) / (2 * n)) >> 16).min(max_x - sr.x as i64) as usize;
+                            for r in &rows[..n as usize] {
+                                let p = src.data[r + fx];
+                                rb += spread(p);
+                                ag += spread(p >> 8);
+                            }
+                        }
+                        let mean = |v: u64| ((v >> shift) & 0xFF) as u32 | ((((v >> 32) >> shift) & 0xFF) as u32) << 16;
+                        let i = s + x as usize;
+                        self.px.data[i] = blend::over(self.px.data[i], mean(rb) | mean(ag) << 8);
+                    }
+                }
                 Filter::Bilinear => {
                     // Sample at pixel centres: src = (dst + 0.5) * step - 0.5.
                     let fy = (y - dy0) as i64 * step_y + step_y / 2 - 32768;
@@ -352,6 +378,10 @@ impl<'a> Canvas<'a> {
         }
     }
 }
+
+/// Channels 0 and 2 of a pixel in the low and high half of a u64, so sums cannot overflow.
+#[inline(always)]
+fn spread(p: u32) -> u64 { (p & 0xFF) as u64 | (((p >> 16) & 0xFF) as u64) << 32 }
 
 /// Per-channel interpolation a + (b - a) * t / 256 on premultiplied pixels.
 #[inline(always)]

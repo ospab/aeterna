@@ -760,33 +760,108 @@ pub fn read_state() -> Option<update::State> {
     update::parse(&f.fat.read_file(&e).ok()?)
 }
 
-/// Called by the kernel when the console is ready. If this boot was a trial of an updated kernel
-/// (`update_try=1` on the command line), clears the pending flag. Returns a message to log.
+/// Write the state file: in place when it is there with the same size, else as a new file.
+fn write_state(f: &mut Found, st: &update::State) -> Res<()> {
+    let bytes = update::encode(st).ok_or("state does not fit")?;
+    let dir = f.fat.dir_of(f.layout.dir())?.ok_or("boot directory missing")?;
+    match f.fat.find_in(dir, update::STATE_NAME)? {
+        Some(e) if e.size as usize == bytes.len() => f.fat.overwrite_same_size(&e, &bytes)?,
+        other => {
+            if let Some(e) = other {
+                f.fat.delete_entry(dir, &e)?;
+                f.fat.free_unless_shared(dir, e.cluster)?;
+            }
+            f.fat.stage(dir, "UPDATE.NEW", &bytes)?;
+            let s = f.fat.find_in(dir, "UPDATE.NEW")?.ok_or("state file vanished")?;
+            f.fat.commit(dir, s, update::STATE_NAME, None)?;
+        }
+    }
+    f.fat.flush_fat()
+}
+
+/// The state on the ESP, or a fresh one (no update, no failed boots) when there is none.
+fn state_or_new(f: &Found) -> Res<(update::State, bool)> {
+    if let Some((_, e)) = f.fat.file_at(&state_comps(f.layout))? {
+        if let Some(st) = update::parse(&f.fat.read_file(&e)?) {
+            return Ok((st, true));
+        }
+    }
+    let d = f.layout.dir_text();
+    Ok((update::State {
+        pending: false,
+        tries: 0,
+        failed: false,
+        kernel: format!("{}/KERNEL", d),
+        old: format!("{}/KERNEL.OLD", d),
+        version: running_version(),
+        previous: String::new(),
+        boots: 0,
+    }, false))
+}
+
+/// Called by the kernel when the console is ready: the boot was good. Clears the count of failed
+/// boots (the loader chooses Recovery after two) and, if this boot was a trial of an updated
+/// kernel (`update_try=1`), the pending flag. Creates the state file on the first good boot of
+/// an installed system. Returns a message to log.
 pub fn mark_boot_ok() -> Option<String> {
-    if crate::arch::x86_64::boot::cmdline_get("update_try") != "1" {
+    let mode = crate::arch::x86_64::boot::cmdline_get("mode");
+    if matches!(mode, "live" | "installer" | "recovery") {
         return None;
     }
-    let f = match find_esp() {
+    let trial = crate::arch::x86_64::boot::cmdline_get("update_try") == "1";
+    let mut f = match find_esp() {
         Ok(f) => f,
-        Err(e) => return Some(format!("update: boot not confirmed: {}", e)),
+        Err(e) if trial => return Some(format!("update: boot not confirmed: {}", e)),
+        Err(_) => return None,
     };
-    let r = (|| -> Res<Option<String>> {
-        let Some((_, e)) = f.fat.file_at(&state_comps(f.layout))? else { return Ok(None) };
-        let Some(mut st) = update::parse(&f.fat.read_file(&e)?) else { return Ok(None) };
-        if !st.pending {
-            return Ok(None);
+    let mut r = || -> Res<Option<String>> {
+        let (mut st, existed) = state_or_new(&f)?;
+        let mut msg = None;
+        if trial && st.pending {
+            st.pending = false;
+            st.failed = false;
+            st.tries = 0;
+            msg = Some(format!("update {} confirmed, the previous kernel stays as {}", st.version, st.old));
         }
-        st.pending = false;
-        st.failed = false;
-        st.tries = 0;
-        let b = update::encode(&st).ok_or("state does not fit")?;
-        f.fat.overwrite_same_size(&e, &b)?;
-        Ok(Some(format!("update {} confirmed, the previous kernel stays as {}", st.version, st.old)))
-    })();
-    match r {
+        if !existed || msg.is_some() || st.boots != 0 {
+            st.boots = 0;
+            write_state(&mut f, &st)?;
+        }
+        Ok(msg)
+    };
+    match r() {
         Ok(m) => m,
-        Err(e) => Some(format!("update: cannot confirm the boot: {}", e)),
+        Err(e) => Some(format!("boot state: cannot confirm the boot: {}", e)),
     }
+}
+
+/// Recovery: the failed boots were seen, the next boot of the system gets its tries again.
+pub fn reset_boot_count() -> Result<(), String> {
+    let mut f = find_esp()?;
+    let (mut st, existed) = state_or_new(&f)?;
+    if existed && st.boots == 0 {
+        return Ok(());
+    }
+    st.boots = 0;
+    write_state(&mut f, &st)
+}
+
+/// Recovery: boot the previous kernel (KERNEL.OLD) from now on, as after a failed update.
+/// A new `tomato upgrade` replaces this decision.
+pub fn use_previous_kernel() -> Result<String, String> {
+    let mut f = find_esp()?;
+    let (mut st, _) = state_or_new(&f)?;
+    let old: Vec<&str> = st.old.trim_start_matches('/').split('/').collect();
+    if f.fat.file_at(&old)?.is_none() {
+        return Err(format!("there is no previous kernel ({}): this installation was never updated", st.old));
+    }
+    st.pending = false;
+    st.tries = 0;
+    st.failed = true;
+    st.boots = 0;
+    write_state(&mut f, &st)?;
+    let v = if st.previous.is_empty() { String::from("the previous version") } else { st.previous.clone() };
+    Ok(format!("The next boots use {} ({}). A new tomato upgrade installs a new kernel again.", st.old, v))
 }
 
 // ─── Installing a system package ─────────────────────────────────────────────
@@ -841,6 +916,10 @@ pub fn prepare<'a>(img: SystemImage<'a>) -> Res<Plan<'a>> {
         "EFI System Partition: disk {} partition {} ({}), files in {}",
         f.disk, f.part_no, if f.layout == Layout::Erase { "whole-disk install" } else { "alongside install" }, f.layout.dir_text()
     ));
+
+    if let Some(d) = crate::fs::volumes::in_use(f.disk, f.fat.dev.base, f.fat.dev.sectors).filter(|d| d != "/") {
+        return Err(format!("the EFI System Partition is mounted on {}; umount it first", d));
+    }
 
     // Previous kernel: rotate only when the current one is confirmed good.
     let st = read_state_from(&f);
@@ -933,20 +1012,32 @@ fn read_state_from(f: &Found) -> Option<update::State> {
     update::parse(&f.fat.read_file(&e).ok()?)
 }
 
-/// The ospab.cfg text with an `ospab.os (previous)` entry that boots `old` (added before the
-/// memory test entry, or at the end). `None` when it already has one.
-fn cfg_with_previous(text: &str, old: &str) -> Res<Option<String>> {
-    let parsed = crate::config::parse(text);
-    if parsed.cfg.entries.iter().any(|e| e.kernel.eq_ignore_ascii_case(old)) {
-        return Ok(None);
-    }
-    let mut id = "previous".to_string();
+/// An entry id that the config does not use yet: `base`, `base2`, ...
+fn free_id(cfg: &crate::config::Config, base: &str) -> String {
+    let mut id = base.to_string();
     let mut n = 2;
-    while parsed.cfg.entries.iter().any(|e| e.id == id) {
-        id = format!("previous{}", n);
+    while cfg.entries.iter().any(|e| e.id == id) {
+        id = format!("{}{}", base, n);
         n += 1;
     }
-    let block = format!("[entry {}]\ntitle = ospab.os (previous)\ntype = ospab\nkernel = {}\n\n", id, old);
+    id
+}
+
+/// The ospab.cfg text with the entries an update needs, added before the memory test entry (or
+/// at the end): `ospab.os (previous)` that boots `old`, and `ospab.os Recovery` that boots
+/// `kernel` with `mode=recovery` (installations older than Recovery). `None` when both are there.
+fn cfg_with_previous(text: &str, old: &str, kernel: &str) -> Res<Option<String>> {
+    let parsed = crate::config::parse(text);
+    let mut block = String::new();
+    if !parsed.cfg.entries.iter().any(|e| e.kernel.eq_ignore_ascii_case(old)) {
+        block.push_str(&format!("[entry {}]\ntitle = ospab.os (previous)\ntype = ospab\nkernel = {}\n\n", free_id(&parsed.cfg, "previous"), old));
+    }
+    if !parsed.cfg.entries.iter().any(|e| e.cmdline.split_whitespace().any(|w| w == "mode=recovery")) {
+        block.push_str(&format!("[entry {}]\ntitle = ospab.os Recovery\ntype = ospab\nkernel = {}\ncmdline = mode=recovery\n\n", free_id(&parsed.cfg, "recovery"), kernel));
+    }
+    if block.is_empty() {
+        return Ok(None);
+    }
     let before = parsed.cfg.entries.iter().find(|e| e.typ == crate::config::EntryType::Memtest).map(|e| e.line);
     let mut out = String::new();
     let mut inserted = false;
@@ -967,7 +1058,7 @@ fn cfg_with_previous(text: &str, old: &str) -> Res<Option<String>> {
     // The result must still parse without new errors and contain the entry.
     let check = crate::config::parse(&out);
     if check.errors.len() > parsed.errors.len() || !check.cfg.entries.iter().any(|e| e.kernel.eq_ignore_ascii_case(old)) {
-        return Err("could not add the previous-kernel entry to ospab.cfg safely".to_string());
+        return Err("could not add the previous-kernel and Recovery entries to ospab.cfg safely".to_string());
     }
     Ok(Some(out))
 }
@@ -999,7 +1090,7 @@ impl<'a> Plan<'a> {
         let cfg_comps: Vec<&str> = { let mut v = layout.dir().to_vec(); v.push("ospab.cfg"); v };
         let (cfg_dir, cfg_ent) = self.f.fat.file_at(&cfg_comps)?.ok_or("ospab.cfg vanished")?;
         let cfg_text = String::from_utf8_lossy(&self.f.fat.read_file(&cfg_ent)?).into_owned();
-        let new_cfg = cfg_with_previous(&cfg_text, &old_path)?;
+        let new_cfg = cfg_with_previous(&cfg_text, &old_path, &kernel_path)?;
         let cfg_staged = match &new_cfg {
             Some(t) => Some(self.f.fat.stage(cfg_dir, "OSPAB.NEW", t.as_bytes())?),
             None => None,
@@ -1020,7 +1111,7 @@ impl<'a> Plan<'a> {
         }
         if let Some(s) = cfg_staged {
             self.f.fat.commit(cfg_dir, s, "ospab.cfg", None)?;
-            log.push(format!("{}/ospab.cfg: entry \"ospab.os (previous)\" added", layout.dir_text()));
+            log.push(format!("{}/ospab.cfg: entries \"ospab.os (previous)\" and \"ospab.os Recovery\" checked", layout.dir_text()));
         }
 
         // 3. Boot counter, last.
@@ -1032,6 +1123,7 @@ impl<'a> Plan<'a> {
             old: old_path.clone(),
             version: self.img.version.to_string(),
             previous: self.prev_version.clone(),
+            boots: 0,
         };
         let bytes = update::encode(&st).ok_or("state does not fit")?;
         match self.f.fat.find_in(dir, update::STATE_NAME)? {

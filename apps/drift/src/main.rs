@@ -20,7 +20,8 @@ liboos::entry!(main);
 /// meshes). The liboos heap must be large enough for this plus `w * h * 4` bytes.
 const BASE_HEAP: usize = 12 * 1024 * 1024;
 const FRAME_NS: u64 = 16_666_667;
-const DIRS: [&str; 3] = ["/home", "/tmp", ""];
+/// Where the saves were before users had their own: read, not written.
+const OLD_DIR: &str = "/home";
 
 fn map_key(code: u8, ext: bool) -> Option<Act> {
     Some(match (code, ext) {
@@ -100,16 +101,16 @@ fn write_file(path: &str, data: &[u8]) -> bool {
     n == data.len() as i64
 }
 
-fn load_state(game: &mut Game) {
+fn load_state(game: &mut Game, dir: &str) {
     for slot in 0..SAVE_SLOTS {
-        for d in DIRS {
+        for d in [dir, OLD_DIR] {
             if let Some(b) = read_file(&slot_name(d, slot), SAVE_SIZE) {
                 game.provide_slot(slot, Some(&b));
                 break;
             }
         }
     }
-    for d in DIRS {
+    for d in [dir, OLD_DIR] {
         if let Some(b) = read_file(&alloc::format!("{}/drift.cfg", d), 16) {
             game.provide_settings(&b);
             break;
@@ -117,17 +118,16 @@ fn load_state(game: &mut Game) {
     }
 }
 
-fn store(io: Vec<Io>) {
+fn store(io: Vec<Io>, dir: &str) {
     for req in io {
         match req {
             Io::WriteSlot { slot, data } => {
-                let ok = DIRS.iter().any(|d| write_file(&slot_name(d, slot), &data));
-                if !ok {
+                if !write_file(&slot_name(dir, slot), &data) {
                     println!("drift: cannot write save slot {}", slot + 1);
                 }
             }
             Io::WriteSettings(data) => {
-                let _ = DIRS.iter().any(|d| write_file(&alloc::format!("{}/drift.cfg", d), &data));
+                write_file(&alloc::format!("{}/drift.cfg", dir), &data);
             }
         }
     }
@@ -241,7 +241,9 @@ fn main(args: liboos::Args) -> i32 {
         *p = 0;
     }
     let mut game = Game::new(screen::clock_ns() ^ 0xD1F7);
-    load_state(&mut game);
+    let dir = alloc::format!("{}/.config/drift", args.getenv("HOME").unwrap_or("/home"));
+    liboos::fs::mkdir(&dir);
+    load_state(&mut game, &dir);
     // sound: 48 kHz stereo; stay silent when there is no device
     let audio = liboos::audio::Audio::open(drift_core::audio::RATE, 2).ok();
     let mut audio_buf: Vec<i16> = Vec::new();
@@ -263,7 +265,7 @@ fn main(args: liboos::Args) -> i32 {
         }
         let _ = ext;
         game.update(dt);
-        store(game.take_io());
+        store(game.take_io(), &dir);
         feed_audio(audio.as_ref(), &mut game, &mut audio_buf, &mut audio_pending);
         game.render(&mut out);
         present(&fb, px, &out, scale, &xmap);

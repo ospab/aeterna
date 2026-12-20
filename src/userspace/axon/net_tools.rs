@@ -769,28 +769,13 @@ fn print_http_bytes(data: &[u8], color: u32) {
     }
 }
 
-pub fn cmd_curl(args: &str) {
+/// Run AETERNA's built-in HTTP client with shell-expanded arguments.
+pub fn cmd_curl(args: &[alloc::string::String]) {
     use alloc::string::String;
     use alloc::vec::Vec;
+    use crate::userspace::plum::io::{err, set_status};
 
-    let args = args.trim();
-    if args.is_empty() {
-        err("curl: missing URL\n");
-        dim("Usage: curl [-IiLvs] [-o file] [-H hdr] [-X method] [-d data] <URL>\n");
-        dim("  -o / --output    write the body to a file (up to 512 KiB)\n");
-        dim("  -I / --head      HEAD request: print headers only\n");
-        dim("  -i / --include   Include response headers in output\n");
-        dim("  -v / --verbose   Verbose (show request + response)\n");
-        dim("  -L / --location  Follow redirects\n");
-        dim("  -H hdr           Add custom request header\n");
-        dim("  -X method        Override HTTP method\n");
-        dim("  -d data          POST data\n");
-        return;
-    }
-
-    if !crate::userspace::net::is_up() { err("curl: network is down\n"); return; }
-
-    // ── Parse flags ───────────────────────────────────────────────────────────
+    set_status(2);
     let mut head_only   = false; // -I / --head
     let mut inc_hdrs    = false; // -i / --include
     let mut verbose     = false; // -v / --verbose
@@ -799,27 +784,78 @@ pub fn cmd_curl(args: &str) {
     let mut method_ovrd = "";
     let mut post_data   = "";
     let mut out_file    = "";
-    let mut url_raw     = "";
+    let mut url_raw     = None;
     let mut extra: Vec<&str> = Vec::new();
-    {
-        let mut it = args.split_ascii_whitespace();
-        while let Some(tok) = it.next() {
+    let mut options = true;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(tok) = it.next() {
+        if options {
             match tok {
-                "-I" | "--head"      => head_only   = true,
-                "-i" | "--include"   => inc_hdrs    = true,
-                "-v" | "--verbose"   => verbose     = true,
-                "-s" | "--silent"    => silent      = true,
-                "-L" | "--location"  => follow      = true,
-                "-H" | "--header"    => { extra.push(it.next().unwrap_or("")); }
-                "-X" | "--request"   => { method_ovrd = it.next().unwrap_or(""); }
-                "-d" | "--data"      => { post_data  = it.next().unwrap_or(""); }
-                "-o" | "--output"    => { out_file = it.next().unwrap_or(""); }
-                _ if !tok.starts_with('-') => url_raw = tok,
+                "--" => { options = false; continue; }
+                "-h" | "--help" => {
+                    puts("Usage: curl [-IiLvs] [-o file] [-H header] [-X method] [-d data] <URL>\n");
+                    puts("AETERNA HTTP/1.x builtin, not upstream curl. Use one URL.\n");
+                    set_status(0);
+                    return;
+                }
+                "-V" | "--version" => {
+                    puts("curl (AETERNA builtin; HTTP/1.x subset)\n");
+                    set_status(0);
+                    return;
+                }
+                "--head" => { head_only = true; continue; }
+                "--include" => { inc_hdrs = true; continue; }
+                "--verbose" => { verbose = true; continue; }
+                "--silent" => { silent = true; continue; }
+                "--location" => { follow = true; continue; }
+                "-H" | "--header" | "-X" | "--request" | "-d" | "--data" | "-o" | "--output" => {
+                    let Some(value) = it.next() else {
+                        err(&format!("curl: {} requires a value\n", tok));
+                        return;
+                    };
+                    match tok {
+                        "-H" | "--header" if value.contains(':') && !value.contains('\r') && !value.contains('\n') => extra.push(value),
+                        "-X" | "--request" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_uppercase()) => method_ovrd = value,
+                        "-d" | "--data" if !value.is_empty() && !value.starts_with('@') => post_data = value,
+                        "-o" | "--output" if !value.is_empty() && value != "-" => out_file = value,
+                        _ => { err(&format!("curl: unsupported value for {}\n", tok)); return; }
+                    }
+                    continue;
+                }
+                _ if tok.starts_with('-') => {
+                    let flags = &tok.as_bytes()[1..];
+                    if flags.is_empty() || !flags.iter().all(|b| b"IiLvs".contains(b)) {
+                        err(&format!("curl: unsupported option {}\n", tok));
+                        return;
+                    }
+                    head_only |= flags.contains(&b'I');
+                    inc_hdrs |= flags.contains(&b'i');
+                    verbose |= flags.contains(&b'v');
+                    silent |= flags.contains(&b's');
+                    follow |= flags.contains(&b'L');
+                    continue;
+                }
                 _ => {}
             }
         }
+        if url_raw.replace(tok).is_some() {
+            err("curl: only one URL is supported\n");
+            return;
+        }
     }
-    if url_raw.is_empty() { err("curl: missing URL\n"); return; }
+    let Some(url_raw) = url_raw.filter(|s| !s.is_empty()) else {
+        err("curl: missing URL; see curl --help\n");
+        return;
+    };
+    if (!out_file.is_empty() && (head_only || inc_hdrs))
+        || (head_only && (!post_data.is_empty() || (!method_ovrd.is_empty() && method_ovrd != "HEAD")))
+    {
+        err("curl: unsupported combination of output and request options\n");
+        return;
+    }
+    if let Err(e) = parse_url(url_raw) { err(&format!("curl: {}\n", e)); return; }
+    set_status(1);
+    if !crate::userspace::net::is_up() { err("curl: network is down\n"); return; }
 
     let http_method = if !method_ovrd.is_empty() { method_ovrd }
         else if head_only { "HEAD" }
@@ -831,48 +867,30 @@ pub fn cmd_curl(args: &str) {
     'redir: for _depth in 0..=10usize {
 
         // ── Parse URL into owned components ────────────────────────────────
-        let (use_tls, host, port, path): (bool, String, u16, String) = {
-            let s: &str = &cur_url;
-            let (tls, rest) = if s.starts_with("https://") {
-                (true,  &s[8..])
-            } else if s.starts_with("http://") {
-                (false, &s[7..])
-            } else {
-                (false, s)
-            };
-            let dflt = if tls { 443u16 } else { 80u16 };
-            let (hp, p) = match rest.find('/') {
-                Some(i) => (&rest[..i], &rest[i..]),
-                None    => (rest, "/"),
-            };
-            let (h, po) = match hp.rfind(':') {
-                Some(c) => (&hp[..c], hp[c+1..].parse::<u16>().unwrap_or(dflt)),
-                None    => (hp, dflt),
-            };
-            (tls, String::from(h), po, String::from(p))
+        let (use_tls, host, port, path) = match parse_url(&cur_url) {
+            Ok(parts) => parts,
+            Err(e) => { err(&format!("curl: {}\n", e)); return; }
         };
 
-        // ── Resolve ──────────────────────────────────────────────────────────
-        let ip = match crate::userspace::net::resolver::resolve_host(&host) {
-            Ok(ip) => ip,
-            Err(e) => {
-                err("curl: cannot resolve '"); err(&host);
-                err("': "); err(e.as_str()); err("\n");
-                return;
-            }
-        };
-
+        // ── Connect (directly, or through the system proxy) ──────────────────
         if verbose {
-            dim(&format!("* Trying {}.{}.{}.{}:{} ...\n",
-                ip[0], ip[1], ip[2], ip[3], port));
+            match system_proxy() {
+                Some((pip, pport)) => dim(&format!("* Using proxy {}.{}.{}.{}:{} ({}) for {}:{}\n",
+                    pip[0], pip[1], pip[2], pip[3], pport, PROXY_CONF, host, port)),
+                None => dim(&format!("* Trying {}:{} ...\n", host, port)),
+            }
         }
+        let conn = match open_tcp(&host, port) {
+            Ok(c) => c,
+            Err(e) => { err("curl: "); err(&e); err("\n"); return; }
+        };
 
         // ── Build HTTP/1.1 request ────────────────────────────────────────────
         let mut req = String::with_capacity(256);
         req.push_str(http_method); req.push(' ');
         req.push_str(&path); req.push_str(" HTTP/1.1\r\n");
         req.push_str("Host: "); req.push_str(&host); req.push_str("\r\n");
-        req.push_str("User-Agent: curl/8.0.0 (AETERNA)\r\n");
+        req.push_str("User-Agent: AETERNA-curl\r\n");
         req.push_str("Accept: */*\r\n");
         req.push_str("Connection: close\r\n");
         for h in &extra {
@@ -894,9 +912,12 @@ pub fn cmd_curl(args: &str) {
         // ── Connect, send, and receive the full response ─────────────────────
         let raw: Vec<u8> = 'conn: {
             if use_tls {
-                let mut tls = match crate::userspace::net::tls::connect(ip, port, &host) {
+                let mut tls = match crate::userspace::net::tls::handshake::tls_connect(conn, &host) {
                     Ok(c)  => c,
-                    Err(e) => { err("curl: TLS failed: "); err(e); err("\n"); return; }
+                    Err(e) => {
+                        crate::userspace::net::tcp::tcp_close(conn);
+                        err("curl: TLS failed: "); err(e); err("\n"); return;
+                    }
                 };
                 if verbose { dim("* SSL connection established\n"); }
                 if tls.send(req.as_bytes()).is_err() {
@@ -911,22 +932,20 @@ pub fn cmd_curl(args: &str) {
                         Ok(n)  => acc.extend_from_slice(&buf[..n]),
                         Err(e) => {
                             if !silent { err("curl: "); err(e); err(" (response may be incomplete)\n"); }
-                            break;
+                            tls.close();
+                            return;
                         }
                     }
-                    if http_response_complete(&acc, head_only) { break; }
                     if acc.len() > MAX_RESPONSE {
                         if !silent { err("curl: response truncated at 512 KiB\n"); }
-                        break;
+                        tls.close();
+                        return;
                     }
+                    if http_response_complete(&acc, head_only) { break; }
                 }
                 tls.close();
                 break 'conn acc;
             } else {
-                let conn = match crate::userspace::net::tcp::tcp_connect(ip, port) {
-                    Ok(c)  => c,
-                    Err(e) => { err("curl: connect failed: "); err(e.as_str()); err("\n"); return; }
-                };
                 if crate::userspace::net::tcp::tcp_send(conn, req.as_bytes()).is_err() {
                     err("curl: send failed\n");
                     crate::userspace::net::tcp::tcp_close(conn);
@@ -945,14 +964,16 @@ pub fn cmd_curl(args: &str) {
                         Ok(n) => acc.extend_from_slice(&buf[..n]),
                         Err(e) => {
                             if !silent { err("curl: recv: "); err(e.as_str()); err(" (response may be incomplete)\n"); }
-                            break;
+                            crate::userspace::net::tcp::tcp_close(conn);
+                            return;
                         }
                     }
-                    if http_response_complete(&acc, head_only) { break; }
                     if acc.len() > MAX_RESPONSE {
                         if !silent { err("curl: response truncated at 512 KiB\n"); }
-                        break;
+                        crate::userspace::net::tcp::tcp_close(conn);
+                        return;
                     }
+                    if http_response_complete(&acc, head_only) { break; }
                 }
                 crate::userspace::net::tcp::tcp_close(conn);
                 break 'conn acc;
@@ -967,7 +988,7 @@ pub fn cmd_curl(args: &str) {
         // ── Split headers / body at the first \r\n\r\n ───────────────────────
         let sep_pos = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
             Some(i) => i,
-            None    => { print_http_bytes(&raw, FG); return; }
+            None    => { if !silent { err("curl: incomplete response headers\n"); } return; }
         };
         let hdr_bytes = &raw[..sep_pos];
         let body_raw  = &raw[sep_pos + 4..];
@@ -977,6 +998,7 @@ pub fn cmd_curl(args: &str) {
         let mut status_code: u16 = 0;
         let mut status_text      = "";
         let mut is_chunked       = false;
+        let mut content_length   = false;
         let mut redirect_url: Option<String> = None;
 
         for (idx, raw_line) in hdr_str.split('\n').enumerate() {
@@ -995,12 +1017,26 @@ pub fn cmd_curl(args: &str) {
                     && val.eq_ignore_ascii_case("chunked")
                 {
                     is_chunked = true;
+                } else if key.eq_ignore_ascii_case("content-length") {
+                    if val.parse::<usize>().is_err() {
+                        if !silent { err("curl: invalid response length\n"); }
+                        return;
+                    }
+                    content_length = true;
                 } else if key.eq_ignore_ascii_case("location") {
                     redirect_url = Some(String::from(val));
                 }
             }
         }
 
+        if !status_text.starts_with("HTTP/1.") || !(100..=599).contains(&status_code) {
+            if !silent { err("curl: invalid HTTP status\n"); }
+            return;
+        }
+        if (is_chunked || content_length) && !http_response_complete(&raw, head_only) {
+            if !silent { err("curl: incomplete response body\n"); }
+            return;
+        }
         if verbose {
             for raw_line in hdr_str.split('\n') {
                 let line = raw_line.trim_end_matches('\r');
@@ -1045,10 +1081,11 @@ pub fn cmd_curl(args: &str) {
             let path = crate::userspace::plum::resolve_path(out_file);
             if crate::fs::write_file(&path, &body) {
                 if !silent { ok(&format!("curl: saved {} bytes to {} (HTTP {})\n", body.len(), path, status_code)); }
+                set_status(0);
             } else {
                 err(&format!("curl: cannot write {}\n", path));
             }
-            break 'redir;
+            return;
         } else if inc_hdrs {
             // -i: headers + body
             print_http_bytes(hdr_bytes, FG_DIM);
@@ -1063,7 +1100,89 @@ pub fn cmd_curl(args: &str) {
         }
 
         if !silent { puts("\n"); }
-        break 'redir;
+        set_status(0);
+        return;
+    }
+    if !silent { err("curl: too many redirects\n"); }
+}
+
+// ─── System proxy (/etc/proxy.conf) ─────────────────────────────────────────
+
+/// Written by the user or by a program that offers a local proxy. Without it: no proxy.
+pub const PROXY_CONF: &str = "/etc/proxy.conf";
+
+/// `http_proxy=ip:port` from /etc/proxy.conf: the HTTP CONNECT proxy that curl and
+/// http_fetch (surf, tomato, subscriptions) use. None: connect directly.
+pub fn system_proxy() -> Option<([u8; 4], u16)> {
+    let data = crate::fs::read_file(PROXY_CONF)?;
+    let text = core::str::from_utf8(&data).ok()?;
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix("http_proxy=") {
+            let v = v.trim();
+            let v = v.strip_prefix("http://").unwrap_or(v).trim_end_matches('/');
+            let (h, p) = v.rsplit_once(':')?;
+            let ip = crate::userspace::net::resolver::parse_ipv4(h)?;
+            let port = p.parse::<u16>().ok().filter(|&p| p != 0)?;
+            return Some((ip, port));
+        }
+    }
+    None
+}
+
+/// A TCP connection to `host:port`: directly, or, with a system proxy, through an
+/// HTTP CONNECT tunnel (the proxy resolves the name, so no DNS query leaves this
+/// machine). Returns the connection id for `tcp_*` and `tls_connect`.
+pub fn open_tcp(host: &str, port: u16) -> Result<usize, alloc::string::String> {
+    use crate::userspace::net::tcp;
+    let (pip, pport) = match system_proxy() {
+        None => {
+            let ip = crate::userspace::net::resolver::resolve_host(host)
+                .map_err(|e| format!("cannot resolve '{}': {}", host, e.as_str()))?;
+            return tcp::tcp_connect(ip, port)
+                .map_err(|e| format!("connect to {}:{} failed: {}", host, port, e.as_str()));
+        }
+        Some(p) => p,
+    };
+    let conn = tcp::tcp_connect(pip, pport).map_err(|e| format!(
+        "proxy {}.{}.{}.{}:{}: {}; is it running? (remove {} to connect directly)",
+        pip[0], pip[1], pip[2], pip[3], pport, e.as_str(), PROXY_CONF))?;
+    let authority = if host.contains(':') { format!("[{}]:{}", host, port) } else { format!("{}:{}", host, port) };
+    let req = format!("CONNECT {a} HTTP/1.1\r\nHost: {a}\r\n\r\n", a = authority);
+    if tcp::tcp_send(conn, req.as_bytes()).is_err() {
+        tcp::tcp_close(conn);
+        return Err(alloc::string::String::from("proxy: send failed"));
+    }
+    // The proxy answers once the far side is reached, which may take a round trip
+    // through a tunnel and the target's own connect.
+    let deadline = crate::arch::x86_64::idt::timer_ticks() + 2000;
+    let mut acc: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut buf = [0u8; 256];
+    let head_end = loop {
+        if check_ctrl_c() {
+            tcp::tcp_close(conn);
+            return Err(alloc::string::String::from("interrupted"));
+        }
+        match tcp::tcp_recv(conn, &mut buf, 100) {
+            Ok(0) => break None,
+            Ok(n) => acc.extend_from_slice(&buf[..n]),
+            Err(tcp::TcpError::TimedOut) => {}
+            Err(_) => break None,
+        }
+        if let Some(i) = acc.windows(4).position(|w| w == b"\r\n\r\n") { break Some(i); }
+        if acc.len() > 4096 || crate::arch::x86_64::idt::timer_ticks() > deadline { break None; }
+    };
+    let status_line = core::str::from_utf8(&acc).unwrap_or("").lines().next().unwrap_or("").trim();
+    let ok = status_line.starts_with("HTTP/1.") && status_line.split(' ').nth(1) == Some("200");
+    match head_end {
+        Some(end) if ok && acc.len() == end + 4 => Ok(conn),
+        _ => {
+            tcp::tcp_close(conn);
+            if status_line.is_empty() {
+                Err(format!("proxy gave no answer for {}", authority))
+            } else {
+                Err(format!("proxy refused {}: {}", authority, status_line))
+            }
+        }
     }
 }
 
@@ -1074,6 +1193,7 @@ fn parse_url(s: &str) -> Result<(bool, alloc::string::String, u16, alloc::string
     use alloc::string::String;
     let (tls, rest) = if let Some(r) = s.strip_prefix("https://") { (true, r) }
         else if let Some(r) = s.strip_prefix("http://") { (false, r) }
+        else if !s.contains("://") { (false, s) } // bare host: http
         else { return Err(format!("unsupported URL (need http:// or https://): {}", s)); };
     let dflt = if tls { 443u16 } else { 80u16 };
     let (hp, p) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "/") };
@@ -1085,10 +1205,32 @@ fn parse_url(s: &str) -> Result<(bool, alloc::string::String, u16, alloc::string
     Ok((tls, String::from(h), po, String::from(p)))
 }
 
+/// Result of [`http_fetch`]: the final response after redirects.
+pub struct HttpReply {
+    pub status: u16,
+    pub content_type: alloc::string::String,
+    pub final_url: alloc::string::String,
+    pub body: alloc::vec::Vec<u8>,
+    /// The body is shorter than announced or was cut at the size limit.
+    pub truncated: bool,
+    /// Why the body is truncated ("got X of Y bytes, TimedOut"), empty otherwise.
+    pub detail: alloc::string::String,
+}
+
 /// GET `url` (http:// or https://) and return the response body. Follows up to 5
 /// redirects, requires HTTP 200, decodes chunked bodies, and refuses bodies larger
 /// than `max_bytes`. Ctrl+C aborts. Errors are human-readable strings.
 pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+    let r = http_fetch(url, max_bytes)?;
+    if r.status != 200 { return Err(format!("{}: HTTP {}", url, r.status)); }
+    if r.truncated { return Err(format!("{}: download incomplete: {}", url, r.detail)); }
+    Ok(r.body)
+}
+
+/// GET `url` and return status, content type, final URL and body whatever the
+/// status is (a 404 page is still a page). Follows up to 5 redirects, decodes
+/// chunked bodies and cuts the body at `max_bytes` (`truncated` is then set).
+pub fn http_fetch(url: &str, max_bytes: usize) -> Result<HttpReply, alloc::string::String> {
     use alloc::string::String;
     use alloc::vec::Vec;
 
@@ -1096,43 +1238,57 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, allo
     let mut cur = String::from(url);
     for _hop in 0..=5usize {
         let (use_tls, host, port, path) = parse_url(&cur)?;
-        let ip = crate::userspace::net::resolver::resolve_host(&host)
-            .map_err(|e| format!("cannot resolve '{}': {}", host, e.as_str()))?;
+        // On behalf of a program (system call 280): every hop of a redirect is checked.
+        if !crate::core::rights::host(&host) { return Err(String::from("not allowed")); }
+        let conn = open_tcp(&host, port)?;
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: tomato/1.0 (AETERNA)\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0 (compatible; ospab.os)\r\nAccept: */*\r\nConnection: close\r\n\r\n",
             path, host);
 
         let mut acc: Vec<u8> = Vec::with_capacity(16 * 1024);
         let mut buf = [0u8; 4096];
+        // Receive in steps of RECV_STEP ticks (100 Hz); give up after RECV_IDLE_MAX steps
+        // in a row without data. `why` keeps the error that ended the transfer.
+        const RECV_STEP: u64 = 500;
+        const RECV_IDLE_MAX: u32 = 6;
+        let mut idle = 0u32;
+        let mut why: Option<String> = None;
         // Headers + body are read until complete; body limit applies to the whole buffer.
         let limit = max_bytes.saturating_add(16 * 1024);
         if use_tls {
-            let mut tls = crate::userspace::net::tls::connect(ip, port, &host)
-                .map_err(|e| format!("TLS failed: {}", e))?;
+            let mut tls = match crate::userspace::net::tls::handshake::tls_connect(conn, &host) {
+                Ok(t) => t,
+                Err(e) => {
+                    crate::userspace::net::tcp::tcp_close(conn);
+                    return Err(format!("TLS failed: {}", e));
+                }
+            };
             if tls.send(req.as_bytes()).is_err() { tls.close(); return Err(String::from("TLS send failed")); }
             loop {
                 if check_ctrl_c() { tls.close(); return Err(String::from("interrupted")); }
-                match tls.recv(&mut buf, 1000) {
+                match tls.recv(&mut buf, RECV_STEP) {
                     Ok(0) => break,
-                    Ok(n) => acc.extend_from_slice(&buf[..n]),
-                    Err(_) => break,
+                    Ok(n) => { acc.extend_from_slice(&buf[..n]); idle = 0; }
+                    // A pause is normal on mobile links (loss, retransmission): keep
+                    // waiting up to RECV_IDLE_MAX steps without data.
+                    Err(e) if e == "TLS: receive timeout" && idle + 1 < RECV_IDLE_MAX => idle += 1,
+                    Err(e) => { why = Some(String::from(e)); break; }
                 }
                 if http_response_complete(&acc, false) || acc.len() > limit { break; }
             }
             tls.close();
         } else {
-            let conn = crate::userspace::net::tcp::tcp_connect(ip, port)
-                .map_err(|e| format!("connect failed: {}", e.as_str()))?;
             if crate::userspace::net::tcp::tcp_send(conn, req.as_bytes()).is_err() {
                 crate::userspace::net::tcp::tcp_close(conn);
                 return Err(String::from("send failed"));
             }
             loop {
                 if check_ctrl_c() { crate::userspace::net::tcp::tcp_close(conn); return Err(String::from("interrupted")); }
-                match crate::userspace::net::tcp::tcp_recv(conn, &mut buf, 1000) {
+                match crate::userspace::net::tcp::tcp_recv(conn, &mut buf, RECV_STEP) {
                     Ok(0) => break,
-                    Ok(n) => acc.extend_from_slice(&buf[..n]),
-                    Err(_) => break,
+                    Ok(n) => { acc.extend_from_slice(&buf[..n]); idle = 0; }
+                    Err(crate::userspace::net::tcp::TcpError::TimedOut) if idle + 1 < RECV_IDLE_MAX => idle += 1,
+                    Err(e) => { why = Some(format!("{:?}", e)); break; }
                 }
                 if http_response_complete(&acc, false) || acc.len() > limit { break; }
             }
@@ -1146,6 +1302,7 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, allo
         let mut chunked = false;
         let mut clen: Option<usize> = None;
         let mut location: Option<String> = None;
+        let mut ctype = String::new();
         for (i, line) in head.split("\r\n").enumerate() {
             if i == 0 {
                 status = line.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
@@ -1153,23 +1310,41 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<alloc::vec::Vec<u8>, allo
                 let (k, v) = (line[..col].trim(), line[col + 1..].trim());
                 if k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked") { chunked = true; }
                 else if k.eq_ignore_ascii_case("content-length") { clen = v.parse().ok(); }
+                else if k.eq_ignore_ascii_case("content-type") { ctype = String::from(v); }
                 else if k.eq_ignore_ascii_case("location") { location = Some(String::from(v)); }
             }
         }
         if (301..=308).contains(&status) {
             let loc = location.ok_or_else(|| format!("HTTP {} without Location", status))?;
             cur = if loc.starts_with("http://") || loc.starts_with("https://") { loc }
-                else { format!("{}://{}{}", if use_tls { "https" } else { "http" }, host, loc) };
+                else if loc.starts_with("//") { format!("{}:{}", if use_tls { "https" } else { "http" }, loc) }
+                else if loc.starts_with('/') { format!("{}://{}{}", if use_tls { "https" } else { "http" }, host, loc) }
+                else {
+                    let dir = match path.rfind('/') { Some(i) => &path[..=i], None => "/" };
+                    format!("{}://{}{}{}", if use_tls { "https" } else { "http" }, host, dir, loc)
+                };
             continue;
         }
-        if status != 200 { return Err(format!("{}: HTTP {}", url, status)); }
         let body_raw = &acc[sep + 4..];
-        let body = if chunked { decode_chunked(body_raw) } else { body_raw.to_vec() };
+        let mut body = if chunked { decode_chunked(body_raw) } else { body_raw.to_vec() };
+        let mut truncated = false;
+        let mut detail = String::new();
         if let Some(cl) = clen {
-            if !chunked && body.len() < cl { return Err(format!("{}: truncated download ({} of {} bytes)", url, body.len(), cl)); }
+            if !chunked && body.len() < cl {
+                truncated = true;
+                detail = format!("got {} of {} bytes", body.len(), cl);
+            }
         }
-        if body.len() > max_bytes { return Err(format!("{}: response larger than {} bytes", url, max_bytes)); }
-        return Ok(body);
+        if body.len() > max_bytes {
+            body.truncate(max_bytes);
+            truncated = true;
+            detail = format!("larger than {} bytes", max_bytes);
+        }
+        if truncated {
+            if let Some(w) = why { detail = format!("{}, {}", detail, w); }
+            crate::arch::x86_64::serial::write_str(&format!("[HTTP] {}: truncated: {}\r\n", cur, detail));
+        }
+        return Ok(HttpReply { status, content_type: ctype, final_url: cur, body, truncated, detail });
     }
     Err(String::from("too many redirects"))
 }

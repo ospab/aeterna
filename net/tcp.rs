@@ -26,11 +26,20 @@
  *   tcp_recv(conn, buf, timeout) -> Result<usize, TcpError>   (Ok(0) = EOF)
  *   tcp_close(conn)
  *   handle_tcp(payload, src_ip)                                (from IPv4)
+ *
+ * Without waiting (sockets of ring 3, core/syscall/net.rs): `connect_start`, `shutdown_write`,
+ * `release` and the state functions at the end. `housekeep` runs the timers of their
+ * connections.
+ *
+ * A listener does the handshake itself: a SYN takes a free connection slot at once, at most
+ * BACKLOG per listener, and `tcp_accept` hands out the finished ones. A slot is free when it
+ * is Closed and no socket holds it (`hold`), so a reset connection cannot turn into somebody
+ * else's under its owner.
  */
 
 extern crate alloc;
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 // ─── TCP header constants ─────────────────────────────────────────────────
 const TCP_FIN: u8 = 0x01;
@@ -40,7 +49,10 @@ const TCP_PSH: u8 = 0x08;
 const TCP_ACK: u8 = 0x10;
 
 // ─── Limits / timers (PIT ticks, 100 Hz) ─────────────────────────────────
-const MAX_CONNS: usize = 16;
+const MAX_CONNS: usize = 32;
+/// Connections of one listener that nobody has accepted yet.
+const BACKLOG: usize = 8;
+const NO_PARENT: usize = usize::MAX;
 const RX_BUF_SIZE: usize = 16384;
 const TX_BUF_SIZE: usize = 16384;
 const OUR_MSS: usize = 1460;             // advertised in SYN (1500 - 40)
@@ -51,6 +63,7 @@ const MAX_RETRIES: u32 = 8;
 const CONNECT_TIMEOUT_TICKS: u64 = 1000; // 10 s
 const CLOSE_TIMEOUT_TICKS: u64 = 300;    // 3 s
 const SEND_TIMEOUT_TICKS: u64 = 3000;    // 30 s without progress
+const LINGER_TICKS: u64 = 6000;          // 60 s for a released connection to finish
 
 // ─── Connection state (RFC 793) ───────────────────────────────────────────
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,12 +184,18 @@ struct TcpConn {
     last_tx_tick: u64,
     rto:         u64,
     retries:     u32,
-    // Listener: pending SYN (for Listen state)
-    accept_ready: bool,
-    accept_ip:    [u8; 4],
-    accept_port:  u16,
-    accept_irs:   u32,
-    accept_mss:   usize,
+    /// Listener this connection came to, until somebody accepts it.
+    parent:      usize,
+    /// A socket refers to this slot: it is not free, whatever the state.
+    held:        bool,
+    /// Its socket is closed; `housekeep` finishes the connection.
+    detached:    bool,
+    /// No more data from us: a FIN follows what is queued.
+    fin_queued:  bool,
+    /// When it came to the listener, or was detached.
+    since:       u64,
+    /// Why it is Closed.
+    error:       Option<TcpError>,
 }
 
 impl TcpConn {
@@ -201,11 +220,12 @@ impl TcpConn {
             last_tx_tick: 0,
             rto: RTO_INITIAL,
             retries: 0,
-            accept_ready: false,
-            accept_ip: [0; 4],
-            accept_port: 0,
-            accept_irs: 0,
-            accept_mss: DEFAULT_PEER_MSS,
+            parent: NO_PARENT,
+            held: false,
+            detached: false,
+            fin_queued: false,
+            since: 0,
+            error: None,
         }
     }
 
@@ -231,11 +251,12 @@ impl TcpConn {
         self.last_tx_tick = 0;
         self.rto = RTO_INITIAL;
         self.retries = 0;
-        self.accept_ready = false;
-        self.accept_ip = [0; 4];
-        self.accept_port = 0;
-        self.accept_irs = 0;
-        self.accept_mss = DEFAULT_PEER_MSS;
+        self.parent = NO_PARENT;
+        self.held = false;
+        self.detached = false;
+        self.fin_queued = false;
+        self.since = 0;
+        self.error = None;
     }
 
     fn adv_window(&self) -> u16 {
@@ -284,7 +305,7 @@ fn seq_lt(a: u32, b: u32) -> bool { (a.wrapping_sub(b) as i32) < 0 }
 fn seq_le(a: u32, b: u32) -> bool { (a.wrapping_sub(b) as i32) <= 0 }
 
 fn alloc_conn() -> Option<usize> {
-    unsafe { (0..MAX_CONNS).find(|&i| CONNS[i].state == TcpState::Closed) }
+    unsafe { (0..MAX_CONNS).find(|&i| CONNS[i].state == TcpState::Closed && !CONNS[i].held) }
 }
 
 fn find_conn(local_port: u16, remote_ip: [u8; 4], remote_port: u16) -> Option<usize> {
@@ -399,12 +420,31 @@ unsafe fn send_ack(c: &mut TcpConn) {
         c.snd_nxt, c.rcv_nxt, TCP_ACK, wnd, &[]);
 }
 
+/// Everything queued is on its way: end our side of the connection.
+unsafe fn send_fin(c: &mut TcpConn) {
+    let next = match c.state {
+        TcpState::Established => TcpState::FinWait1,
+        TcpState::CloseWait => TcpState::LastAck,
+        _ => return,
+    };
+    let seq = c.snd_nxt;
+    if c.snd_una == seq { c.last_tx_tick = now_ticks(); }
+    c.snd_nxt = seq.wrapping_add(1);
+    c.fin_sent = true;
+    c.state = next;
+    send_tcp_segment(c.remote_ip, c.local_port, c.remote_port,
+        seq, c.rcv_nxt, TCP_FIN | TCP_ACK, c.adv_window(), &[]);
+}
+
 /// Transmit queued-but-unsent bytes as far as the peer's window allows.
 unsafe fn output(c: &mut TcpConn) {
     loop {
         let sent = c.snd_nxt.wrapping_sub(c.snd_una) as usize; // bytes already sent from txq
         let sent = sent.min(c.txq_len);
-        if sent >= c.txq_len { return; }
+        if sent >= c.txq_len {
+            if c.fin_queued && !c.fin_sent { send_fin(c); }
+            return;
+        }
         let wnd = (c.snd_wnd as usize).max(if sent == 0 { 1 } else { 0 }); // allow a 1-byte probe on zero window
         if sent >= wnd { return; }
         let n = (c.txq_len - sent).min(c.peer_mss).min(wnd - sent);
@@ -427,6 +467,7 @@ unsafe fn check_retransmit(c: &mut TcpConn) -> bool {
     if !outstanding { return true; }
     if now_ticks().wrapping_sub(c.last_tx_tick) < c.rto { return true; }
     if c.retries >= MAX_RETRIES {
+        c.error = Some(TcpError::TimedOut);
         c.state = TcpState::Closed;
         return false;
     }
@@ -478,6 +519,12 @@ unsafe fn process_ack(c: &mut TcpConn, ack: u32, window: u16) {
         c.last_tx_tick = now_ticks();
     }
     if seq_le(c.snd_una, ack) {
+        // The window opens and the probe byte was not taken: start again with it.
+        if c.snd_wnd == 0 && window > 0 && ack == c.snd_una && !c.fin_sent {
+            c.snd_nxt = c.snd_una;
+        }
+        // The peer is there, its program just does not read: not a reason to give up.
+        if window == 0 { c.retries = 0; }
         c.snd_wnd = window as u32;
     }
 }
@@ -514,14 +561,8 @@ pub fn handle_tcp(data: &[u8], src_ip: [u8; 4]) {
     // 2. SYN to a listener (passive open)
     if is_syn && !is_ack && !is_rst {
         if let Some(lis) = find_listener(dst_port) {
-            unsafe {
-                let l = &mut CONNS[lis];
-                l.accept_ready = true;
-                l.accept_ip    = src_ip;
-                l.accept_port  = src_port;
-                l.accept_irs   = seq_num;
-                l.accept_mss   = parse_mss(opts);
-            }
+            // Without room the SYN is dropped; the peer sends it again.
+            unsafe { passive_open(lis, src_ip, src_port, seq_num, window, parse_mss(opts)); }
             return;
         }
     }
@@ -538,6 +579,33 @@ pub fn handle_tcp(data: &[u8], src_ip: [u8; 4]) {
         };
         send_tcp_segment(src_ip, dst_port, src_port, rst_seq, rst_ack, rst_flags, 0, &[]);
     }
+}
+
+/// A SYN for a listener: take a slot and answer with SYN-ACK.
+unsafe fn passive_open(lis: usize, ip: [u8; 4], port: u16, irs: u32, window: u16, mss: usize) {
+    if (0..MAX_CONNS).filter(|&i| CONNS[i].state != TcpState::Closed && CONNS[i].parent == lis).count() >= BACKLOG {
+        return;
+    }
+    let Some(idx) = alloc_conn() else { return };
+    let local_port = CONNS[lis].local_port;
+    let iss = next_iss();
+    let c = &mut CONNS[idx];
+    c.reset();
+    c.state = TcpState::SynReceived;
+    c.parent = lis;
+    c.since = now_ticks();
+    c.local_port = local_port;
+    c.remote_port = port;
+    c.remote_ip = ip;
+    c.snd_iss = iss;
+    c.snd_una = iss;
+    c.snd_nxt = iss.wrapping_add(1);
+    c.snd_wnd = window as u32;
+    c.rcv_irs = irs;
+    c.rcv_nxt = irs.wrapping_add(1);
+    c.peer_mss = mss;
+    c.last_tx_tick = now_ticks();
+    send_tcp_segment(ip, local_port, port, iss, c.rcv_nxt, TCP_SYN | TCP_ACK, c.adv_window(), &[]);
 }
 
 /// Accept in-order payload (and FIN) into the receive buffer.
@@ -602,6 +670,7 @@ unsafe fn handle_conn_segment(
     if is_rst {
         // In SYN-SENT a RST is only valid if it acknowledges our SYN.
         if c.state == TcpState::SynSent && !(is_ack && ack == c.snd_nxt) { return; }
+        c.error = Some(if c.state == TcpState::SynSent { TcpError::ConnectionRefused } else { TcpError::ConnectionReset });
         c.state = TcpState::Closed;
         return;
     }
@@ -627,6 +696,12 @@ unsafe fn handle_conn_segment(
         }
 
         TcpState::SynReceived => {
+            if is_syn && !is_ack && seq == c.rcv_irs {
+                // Our SYN-ACK was lost.
+                send_tcp_segment(c.remote_ip, c.local_port, c.remote_port,
+                    c.snd_iss, c.rcv_nxt, TCP_SYN | TCP_ACK, c.adv_window(), &[]);
+                return;
+            }
             if is_ack && ack == c.snd_nxt {
                 c.snd_una = ack;
                 c.snd_wnd = window as u32;
@@ -691,8 +766,8 @@ fn wait_tick() {
     unsafe { core::arch::asm!("sti; hlt", options(nostack)); }
 }
 
-/// Active open: connect to dst_ip:dst_port. Blocks until established or timeout.
-pub fn tcp_connect(dst_ip: [u8; 4], dst_port: u16) -> Result<usize, TcpError> {
+/// Active open without waiting: the SYN is out, the state is SynSent.
+pub fn connect_start(dst_ip: [u8; 4], dst_port: u16) -> Result<usize, TcpError> {
     let _g = super::BusyGuard::new();
     let idx = alloc_conn().ok_or(TcpError::NoFreeSlots)?;
     let local_port = next_ephemeral_port();
@@ -711,6 +786,13 @@ pub fn tcp_connect(dst_ip: [u8; 4], dst_port: u16) -> Result<usize, TcpError> {
         c.last_tx_tick = now_ticks();
         send_tcp_segment(dst_ip, local_port, dst_port, iss, 0, TCP_SYN, c.adv_window(), &[]);
     }
+    Ok(idx)
+}
+
+/// Active open: connect to dst_ip:dst_port. Blocks until established or timeout.
+pub fn tcp_connect(dst_ip: [u8; 4], dst_port: u16) -> Result<usize, TcpError> {
+    let _g = super::BusyGuard::new();
+    let idx = connect_start(dst_ip, dst_port)?;
 
     let deadline = now_ticks() + CONNECT_TIMEOUT_TICKS;
     loop {
@@ -746,8 +828,17 @@ pub fn tcp_listen(port: u16) -> Result<usize, TcpError> {
     Ok(idx)
 }
 
-/// Accept an incoming connection on a listener. Blocks until a SYN arrives
-/// and the handshake completes. Returns a NEW connection ID (listener stays open).
+/// The connection that came to the listener first, of those with a finished handshake.
+fn oldest_pending(listener: usize) -> Option<usize> {
+    unsafe {
+        (0..MAX_CONNS)
+            .filter(|&i| CONNS[i].parent == listener && matches!(CONNS[i].state, TcpState::Established | TcpState::CloseWait))
+            .min_by_key(|&i| CONNS[i].since)
+    }
+}
+
+/// Accept an incoming connection on a listener. Blocks until one has finished its
+/// handshake. Returns a NEW connection ID (listener stays open).
 pub fn tcp_accept(listener: usize, timeout_ticks: u64) -> Result<usize, TcpError> {
     let _g = super::BusyGuard::new();
     if listener >= MAX_CONNS { return Err(TcpError::InvalidConn); }
@@ -761,54 +852,9 @@ pub fn tcp_accept(listener: usize, timeout_ticks: u64) -> Result<usize, TcpError
     loop {
         super::poll_rx();
 
-        let ready = unsafe { CONNS[listener].accept_ready };
-        if ready {
-            let idx = alloc_conn().ok_or(TcpError::NoFreeSlots)?;
-            let iss = next_iss();
-            unsafe {
-                let l = &mut CONNS[listener];
-                let client_ip   = l.accept_ip;
-                let client_port = l.accept_port;
-                let client_irs  = l.accept_irs;
-                let client_mss  = l.accept_mss;
-                let listen_port = l.local_port;
-                l.accept_ready = false;
-
-                let c = &mut CONNS[idx];
-                c.reset();
-                c.state = TcpState::SynReceived;
-                c.local_port = listen_port;
-                c.remote_port = client_port;
-                c.remote_ip = client_ip;
-                c.snd_iss = iss;
-                c.snd_una = iss;
-                c.snd_nxt = iss.wrapping_add(1);
-                c.rcv_irs = client_irs;
-                c.rcv_nxt = client_irs.wrapping_add(1);
-                c.peer_mss = client_mss;
-                c.last_tx_tick = now_ticks();
-                send_tcp_segment(client_ip, listen_port, client_port,
-                    iss, c.rcv_nxt, TCP_SYN | TCP_ACK, c.adv_window(), &[]);
-            }
-
-            let hs_deadline = now_ticks() + CONNECT_TIMEOUT_TICKS;
-            loop {
-                super::poll_rx();
-                unsafe {
-                    let c = &mut CONNS[idx];
-                    match c.state {
-                        TcpState::Established | TcpState::CloseWait => return Ok(idx),
-                        TcpState::Closed => { c.reset(); return Err(TcpError::ConnectionReset); }
-                        _ => {}
-                    }
-                    if now_ticks() >= hs_deadline {
-                        c.reset();
-                        return Err(TcpError::TimedOut);
-                    }
-                    check_retransmit(c);
-                }
-                wait_tick();
-            }
+        if let Some(idx) = oldest_pending(listener) {
+            unsafe { CONNS[idx].parent = NO_PARENT; }
+            return Ok(idx);
         }
 
         if now_ticks() >= deadline {
@@ -829,6 +875,7 @@ pub fn tcp_send(conn: usize, data: &[u8]) -> Result<usize, TcpError> {
     while queued < data.len() {
         unsafe {
             let c = &mut CONNS[conn];
+            if c.fin_queued { return Err(TcpError::NotConnected); }
             match c.state {
                 TcpState::Established | TcpState::CloseWait => {}
                 TcpState::Closed => {
@@ -899,7 +946,7 @@ pub fn tcp_recv(conn: usize, buf: &mut [u8], timeout_ticks: u64) -> Result<usize
 /// After the application consumed data, tell the peer if the window grew a lot.
 unsafe fn maybe_window_update(c: &mut TcpConn) {
     let free = c.rx_ring.free_space();
-    if c.state == TcpState::Established
+    if matches!(c.state, TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2)
         && free >= c.last_adv_wnd + 2 * OUR_MSS.min(RX_BUF_SIZE / 4)
     {
         send_ack(c);
@@ -918,6 +965,8 @@ pub fn tcp_recv_nb(conn: usize, buf: &mut [u8]) -> Result<usize, TcpError> {
         if n == 0 {
             return match c.state {
                 TcpState::CloseWait | TcpState::LastAck | TcpState::TimeWait => Ok(0),
+                // Both sides ended it.
+                TcpState::Closed if c.error.is_none() => Ok(0),
                 TcpState::Closed => Err(TcpError::ConnectionReset),
                 _ => Err(TcpError::WouldBlock),
             };
@@ -1016,6 +1065,159 @@ pub fn available(conn: usize) -> usize {
 pub fn unacked(conn: usize) -> usize {
     if conn >= MAX_CONNS { return 0; }
     unsafe { CONNS[conn].in_flight() }
+}
+
+/// Bytes `tcp_send` would queue right now without waiting (0 when the
+/// connection cannot send: not established, or the send buffer is full).
+pub fn send_space(conn: usize) -> usize {
+    if conn >= MAX_CONNS { return 0; }
+    unsafe {
+        let c = &CONNS[conn];
+        match c.state {
+            TcpState::Established | TcpState::CloseWait if !c.fin_queued => TX_BUF_SIZE - c.txq_len,
+            _ => 0,
+        }
+    }
+}
+
+/// Drop a connection at once: a RST to the peer if it is synchronized, then
+/// the slot is free. For owners that are gone and cannot wait for a FIN
+/// exchange (a ring-3 process that exited with sockets open).
+pub fn abort(conn: usize) {
+    let _g = super::BusyGuard::new();
+    if conn >= MAX_CONNS { return; }
+    unsafe {
+        let c = &mut CONNS[conn];
+        match c.state {
+            TcpState::Closed | TcpState::SynSent => {}
+            TcpState::Listen => {
+                for i in 0..MAX_CONNS {
+                    if CONNS[i].parent == conn { abort(i); }
+                }
+            }
+            _ => send_tcp_segment(c.remote_ip, c.local_port, c.remote_port,
+                c.snd_nxt, c.rcv_nxt, TCP_RST | TCP_ACK, 0, &[]),
+        }
+        c.reset();
+    }
+}
+
+/// A listener has a connection waiting for `tcp_accept`.
+pub fn accept_pending(listener: usize) -> bool {
+    if listener >= MAX_CONNS { return false; }
+    unsafe { CONNS[listener].state == TcpState::Listen && oldest_pending(listener).is_some() }
+}
+
+/// A socket refers to this connection until `tcp_close`, `release` or `abort`.
+pub fn hold(conn: usize) {
+    if conn < MAX_CONNS { unsafe { CONNS[conn].held = true; } }
+}
+
+/// Why a connection is Closed.
+pub fn error(conn: usize) -> Option<TcpError> {
+    if conn >= MAX_CONNS { return None; }
+    unsafe { CONNS[conn].error }
+}
+
+/// A free port for a listener that does not care which.
+pub fn free_port() -> u16 { next_ephemeral_port() }
+
+/// Copy received bytes without taking them out of the buffer.
+pub fn peek(conn: usize, out: &mut [u8]) -> usize {
+    let _g = super::BusyGuard::new();
+    if conn >= MAX_CONNS { return 0; }
+    let r = unsafe { &*core::ptr::addr_of!(CONNS[conn].rx_ring) };
+    let n = out.len().min(r.len);
+    for (i, b) in out[..n].iter_mut().enumerate() { *b = r.buf[(r.tail + i) % RX_BUF_SIZE]; }
+    n
+}
+
+/// We send nothing more: a FIN goes out after what is queued. Receiving goes on.
+pub fn shutdown_write(conn: usize) {
+    let _g = super::BusyGuard::new();
+    if conn >= MAX_CONNS { return; }
+    unsafe {
+        let c = &mut CONNS[conn];
+        c.fin_queued = true;
+        if matches!(c.state, TcpState::Established | TcpState::CloseWait) { output(c); }
+    }
+}
+
+/// The owner is done with the connection and does not wait: what is queued and a FIN still
+/// go out, driven by `housekeep`.
+pub fn release(conn: usize) {
+    let _g = super::BusyGuard::new();
+    if conn >= MAX_CONNS { return; }
+    let state = unsafe { CONNS[conn].state };
+    if matches!(state, TcpState::Closed | TcpState::Listen | TcpState::SynSent | TcpState::SynReceived) {
+        abort(conn);
+        return;
+    }
+    shutdown_write(conn);
+    unsafe {
+        let c = &mut CONNS[conn];
+        c.rx_ring.tail = c.rx_ring.head;
+        c.rx_ring.len = 0;
+        c.held = false;
+        c.detached = true;
+        c.since = now_ticks();
+    }
+}
+
+/// Timers of the connections nobody waits for: those of sockets, not yet accepted ones, and
+/// released ones.
+/// Called from `poll_rx` (task context only).
+pub fn housekeep() {
+    // Sending may wait for ARP, which polls the NIC again.
+    static INSIDE: AtomicBool = AtomicBool::new(false);
+    if INSIDE.swap(true, Ordering::Acquire) { return; }
+    let now = now_ticks();
+    for i in 0..MAX_CONNS {
+        let c = unsafe { &mut *core::ptr::addr_of_mut!(CONNS[i]) };
+        let age = now.wrapping_sub(c.since);
+        if c.detached {
+            match c.state {
+                TcpState::Closed | TcpState::TimeWait => c.reset(),
+                // Data nobody will read, or a peer that never ends.
+                _ if c.rx_ring.len > 0 || age > LINGER_TICKS => abort(i),
+                TcpState::FinWait2 => {}
+                _ => unsafe {
+                    if check_retransmit(c) { output(c); }
+                },
+            }
+        } else if c.parent != NO_PARENT && c.state != TcpState::Closed {
+            if c.state == TcpState::SynReceived && age > CONNECT_TIMEOUT_TICKS {
+                c.reset();
+            } else {
+                unsafe { check_retransmit(c); }
+            }
+        } else if c.held && !matches!(c.state, TcpState::Closed | TcpState::Listen) {
+            // The program may be waiting for something else.
+            unsafe { check_retransmit(c); }
+        }
+    }
+    INSIDE.store(false, Ordering::Release);
+}
+
+/// Run a connection's retransmit timer and send what the peer's window allows.
+/// For callers that do not sit in `tcp_send` / `tcp_recv` (ring-3 sockets driven
+/// by `sock_poll`); those loops do the same. Returns false once the connection
+/// was given up after too many retransmits.
+pub fn service(conn: usize) -> bool {
+    let _g = super::BusyGuard::new();
+    if conn >= MAX_CONNS { return false; }
+    unsafe {
+        let c = &mut CONNS[conn];
+        match c.state {
+            TcpState::Closed | TcpState::Listen => true,
+            TcpState::Established | TcpState::CloseWait => {
+                if !check_retransmit(c) { return false; }
+                output(c);
+                true
+            }
+            _ => check_retransmit(c),
+        }
+    }
 }
 
 /// Return a snapshot of all active connections for display.

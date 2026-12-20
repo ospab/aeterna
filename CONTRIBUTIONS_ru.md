@@ -28,12 +28,15 @@
 ```bash
 git clone https://github.com/ospab/aeterna.git
 cd aeterna
-git submodule update --init      # doom_engine
 ./build.sh kernel                # быстрая проверка компиляции
 ./build.sh                       # ISO: isos/ospab-os-v2-N.iso (в WSL/Linux)
 ```
 
 `./build.sh image` делает образ диска GPT без WSL. Подробности: [Сборка](docs/ru/building.md).
+
+`doom_engine` записан в git как ссылка на подмодуль, но файла `.gitmodules` в репозитории нет,
+поэтому клонирование его не скачивает. Без исходников DOOM `build.sh` печатает предупреждение и
+собирает систему без DOOM.
 
 ### Запуск
 
@@ -65,15 +68,16 @@ qemu-system-x86_64 -m 512M -cpu max -cdrom isos/ospab-os-v2-N.iso -serial stdio
 | `mm/` | физическая память, таблицы страниц, куча, копирование из пользовательской памяти |
 | `vfs/` | виртуальная файловая система, RamFS, наложение слоёв, `/proc`, сохранение |
 | `drivers/` | хранилища, звук, GPU, реестр драйверов |
-| `net/` | драйверы и стек сети, TLS, OSTP |
-| `userland/grape/`, `userland/tomato/`, `userland/seed/` | редактор, менеджер пакетов, таблица служб |
+| `net/` | драйверы и стек сети, TLS |
+| `userland/grape/`, `userland/tomato/`, `userland/seed/` | редактор, менеджер пакетов, команда `seed status` (встроены в ядро) |
+| `libc/`, `scripts/` | слой библиотеки C поверх musl; скрипты сборки и тестов |
 | `fs/aeternafs/` | крейт файловой системы AeternaFS v2 |
 | `gui/` | библиотека `oos-ui` |
-| `user/` | `liboos` и тестовые программы ring 3 |
+| `user/` | `liboos`, `libdriver`, `devmgr`, `seed` и тестовые программы ring 3 |
 | `apps/` | программы и пакеты ring 3 (SDK) |
 | `boot/` | загрузчик ospab-boot (BIOS, UEFI) |
 | `tools/` | хост-утилиты: `tmt`, `oosfs`, `mkimage.rs` |
-| `doom_engine/` | doomgeneric (подмодуль git) |
+| `doom_engine/` | doomgeneric (отдельный git-репозиторий, подключён ссылкой) |
 
 ---
 
@@ -150,13 +154,13 @@ qemu-system-x86_64 -m 512M -cpu max -cdrom isos/ospab-os-v2-N.iso -serial stdio
 
 План — в [ROADMAP.md](ROADMAP.md). Главная работа — этап 3: выносить службы из ring 0 по одной.
 
-- Службы в ring 3: `seed`, консоль, хранилище, сеть, звук как отдельные процессы.
-- Пробелы в API ring 3 ([справочник liboos](docs/ru/dev/liboos.md), «Чего пока нет»): чтение
-  каталога, `stat`, `mkdir`, `unlink`, окружение, запуск программ, ввод мыши.
+- SMP и службы в ring 3: сначала консоль и оболочка, затем хранилище, сеть и звук как
+  отдельные процессы.
+- Пробелы в API ring 3 ([справочник liboos](docs/ru/dev/liboos.md), «Чего пока нет»): текущий
+  каталог, `exec`, сигналы, потоки. В библиотеке C: сокеты, `poll`, `/bin/sh`.
 - Драйверы: USB помимо xHCI, больше сетевых карт и аудиокодеков.
 - Тесты на хосте для другого `no_std`-кода, тесты оболочки и VFS.
-- Документация: недостающие русские страницы (`drift`, `olang`, `kernel`), сверка руководств с
-  исходниками.
+- Документация: сверка руководств с исходниками.
 
 ### Хорошие задачи для начала
 
@@ -263,7 +267,7 @@ tomato: apt-style commands (update, upgrade, install, remove, search, list, show
 
    ```
    # uname -a
-   AETERNA ospab 1.1.0 #181 e8f4f4f+ 2026-10-09 x86_64 ospab.os
+   ÆTERNA ospab 1.1.3 #195 e8f4f4f+ 2026-10-09 x86_64 ospab.os
    ```
 
    `+` после коммита означает локальные изменения. Напишите, откуда взяли ISO.

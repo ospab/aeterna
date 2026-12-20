@@ -211,6 +211,9 @@ struct MemRegion {
     backing: Backing,
     /// Map with caching disabled (DMA buffers a driver wants uncached).
     uncached: bool,
+    /// A framebuffer: map it write-combining. Uncached, every pixel is a bus transaction of
+    /// its own and a full frame takes long enough to watch it being drawn line by line.
+    combine: bool,
 }
 
 impl MemRegion {
@@ -240,8 +243,8 @@ struct MsiIrq {
 
 /// Vectors owned by an MsiIrq object (bit n = vector n): lock-free pre-check for the IRQ path.
 static MSI_OWNED: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
-/// Vector -> owning object + 1. Only touched under the OBJ lock.
-static mut MSI_OWNER: [u32; 256] = [0; 256];
+/// Vector -> owning object + 1. Written under the OBJ lock; atomics so no `static mut` is left.
+static MSI_OWNER: [core::sync::atomic::AtomicU32; 256] = [const { core::sync::atomic::AtomicU32::new(0) }; 256];
 
 enum Kind {
     MsiIrq(MsiIrq),
@@ -421,8 +424,7 @@ fn take_object(id: ObjId, work: &mut Vec<(ObjId, u32)>) {
         },
         Kind::PciDev(bdf) => crate::core::pcidev::user_released(bdf),
         Kind::MsiIrq(m) => {
-            // SAFETY: OBJ lock held.
-            unsafe { (*core::ptr::addr_of_mut!(MSI_OWNER))[m.vector as usize] = 0 };
+            MSI_OWNER[m.vector as usize].store(0, Ordering::Relaxed);
             MSI_OWNED[(m.vector >> 6) as usize].fetch_and(!(1u64 << (m.vector & 63)), Ordering::Relaxed);
             crate::arch::x86_64::irq::free_msi_vector(m.vector);
             if let Some((n, _)) = m.target {
@@ -978,7 +980,7 @@ fn new_anon_region(pages: u64) -> Res<ObjId> {
         return Err(E::OutOfMemory as i64);
     }
     // Create the object first, then fill it: on failure free_object returns every frame.
-    let id = new_object(Kind::Memory(MemRegion { pages: 0, backing: Backing::Pages(frames), uncached: false }))?;
+    let id = new_object(Kind::Memory(MemRegion { pages: 0, backing: Backing::Pages(frames), uncached: false, combine: false }))?;
     for _ in 0..pages {
         let f = match crate::mm::physical::alloc_frame() {
             Some(f) => f,
@@ -1020,7 +1022,7 @@ pub fn mem_create_contig(res: Handle, size: u64, flags: u64) -> Res<Handle> {
     let pages = pages_for(size, MEM_CONTIG_MAX_BYTES)?;
     let base = crate::mm::physical::alloc_frames(pages).ok_or(E::OutOfMemory as i64)?;
     let uncached = flags & 1 != 0;
-    let id = match new_object(Kind::Memory(MemRegion { pages, backing: Backing::Contig(base), uncached })) {
+    let id = match new_object(Kind::Memory(MemRegion { pages, backing: Backing::Contig(base), uncached, combine: false })) {
         Ok(id) => id,
         Err(e) => {
             crate::mm::physical::free_frames(base, pages);
@@ -1091,6 +1093,7 @@ pub fn mem_map(h: Handle, _hint: u64, p: u32) -> Res<u64> {
     let m = mem_of(id);
     let pages = m.pages;
     let device = matches!(m.backing, Backing::Device(_));
+    let combine = m.combine;
     let uncached = device || m.uncached;
     let va =scheduler::reserve_user_range(pages).ok_or(E::OutOfMemory as i64)?;
     cur_table().maps.try_reserve(1).map_err(|_| E::OutOfMemory as i64)?;
@@ -1103,7 +1106,9 @@ pub fn mem_map(h: Handle, _hint: u64, p: u32) -> Res<u64> {
     if p & prot::EXEC == 0 {
         flags |= vmm::nx_flag();
     }
-    if uncached {
+    if combine {
+        flags |= vmm::FLAG_PWT; // PAT entry 1 = write-combining (boot/postcode.rs)
+    } else if uncached {
         flags |= vmm::FLAG_PCD | vmm::FLAG_PWT;
     }
     for i in 0..pages {
@@ -1137,6 +1142,9 @@ pub fn mem_unmap(addr: u64) -> Res<()> {
                 vmm::invlpg(va);
             }
         }
+        // Other CPUs that run this address space must drop their cached translations before
+        // the frames can be reused (`unref` below).
+        vmm::tlb_shootdown(cr3);
     }
     if !matches!(mem_of(m.obj).backing, Backing::Device(_)) {
         scheduler::sub_memory_usage(scheduler::current_pid(), m.pages * PAGE);
@@ -1211,8 +1219,7 @@ fn msi_fire(vector: u8, _ctx: usize) {
         return;
     }
     let _g = OBJ.lock();
-    // SAFETY: OBJ lock held.
-    let owner = unsafe { (*core::ptr::addr_of!(MSI_OWNER))[vector as usize] };
+    let owner = MSI_OWNER[vector as usize].load(Ordering::Relaxed);
     if owner == 0 {
         return;
     }
@@ -1258,8 +1265,7 @@ pub fn irq_alloc_msi(dev: Handle, count: u32) -> Res<alloc::vec::Vec<Handle>> {
             .and_then(|oid| install_current(oid, READ | WRITE | DUP | TRANSFER).map(|h| (oid, h)));
         match made {
             Ok((oid, h)) => {
-                // SAFETY: OBJ lock held.
-                unsafe { (*core::ptr::addr_of_mut!(MSI_OWNER))[vector as usize] = oid + 1 };
+                MSI_OWNER[vector as usize].store(oid + 1, Ordering::Relaxed);
                 MSI_OWNED[(vector >> 6) as usize].fetch_or(1u64 << (vector & 63), Ordering::Relaxed);
                 crate::arch::x86_64::irq::register(vector, "ring-3 driver", msi_fire, 0);
                 hs.push(h);
@@ -1446,9 +1452,18 @@ pub fn kernel_memory_page(id: ObjId, page: u64) -> Option<*mut u8> {
     })
 }
 
-/// A device memory range (MMIO, e.g. a PCI BAR) at physical `phys`, `size` bytes. Both
-/// must be page aligned. The range must not be RAM the frame allocator manages.
+/// A device memory range (MMIO, e.g. a PCI BAR) at physical `phys`, `size` bytes, mapped
+/// uncached. Both must be page aligned. The range must not be RAM the frame allocator manages.
 pub fn kernel_new_mmio(phys: u64, size: u64) -> Option<ObjId> {
+    new_device_region(phys, size, false)
+}
+
+/// The framebuffer: like `kernel_new_mmio`, but mapped write-combining.
+pub fn kernel_new_framebuffer(phys: u64, size: u64) -> Option<ObjId> {
+    new_device_region(phys, size, true)
+}
+
+fn new_device_region(phys: u64, size: u64, combine: bool) -> Option<ObjId> {
     if phys % PAGE != 0 || size == 0 || size % PAGE != 0 {
         return None;
     }
@@ -1460,7 +1475,7 @@ pub fn kernel_new_mmio(phys: u64, size: u64) -> Option<ObjId> {
         return None;
     }
     locked(|| {
-        new_object(Kind::Memory(MemRegion { pages, backing: Backing::Device(phys), uncached: false })).ok()
+        new_object(Kind::Memory(MemRegion { pages, backing: Backing::Device(phys), uncached: false, combine })).ok()
     })
 }
 
@@ -1577,7 +1592,7 @@ pub fn pci_make_mmio(dev: Handle, phys: u64, size: u64) -> Res<Handle> {
     if in_ram {
         return Err(E::PermissionDenied as i64);
     }
-    let id = new_object(Kind::Memory(MemRegion { pages: size / PAGE, backing: Backing::Device(phys), uncached: false }))?;
+    let id = new_object(Kind::Memory(MemRegion { pages: size / PAGE, backing: Backing::Device(phys), uncached: false, combine: false }))?;
     install_current(id, READ | WRITE | MAP | DUP | TRANSFER)
 }
 

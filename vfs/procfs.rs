@@ -42,7 +42,14 @@ const PROC_FILES: &[&str] = &[
     "mounts",
     "cmdline",
     "interrupts",
+    "stat",
+    "processes",
+    "diskstats",
+    "net/dev",
 ];
+
+/// Subdirectories of /proc.
+const PROC_DIRS: &[&str] = &["net"];
 
 /// CPUID feature bits worth showing: (leaf, register, bit, name).
 /// register: 0 = EDX of leaf 1, 1 = ECX of leaf 1, 2 = EBX of leaf 7,
@@ -88,8 +95,101 @@ impl ProcFsInstance {
             "mounts"  => Some(self.gen_mounts()),
             "cmdline" => Some(self.gen_cmdline()),
             "interrupts" => Some(crate::arch::x86_64::irq::stat_text().into_bytes()),
+            "stat" => Some(self.gen_stat()),
+            "processes" => Some(self.gen_processes()),
+            "diskstats" => Some(self.gen_diskstats()),
+            "net/dev" => Some(self.gen_net_dev()),
             _ => None,
         }
+    }
+
+    /// `cpu <busy> <idle>` in 100 Hz timer ticks summed over all CPUs, `ticks <total>`,
+    /// `scheduler_ticks <total>` in raw scheduler timer interrupts across all CPUs (same
+    /// units as the per-task counters in /proc/processes, not wall-clock ticks),
+    /// `processes <n>`, then one `cpuN <busy> <idle> <switches> <ipis> <tlb_flushes>` line per
+    /// online CPU (busy/idle in 100 Hz ticks of that CPU). Idle = ticks spent in the idle
+    /// task of the CPU (on CPU 0 the boot task that runs the console); busy = every other task.
+    fn gen_stat(&self) -> Vec<u8> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let (busy, idle) = crate::core::scheduler::cpu_ticks_total();
+        let mut s = format!(
+            "cpu {} {}\nticks {}\nhz {}\nprocesses {}\ncpus {}\nscheduler_ticks {}\n",
+            busy / 10, idle / 10,
+            crate::arch::x86_64::idt::timer_ticks(),
+            TIMER_HZ,
+            crate::core::scheduler::task_count(),
+            crate::arch::x86_64::percpu::online_count(),
+            busy.saturating_add(idle)
+        );
+        for n in 0..crate::arch::x86_64::percpu::MAX_CPUS {
+            let p = crate::arch::x86_64::percpu::cpu(n);
+            if !p.online.load(Relaxed) {
+                continue;
+            }
+            s.push_str(&format!("cpu{} {} {} {} {} {}\n", n,
+                p.busy_ticks.load(Relaxed) / 10, p.idle_ticks.load(Relaxed) / 10,
+                p.switches.load(Relaxed), p.ipis.load(Relaxed), p.tlb_flushes.load(Relaxed)));
+        }
+        s.into_bytes()
+    }
+
+    /// One line per live task: PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME.
+    /// Every task is one thread. MEM_KB is the memory the kernel charged to the task.
+    fn gen_processes(&self) -> Vec<u8> {
+        Self::gen_processes_with(crate::core::scheduler::get_tasks)
+    }
+
+    fn gen_processes_with(
+        read_tasks: impl FnOnce(&mut [crate::core::scheduler::TaskSnapshot]) -> usize,
+    ) -> Vec<u8> {
+        use crate::core::scheduler::{TaskSnapshot, TaskState, Priority, name_from_snapshot, TASK_SNAPSHOT_CAPACITY};
+        // SAFETY: zero is a valid value for all fields; only the written prefix is read.
+        let mut snapshots: [TaskSnapshot; TASK_SNAPSHOT_CAPACITY] = unsafe { core::mem::zeroed() };
+        let count = read_tasks(&mut snapshots);
+        let mut s = String::from("PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME\n");
+        for t in &snapshots[..count] {
+            let state = match t.state {
+                TaskState::Ready => "ready",
+                TaskState::Running => "running",
+                TaskState::Waiting => "waiting",
+                TaskState::Dead => "dead",
+            };
+            let prio = match t.priority {
+                Priority::Idle => "idle",
+                Priority::Normal => "norm",
+                Priority::System => "sys",
+                Priority::RealTime => "rt",
+                Priority::Compute => "comp",
+            };
+            s.push_str(&format!("{} {} {} 1 {} {} {}\n",
+                t.pid, state, prio, t.cpu_ticks, t.memory_bytes / 1024, name_from_snapshot(t)));
+        }
+        s.into_bytes()
+    }
+
+    /// `name reads sectors_read writes sectors_written size_mb` per disk (512-byte sectors).
+    fn gen_diskstats(&self) -> Vec<u8> {
+        let mut s = String::from("# name reads sectors_read writes sectors_written size_mb\n");
+        for i in 0..crate::drivers::disk_count() {
+            if let Some(d) = crate::drivers::disk_info(i) {
+                let (r, rs, w, ws) = crate::drivers::io_stats(i);
+                s.push_str(&format!("{} {} {} {} {} {}\n",
+                    crate::drivers::dev_name_for_index(i), r, rs, w, ws, d.size_mb));
+            }
+        }
+        s.into_bytes()
+    }
+
+    /// `iface: rx_bytes rx_packets tx_bytes tx_packets link` for the active NIC.
+    fn gen_net_dev(&self) -> Vec<u8> {
+        use crate::userspace::net as n;
+        let mut s = String::from("# iface: rx_bytes rx_packets tx_bytes tx_packets link\n");
+        if n::is_up() {
+            s.push_str(&format!("{}: {} {} {} {} {}\n", n::nic_name(),
+                n::rx_bytes(), n::rx_packets(), n::tx_bytes(), n::tx_packets(),
+                if n::link_up() { "up" } else { "down" }));
+        }
+        s.into_bytes()
     }
 
     fn gen_cpuinfo(&self) -> Vec<u8> {
@@ -144,19 +244,28 @@ impl ProcFsInstance {
 
         let mhz = crate::arch::x86_64::tsc::mhz();
         let mut s = String::new();
-        s.push_str("processor\t: 0\n");
-        s.push_str(&format!("vendor_id\t: {}\n", vendor));
-        s.push_str(&format!("cpu family\t: {}\n", family));
-        s.push_str(&format!("model\t\t: {}\n", model));
-        s.push_str(&format!("model name\t: {}\n", if brand.is_empty() { "unknown" } else { brand }));
-        s.push_str(&format!("stepping\t: {}\n", stepping));
-        if mhz > 0 {
-            s.push_str(&format!("cpu MHz\t\t: {} (TSC, calibrated at boot)\n", mhz));
-        } else {
-            s.push_str("cpu MHz\t\t: unknown (TSC not calibrated)\n");
+        // One block per online CPU (the model data is the boot CPU's, read once).
+        for n in 0..crate::arch::x86_64::percpu::MAX_CPUS {
+            let p = crate::arch::x86_64::percpu::cpu(n);
+            if !p.online.load(core::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+            s.push_str(&format!("processor\t: {}\n", n));
+            s.push_str(&format!("apic id\t\t: {}\n", p.apic_id.load(core::sync::atomic::Ordering::Relaxed)));
+            s.push_str(&format!("vendor_id\t: {}\n", vendor));
+            s.push_str(&format!("cpu family\t: {}\n", family));
+            s.push_str(&format!("model\t\t: {}\n", model));
+            s.push_str(&format!("model name\t: {}\n", if brand.is_empty() { "unknown" } else { brand }));
+            s.push_str(&format!("stepping\t: {}\n", stepping));
+            if mhz > 0 {
+                s.push_str(&format!("cpu MHz\t\t: {} (TSC, calibrated at boot)\n", mhz));
+            } else {
+                s.push_str("cpu MHz\t\t: unknown (TSC not calibrated)\n");
+            }
+            s.push_str(&format!("flags\t\t: {}\n", flags));
+            s.push('\n');
         }
-        s.push_str(&format!("flags\t\t: {}\n", flags));
-        s.push_str("cpus online\t: 1 (only the boot CPU runs; SMP is not implemented)\n");
+        s.push_str(&format!("cpus online\t: {}\n", crate::arch::x86_64::percpu::online_count()));
         s.into_bytes()
     }
 
@@ -202,15 +311,15 @@ impl ProcFsInstance {
     }
 
     fn gen_tasks(&self) -> Vec<u8> {
-        use crate::core::scheduler::{TaskSnapshot, name_from_snapshot};
+        use crate::core::scheduler::{TaskSnapshot, name_from_snapshot, TASK_SNAPSHOT_CAPACITY};
         // SAFETY: TaskSnapshot is plain data (integers and field-less enums
         // whose zero value is a valid variant); get_tasks overwrites the used
         // prefix and only that prefix is read.
-        let mut snapshots: [TaskSnapshot; 64] = unsafe { core::mem::zeroed() };
+        let mut snapshots: [TaskSnapshot; TASK_SNAPSHOT_CAPACITY] = unsafe { core::mem::zeroed() };
         let count = crate::core::scheduler::get_tasks(&mut snapshots);
 
         let mut s = String::new();
-        s.push_str("PID   PRIO  STATE    CPU_TICKS   NAME\n");
+        s.push_str("PID   PRIO  STATE    CPU_TICKS   CPU  NAME\n");
         for t in &snapshots[..count] {
             let state = match t.state {
                 crate::core::scheduler::TaskState::Ready   => "ready",
@@ -226,8 +335,9 @@ impl ProcFsInstance {
                 crate::core::scheduler::Priority::Compute  => "comp",
             };
             let name = name_from_snapshot(t);
-            s.push_str(&format!("{:<5} {:<5} {:<8} {:<11} {}\n",
-                t.pid, prio, state, t.cpu_ticks, name));
+            let cpu = crate::core::scheduler::task_cpu(t.pid).unwrap_or(0);
+            s.push_str(&format!("{:<5} {:<5} {:<8} {:<11} {:<4} {}\n",
+                t.pid, prio, state, t.cpu_ticks, cpu, name));
         }
         s.into_bytes()
     }
@@ -250,6 +360,37 @@ impl ProcFsInstance {
         s.push('\n');
         s.into_bytes()
     }
+}
+
+/// Exercise the full process snapshot without starting 64 tasks.
+pub fn selftest_process_capacity() -> bool {
+    use crate::core::scheduler::{Priority, TaskSnapshot, TaskState, TASK_SNAPSHOT_CAPACITY};
+    let snapshot = ProcFsInstance::gen_processes_with(|out| {
+        let count = out.len().min(TASK_SNAPSHOT_CAPACITY);
+        let label = b"fixture task";
+        let mut name = [0; 24];
+        name[..label.len()].copy_from_slice(label);
+        for (i, row) in out[..count].iter_mut().enumerate() {
+            *row = TaskSnapshot {
+                pid: i as u32,
+                priority: Priority::Normal,
+                state: TaskState::Ready,
+                cr3: 0,
+                cpu_ticks: i as u64,
+                memory_bytes: 4096,
+                name,
+                name_len: label.len() as u8,
+            };
+        }
+        count
+    });
+    let Ok(text) = core::str::from_utf8(&snapshot) else { return false; };
+    let last = TASK_SNAPSHOT_CAPACITY - 1;
+    let expected = format!("{last} ready norm 1 {last} 4 fixture task");
+    let mut lines = text.lines();
+    lines.next() == Some("PID STATE PRIO THREADS CPU_TICKS MEM_KB NAME")
+        && lines.clone().count() == TASK_SNAPSHOT_CAPACITY
+        && lines.last() == Some(expected.as_str())
 }
 
 impl FileSystem for ProcFsInstance {
@@ -278,7 +419,7 @@ impl FileSystem for ProcFsInstance {
     fn exists(&self, path: &str) -> bool {
         let name = path.trim_start_matches('/');
         if name.is_empty() { return true; } // Root /proc itself
-        PROC_FILES.contains(&name)
+        PROC_FILES.contains(&name) || PROC_DIRS.contains(&name)
     }
 
     fn stat(&self, path: &str) -> Option<DirEntry> {
@@ -289,6 +430,9 @@ impl FileSystem for ProcFsInstance {
                 node_type: NodeType::Directory,
                 size: 0,
             });
+        }
+        if PROC_DIRS.contains(&name) {
+            return Some(DirEntry { name: String::from(name), node_type: NodeType::Directory, size: 0 });
         }
         if PROC_FILES.contains(&name) {
             let data = self.generate(path)?;
@@ -304,10 +448,24 @@ impl FileSystem for ProcFsInstance {
 
     fn readdir(&self, path: &str) -> Option<Vec<DirEntry>> {
         let name = path.trim_start_matches('/');
-        if !name.is_empty() { return None; } // Only root directory listing
+        if !name.is_empty() {
+            if !PROC_DIRS.contains(&name) { return None; }
+            let mut entries = Vec::new();
+            for &file in PROC_FILES {
+                if let Some(rest) = file.strip_prefix(name).and_then(|r| r.strip_prefix('/')) {
+                    let size = self.generate(file).map(|d| d.len()).unwrap_or(0);
+                    entries.push(DirEntry { name: String::from(rest), node_type: NodeType::File, size });
+                }
+            }
+            return Some(entries);
+        }
 
         let mut entries = Vec::new();
+        for d in PROC_DIRS {
+            entries.push(DirEntry { name: String::from(*d), node_type: NodeType::Directory, size: 0 });
+        }
         for &file in PROC_FILES {
+            if file.contains('/') { continue; }
             let size = self.generate(file).map(|d| d.len()).unwrap_or(0);
             entries.push(DirEntry {
                 name: String::from(file),

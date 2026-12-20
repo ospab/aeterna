@@ -1,0 +1,9 @@
+[package]
+name = "live-welcome"
+description = "Optional terminal welcome for AETERNA Live"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+liboos = { path = "../../user/liboos" }

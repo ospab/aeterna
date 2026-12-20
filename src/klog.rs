@@ -8,6 +8,52 @@ Events are recorded from boot, interrupts, faults, terminal, scheduler, etc.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+// ─── full kernel log ─────────────────────────────────────────────────────────
+//
+// Every byte written to the serial console is also kept here, whether or not a UART is
+// present (laptops without COM1). `dmesg` prints it, net/netconsole.rs sends it over UDP.
+// Lock-free: a writer reserves a position with fetch_add and stores its byte there.
+
+/// Size of the log ring (bytes). The oldest text is overwritten.
+pub const LOG_SIZE: usize = 1 << 20;
+static mut LOG: [u8; LOG_SIZE] = [0; LOG_SIZE];
+/// Bytes written since boot (the ring holds the last LOG_SIZE of them).
+static LOG_TOTAL: AtomicUsize = AtomicUsize::new(0);
+
+/// Append one byte of console output. Carriage returns are dropped (serial uses CR LF).
+#[inline]
+pub fn log_byte(b: u8) {
+    if b == b'\r' {
+        return;
+    }
+    let i = LOG_TOTAL.fetch_add(1, Ordering::AcqRel);
+    // SAFETY: each position is written by the one writer that reserved it.
+    unsafe { core::ptr::addr_of_mut!(LOG).cast::<u8>().add(i % LOG_SIZE).write_volatile(b) };
+}
+
+/// Bytes logged since boot.
+pub fn log_total() -> usize {
+    LOG_TOTAL.load(Ordering::Acquire)
+}
+
+/// Oldest position still in the ring.
+pub fn log_first() -> usize {
+    log_total().saturating_sub(LOG_SIZE)
+}
+
+/// Copy log text starting at position `from` (clamped to what the ring still holds) into
+/// `out`. Returns (start position actually used, bytes copied).
+pub fn log_read(from: usize, out: &mut [u8]) -> (usize, usize) {
+    let total = log_total();
+    let start = from.max(total.saturating_sub(LOG_SIZE)).min(total);
+    let n = (total - start).min(out.len());
+    for (k, o) in out[..n].iter_mut().enumerate() {
+        // SAFETY: index inside the ring.
+        *o = unsafe { core::ptr::addr_of!(LOG).cast::<u8>().add((start + k) % LOG_SIZE).read_volatile() };
+    }
+    (start, n)
+}
+
 /// Maximum length of a single event message
 const EVENT_MSG_LEN: usize = 80;
 /// Number of events stored in the ring buffer

@@ -1,0 +1,26 @@
+ospab.os has no dynamic loader: tcc links every program statically, without -static.
+tcc built for ospab.os defines __ospab__, as scripts/oos-cc does.
+
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -737,6 +737,10 @@
+     s->nocommon = 1;
+     s->warn_implicit_function_declaration = 1;
+     s->ms_extensions = 1;
++#ifdef __ospab__
++    /* ospab.os has no dynamic loader: every program is static. */
++    s->static_link = 1;
++#endif
+
+ #ifdef CHAR_IS_UNSIGNED
+     s->char_is_unsigned = 1;
+@@ -821,6 +825,9 @@
+     tcc_define_symbol(s, "__linux__", NULL);
+     tcc_define_symbol(s, "__linux", NULL);
+ # endif
++# if defined(__ospab__)
++    tcc_define_symbol(s, "__ospab__", NULL);
++# endif
+ # if defined(__FreeBSD__)
+     tcc_define_symbol(s, "__FreeBSD__", "__FreeBSD__");
+     /* No 'Thread Storage Local' on FreeBSD with tcc */

@@ -1,0 +1,3 @@
+/* ospab.os: this library has no Linux system call numbers. The header <sys/syscall.h> is
+ * empty on purpose, so code that names a SYS_xxx constant fails to compile. The kernel's own
+ * calls are in <oos/sys.h>. */

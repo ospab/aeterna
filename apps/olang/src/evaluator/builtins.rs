@@ -1,6 +1,6 @@
 // Ported from the olang project: src/evaluator/builtins.rs
 // OS port: synchronous; print/time go through liboos; the network builtins return a
-// runtime error until ring-3 sockets exist; args/exit/input are additions.
+// runtime error because this interpreter does not expose sockets; args/exit/input are additions.
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use crate::evaluator::object::Object;
 
-pub const NO_NET: &str = "networking is not available to programs yet";
+pub const NO_NET: &str = "networking is not implemented in this olang port";
 
 /// Script arguments for `args()`; set once by main before evaluation (single-threaded).
 struct Args(core::cell::UnsafeCell<Vec<String>>);

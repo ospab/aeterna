@@ -5,6 +5,294 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+Entries after March 2026 are grouped by commit date. Since build 193 the version is 1.1.N, where
+N is the build number minus 192 ([Building](docs/en/building.md)).
+
+## 2026-12-13
+
+### Added
+
+- `tcc` 0.9.27: TinyCC, a C compiler that runs in ospab.os, with the headers and the static C
+  library. It builds itself from the source in `/usr/share/tcc/src`. The ISO carries it instead of
+  `hello-gui`.
+- The kernel log of a fault in a program names the instruction, the stack pointer and the error
+  code.
+- Recovery ([docs](docs/en/recovery.md)): a boot menu entry of an installed system. It resets a
+  password, adds an administrator, boots the previous kernel, checks the disk and opens a console.
+  The loader selects it by itself after two starts that did not reach the console (`boots=` in
+  `UPDATE.ST`). An older installation gets the entry with the next update.
+
+### Changed
+
+- Boot menu of the ISO: the "safe mode" entries are gone. One entry for problems is left:
+  "ospab.os (debug)". The ways to boot without the serial port or SMP are written in
+  [Boot](docs/en/boot.md), "Troubleshooting".
+- Installer: the account page says that a program gets only the rights it is given and that a
+  forgotten password is reset in Recovery.
+- Administrators ([docs](docs/en/accounts.md), "Changes of the system"): an administrator is a
+  person who approves a change of the system, not a session with more rights. Every session has
+  the rights of a user. A command that changes the system (`/etc`, `/usr`, packages, disks, time,
+  network, accounts, processes of others) asks for the password of an administrator in a system
+  dialog: the kernel console, the console server or a form on the desktop. Only that command gets
+  the right, until it ends. The homes of other users stay closed to administrators too. The live
+  system asks yes or no. `rights log` shows each decision with the session and the administrator.
+  System call 410 has a new operation 3 for the dialog.
+- `surf` 0.4.1, `desktop` 0.4.2.
+- Desktop: a filled window covers the whole screen above the bottom bar. It left a margin on every
+  side.
+- Surf: CSS selectors for descendants (`a b`) and children (`a > b`). Tables take the `width` of the
+  table and of its cells, count fields and buttons in the width of a column, and stand in the middle
+  under `<center>`.
+
+### Fixed
+
+- Surf: the search field of the Google start page had no width.
+
+## 2026-12-11
+
+### Added
+
+- `surf` 0.4.0 and `desktop` 0.4.0: the tabs are in the title strip of the window (cross, plus, middle
+  click), a toolbar with icons, the zoom in the status line, a start page with tiles.
+  See [Surf](docs/en/surf.md).
+- Surf: a page that did not open says why and offers another try. A page that only scripts can fill
+  says so instead of staying empty.
+- Surf: page theme "like the system"; `border`, `border-radius`, `font-size` and simple
+  `display: grid` in CSS.
+- Toolkit: `WindowSpec::strip`, `Ui::tab_strip`, `Platform::poll_bytes` and `forget`.
+
+### Changed
+
+- Surf in the desktop loads pages and images in processes of their own. The desk does not stand still
+  while a page loads, and the reload button stops it.
+- `http_fetch` (system call 280) says in words why a request failed. The HTTP client names itself
+  `Mozilla/5.0 (compatible; ospab.os)`.
+- Surf searches with DuckDuckGo by default: the others do not answer a browser without scripts.
+  DuckDuckGo sometimes asks to prove that a person searches.
+- The stack of a program is 1 MiB, it was 64 KiB.
+
+### Fixed
+
+- Surf: a page with deeply nested elements used up the stack and ended the whole desktop.
+- Network: a packet to a neighbour whose ARP entry was older than 30 seconds stopped the processor
+  with interrupts off until the reply came. Keys and mouse movements were lost meanwhile.
+- Surf forgot what was typed into the fields of a page when an image arrived or the window changed.
+- Surf: text after a block or a table took over its width and alignment; `<center>` centred the text
+  inside tables; `display: block` did not undo `display: none`; images did not count in the width of
+  table columns.
+
+## 2026-12-10
+
+### Added
+
+- Disks: `parted` (GPT: new table, add, rename and remove partitions) and `umount`. `mount` and `mkfs`
+  work with FAT32, FAT16 and (mount only) FAT12 next to AeternaFS, `mount -r` mounts for reading.
+  See [Disks](docs/en/disks.md).
+- [Porting a program](docs/en/dev/porting.md): what can be ported and how.
+- Recipes for programs of others: `ports/port.sh build lua` downloads, checks, builds and packs.
+  `scan` lists the functions a program calls that the C library does not have yet. Replaces
+  `scripts/build-lua.sh`. See [Port recipes](docs/en/dev/ports.md).
+- `lua` 5.4.7-1: `io.popen` works.
+- C library: sockets (TCP and UDP over IPv4), `getaddrinfo`, `socketpair`, `poll`, `select`,
+  `truncate`, `ftruncate`, times of files, `tcgetattr` and `tcsetattr` in a terminal. Examples
+  `c-net` and `c-file` in the package `c-examples` 0.2.0.
+- System calls 412 to 420: sockets as descriptors, `poll` for descriptors of every kind, size and
+  times of files.
+
+### Changed
+
+- TCP: up to 8 connections wait at a listener, 32 instead of 16 connections, `close` does not wait for
+  the other side, retransmissions go on when no program waits.
+
+### Fixed
+
+- `mkfs` formatted a partition with data (also of another system) without asking. Now it names what is
+  there and needs `--yes`.
+- A partition could be mounted twice or formatted while mounted.
+- `mv` between two filesystems renamed the file on the wrong one; now it copies and removes.
+- A second disk without a system could hide the installed system at boot.
+- In a virtual machine that gets fewer timer interrupts than it asks for, time-outs, `sleep` and network
+  retries took up to 15 times longer. The tick counter now follows the processor's clock.
+- Names resolved slowly where the network blocks public DNS servers: the server that answered last is
+  asked first.
+- TCP: a transfer could stop for good after the receiver's buffer had been full.
+- C library: a file opened with `O_RDWR | O_TRUNC` (`fopen` mode `w+`) could not be read.
+
+## 2026-12-09
+
+### Added
+
+- `desktop` 0.2.0, rewritten: one prompt instead of a task bar and a launcher, markers for windows
+  out of view, an overview of the whole desk, a terminal window that runs `/bin/sh`, settings and
+  packages that run the real commands. Changeable style: day or night, accent colour, background.
+- Superprograms (system call 301): Ctrl+C does not end the desktop. Ctrl+Alt+Backspace does.
+- Rights of programs: a program may use its own files, the files named on its command line, and what
+  its package declares. For the rest it asks: this time, always, no. Commands `rights` and `trace`,
+  manifest key `rights`, system call 410. Programs of packages without this key ask for the network
+  and for files. The desktop needs the package built with this kernel or a later one.
+- Users and login: administrators and users, no root. A user changes only their own files and does
+  not see those of others. Login in both consoles and a login form on the desktop (`desktop` 0.3.0),
+  lock with `Æ + L`. Commands `useradd`, `userdel`, `passwd`, `su`, `lock`, `logout`, system call
+  411. Password hashes are in `/etc/shadow` (PBKDF2); old passwords stay valid.
+- `build.sh` takes package names without a version and packs the usual set by default.
+
+### Changed
+
+- The style of the desktop, the profile of Surf and the saves of drift are in `~/.config` of each
+  user. The old places are still read.
+- The framebuffer is mapped write-combining for ring-3 programs.
+- System messages (USB network, background programs) appear above the shell prompt. The typed line
+  stays.
+
+### Fixed
+
+- The output of network commands (`ip a` and others) goes through pipes and redirections.
+
+## 2026-11-17
+
+### Added
+
+- Process model: a file descriptor table per process, pipes, `dup`, `dup3`, `fcntl`, `spawn` with
+  a descriptor map, `wait`, `getppid` (system calls 400 to 406).
+- `seed`, the first ring-3 service process: `/etc/seed.conf`, restart policies, orphan adoption.
+  Kernel parameter `seed=off`.
+- Boot self-test of the process model (`user/proctest`).
+- liboos `process` module. C library: `pipe`, `dup`, `posix_spawn`, `waitpid`, `popen`.
+  `system` and `popen` need `/bin/sh`, which does not exist yet.
+
+## 2026-11-15
+
+### Added
+
+- Installer mode 4: custom partitioning editor.
+- C library based on musl 1.2.5, `scripts/oos-cc`, C examples and a Lua 5.4.7 package.
+- Socket system calls for ring 3 (340 to 354) and the `drv-rtl8139` driver package.
+- AMD DCN 2.1 driver with a vblank wait (not tested on real hardware).
+- surf 0.3.0 features: PNG images, Russian and English, profiles.
+- sysmon data module and new `/proc` fields.
+- `ostp` 0.2.0: an OSTP client on ring-3 sockets with a SOCKS5 and HTTP CONNECT proxy.
+
+### Changed
+
+- The C library calls the kernel directly. The Linux system call layer is removed.
+- Shell: new commands and `&` for package programs (see [Shell](docs/en/shell.md)).
+- `kill` may signal pid 0. pid 1 stays protected.
+
+### Removed
+
+- The OSTP client inside the kernel (`net/ostp`) and the `ostp-core` kernel dependency. System
+  call 280 keeps only the operations `http_get` (6) and `http_fetch` (9).
+
+## 2026-11-14
+
+- surf 0.2.0: own engine (`apps/surf-engine`) with a text and a desktop front end. It replaces a
+  mock-up.
+
+## 2026-11-04
+
+### Added
+
+- `desktop` package: frame pacing at 60 Hz, dirty-rectangle updates (system call 266), keyboard
+  navigation and window placement on the endless desk (0.1.1, 0.1.2).
+- Packages `sysmon`, `testbox` and `tomato-gui`, and a first AMD GPU driver (a baseline from work
+  with another assistant; parts of it were rewritten later).
+
+### Removed
+
+- The kernel splash screen. The desktop opens no windows at start.
+
+## 2026-11-03
+
+### Changed
+
+- The desktop and `oos-ui` moved out of the kernel into a package. The built-in demo is removed.
+- The built-in shell command `ostp` is replaced by a package. A progress bar in `tomato`.
+
+## 2026-11-01
+
+### Added
+
+- Installer version 2: a user account, language, time zone, network, packages, upgrade of an
+  existing installation.
+- System updates with the `ospab-base` package and a boot counter with rollback (the rollback was
+  not tested end to end at the time of the commit).
+- AeternaFS v2 as the persistent layer of `/`; `df`, `mount`, `mkfs`, `fsck`, `snap`.
+- I/O APIC and MSI/MSI-X; drivers in ring 3 as packages (`devmgr`, `libdriver`, `drv-e1000`),
+  system calls 254 and 290 to 299.
+- `oosfs`: VMware disks, MBR, installed partitions, an interactive shell.
+- Developer guide in English and Russian.
+
+### Changed
+
+- The version is 1.1.N and grows with every numbered ISO. GNU nightly on Windows.
+
+### Fixed
+
+- `open` modes: 1 creates or empties, 2 keeps the contents.
+
+## 2026-10-31
+
+- AeternaFS v2, a copy-on-write filesystem (`fs/aeternafs`), and the host tool `oosfs`.
+
+## 2026-10-29
+
+### Added
+
+- ospab-boot for BIOS and an own hybrid ISO. Limine is removed.
+- Ring 3: framebuffer, raw keyboard, clock and sound system calls.
+- Packages `beeb`, `drift`, `olang`, `gfxtest`, `tone`.
+- Display modes at run time, console scale, VMware autofit.
+- `tomato` commands in the style of apt. The repository keeps one version per package.
+
+### Changed
+
+- Lock discipline in the kernel, a file descriptor table per process, console input for ring-3
+  programs.
+- Pasted line breaks act as Enter.
+
+### Fixed
+
+- BIOS loader halting on VMware; sound on ES1371 and HDA.
+
+## 2026-10-11 to 2026-10-13
+
+- A UEFI ISO with ospab-boot and no Limine.
+- No more silent hangs on hardware without PIT interrupts.
+- The roadmap states the purpose of the system: no root, sandbox by default, zero-copy.
+
+## 2026-10-10
+
+### Added
+
+- Kernel objects, handles, synchronous IPC and notifications; shared memory and hardware handles.
+- GUI toolkit `oos-ui` and a desktop session.
+- ospab-boot menu, memory test, installation with ospab-boot and alongside other systems.
+- NVMe and virtio-blk, USB (xHCI, HID).
+- Signed package repository, programs from packages, the SDK in `apps/`.
+- OSTP client inside the kernel (removed on 2026-11-15).
+- Clipboard paste, serial console input, build number in `uname`.
+- Documentation in English and Russian.
+
+## 2026-10-09
+
+### Changed
+
+- The AI-era modules are removed. The license is AGPL-3.0-only.
+- Foundation for a microkernel: freeing frame allocator, per-task kernel stacks, SMEP and SMAP,
+  checked user pointers, an ELF loader and the first ring-3 program.
+- Own UEFI loader, system clock from the ospab epoch, ACPI power-off, the shell rewritten.
+
+## 2026-06-22
+
+- First clean round trip to ring 3 through the scheduler.
+
+## 2026-03-08 to 2026-03-14
+
+- TLS 1.2 client with AES-128-GCM and P-256, `curl` rewritten, `nslookup`, `/etc/resolv.conf`.
+- HDA audio, network and VFS work.
+
+---
+
 ## [1.1.0] - 2026-03-07 - TCP stack and network fixes
 
 ### Added

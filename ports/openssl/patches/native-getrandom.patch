@@ -1,0 +1,13 @@
+--- a/providers/implementations/rands/seeding/rand_unix.c
++++ b/providers/implementations/rands/seeding/rand_unix.c
+@@ -22,0 +23,4 @@
++
++#if defined(__ospab__)
++#include <sys/random.h>
++#endif
+@@ -331,0 +336,3 @@
++#if defined(__ospab__)
++    return getrandom(buf, buflen, 0);
++#else
+@@ -404,0 +412,1 @@
++#endif /* __ospab__ */

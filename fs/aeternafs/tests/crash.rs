@@ -6,6 +6,7 @@
 // the last committed state or the one being committed, and fsck must pass.
 mod common;
 use aeternafs::dev::host::{FaultDevice, MemDevice, Rng};
+use aeternafs::dev::{BlockDevice, IoError};
 use aeternafs::{Error, Fs};
 use common::*;
 use std::collections::BTreeMap;
@@ -111,4 +112,71 @@ fn power_cut_at_every_write() {
         checked += c;
     }
     println!("CRASH: {} power-cut points, {} crash images checked, all consistent", points, checked);
+}
+
+/// A persistent device that can reject either barrier without committing those writes.
+struct FlushProbe {
+    dev: FaultDevice,
+    fail_at: Option<usize>,
+    flushes: usize,
+    superblock_after_flush: Vec<usize>,
+}
+
+impl BlockDevice for FlushProbe {
+    fn block_count(&self) -> u64 { self.dev.block_count() }
+
+    fn read_blocks(&mut self, start: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        self.dev.read_blocks(start, buf)
+    }
+
+    fn write_blocks(&mut self, start: u64, buf: &[u8]) -> Result<(), IoError> {
+        if start < 2 { self.superblock_after_flush.push(self.flushes); }
+        self.dev.write_blocks(start, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        self.flushes += 1;
+        if self.fail_at == Some(self.flushes) { return Err(IoError); }
+        self.dev.flush()
+    }
+}
+
+#[test]
+fn commit_flushes_file_and_directory_and_reports_barrier_errors() {
+    for fail_at in [None, Some(1), Some(2)] {
+        let dev = FlushProbe {
+            dev: FaultDevice::new(base_image(), None),
+            fail_at,
+            flushes: 0,
+            superblock_after_flush: Vec::new(),
+        };
+        let mut fs = Fs::mount(dev).unwrap();
+        let data = vec![0x5a; 8193];
+        fs.mkdir_path("/db", 0o755).unwrap();
+        fs.write_file("/db/pending", &data).unwrap();
+        fs.rename_path("/db/pending", "/db/current").unwrap();
+        if fail_at.is_some() {
+            assert!(matches!(fs.commit(), Err(Error::Io)));
+            assert!(matches!(fs.commit(), Err(Error::Poisoned)));
+        } else {
+            fs.commit().unwrap();
+        }
+
+        let dev = fs.into_device();
+        assert_eq!(dev.flushes, fail_at.unwrap_or(2));
+        if fail_at == Some(1) {
+            assert!(dev.superblock_after_flush.is_empty());
+        } else {
+            assert_eq!(dev.superblock_after_flush, [1]);
+        }
+        // Discard all volatile writes; only successful flushes reach this image.
+        let mut reopened = Fs::mount(MemDevice::from_vec(dev.dev.durable().to_vec())).unwrap();
+        if fail_at.is_some() {
+            assert!(matches!(reopened.resolve("/db"), Err(Error::NotFound)));
+        } else {
+            assert_eq!(reopened.read_file("/db/current").unwrap(), data);
+            assert!(matches!(reopened.resolve("/db/pending"), Err(Error::NotFound)));
+        }
+        assert!(reopened.fsck(true).unwrap().is_ok());
+    }
 }

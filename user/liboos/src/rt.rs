@@ -37,6 +37,32 @@ impl Args {
     pub fn iter(&self) -> impl Iterator<Item = &'static str> + '_ {
         (0..self.argc).filter_map(move |i| self.get(i))
     }
+
+    /// The environment strings ("NAME=value") the parent passed.
+    pub fn env(&self) -> impl Iterator<Item = &'static str> + '_ {
+        let mut i = 0;
+        core::iter::from_fn(move || {
+            // SAFETY: the kernel placed a NULL-terminated array of valid, NUL-terminated
+            // pointers right after argv's terminator.
+            unsafe {
+                let p = *self.argv.add(self.argc + 1 + i);
+                if p.is_null() {
+                    return None;
+                }
+                i += 1;
+                let mut n = 0;
+                while *p.add(n) != 0 {
+                    n += 1;
+                }
+                Some(core::str::from_utf8(core::slice::from_raw_parts(p, n)).unwrap_or(""))
+            }
+        })
+    }
+
+    /// Value of environment variable `name`.
+    pub fn getenv(&self, name: &str) -> Option<&'static str> {
+        self.env().find_map(|e| e.strip_prefix(name).and_then(|r| r.strip_prefix('=')))
+    }
 }
 
 extern "Rust" {

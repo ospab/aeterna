@@ -1,0 +1,9 @@
+[package]
+name = "coreutils"
+description = "File and text commands in one program, dispatching on argv[0]; also the bridge to kernel commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+liboos = { path = "../liboos" }

@@ -89,6 +89,8 @@ static mut CLEAR_BG: u32 = 0;
 // Allocated by `shadow_enable` once the heap is up; nothing is recorded before.
 #[derive(Clone, Copy)]
 struct Cell { ch: char, fg: u32, bg: u32 }
+/// A cell whose text was drawn before the shadow existed.
+const UNKNOWN: char = '\0';
 
 static mut SHADOW: alloc::vec::Vec<Cell> = alloc::vec::Vec::new();
 static mut SH_COLS: u64 = 0;
@@ -174,7 +176,7 @@ pub unsafe fn redirect(address: *mut u32, width: u64, height: u64, pitch: u64) {
     let chh = cell_h();
     if CURSOR_X >= width  { CURSOR_X = 0; }
     if CURSOR_Y + chh >= height {
-        CURSOR_Y = if height > chh { height - chh } else { 0 };
+        CURSOR_Y = (height / chh).saturating_sub(1) * chh;
     }
 }
 
@@ -309,7 +311,7 @@ unsafe fn newline(fb: &Framebuffer) {
     CURSOR_Y += chh;
     if CURSOR_Y + chh > fb.height {
         scroll_up();
-        CURSOR_Y = fb.height - chh;
+        CURSOR_Y = last_row_y(fb);
     }
     pager_line_done();
 }
@@ -365,7 +367,7 @@ pub fn draw_char(c: char, fg_color: u32, bg_color: u32) {
                     // Scroll if at bottom
                     if CURSOR_Y + chh > fb.height {
                         scroll_up();
-                        CURSOR_Y = fb.height - chh;
+                        CURSOR_Y = last_row_y(&fb);
                     }
                     draw_char_at(CURSOR_X, CURSOR_Y, c, fg_color, bg_color);
                     shadow_put(CURSOR_X / cw, CURSOR_Y / chh, c, fg_color, bg_color);
@@ -410,6 +412,67 @@ pub fn clear_to_eol(bg_color: u32) {
     }
 }
 
+/// Top of the last whole text row. Rows lie on multiples of `cell_h()`; what is left below
+/// the last one stays empty.
+unsafe fn last_row_y(fb: &Framebuffer) -> u64 {
+    (fb.height / cell_h()).saturating_sub(1) * cell_h()
+}
+
+/// Draw the cells `from..to` of text row `row` from the shadow, one pixel line after the
+/// other: neighbouring pixels in one go are what write-combining memory is fast at.
+unsafe fn draw_shadow_span(fb: &Framebuffer, row: u64, from: u64, to: u64) {
+    let (s, cw, chh) = (SCALE, cell_w(), cell_h());
+    let to = to.min(fb.width / cw);
+    if from >= to || (row + 1) * chh > fb.height { return; }
+    let cells = &SHADOW[(row * SH_COLS + from) as usize..(row * SH_COLS + to) as usize];
+    for line in 0..CHAR_HEIGHT {
+        for sy in 0..s {
+            let y = row * chh + line * s + sy;
+            let mut p = fb.address.add((y * (fb.pitch / 4) + from * cw) as usize);
+            for cell in cells {
+                let bits = if cell.ch == ' ' || cell.ch == UNKNOWN { 0 }
+                    else { font::get_char_bitmap(cell.ch).map_or(0, |b| b[line as usize]) };
+                let (fg, bg) = (to_native(cell.fg), to_native(cell.bg));
+                for col in 0..CHAR_WIDTH {
+                    let px = if bits & (0x80 >> col) != 0 { fg } else { bg };
+                    for _ in 0..s {
+                        ptr::write_volatile(p, px);
+                        p = p.add(1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scroll with the text shadow: every row is redrawn where it differs from the row below it.
+/// The framebuffer is not read, which takes hundreds of times longer than writing it.
+unsafe fn scroll_by_shadow(fb: &Framebuffer) {
+    let same = |a: &Cell, b: &Cell| a.ch == b.ch && a.bg == b.bg && (a.fg == b.fg || a.ch == ' ') && a.ch != UNKNOWN;
+    let blank = Cell { ch: ' ', fg: 0x00FFFFFF, bg: 0 };
+    let (cols, chh) = (SH_COLS as usize, cell_h());
+    for r in 0..SH_ROWS as usize {
+        let mut span: Option<(usize, usize)> = None;
+        let mut unknown = false;
+        for c in 0..cols {
+            let i = r * cols + c;
+            let new = if i + cols < SHADOW.len() { SHADOW[i + cols] } else { blank };
+            unknown |= new.ch == UNKNOWN;
+            if !same(&new, &SHADOW[i]) { span = Some((span.map_or(c, |s| s.0), c + 1)); }
+            SHADOW[i] = new;
+        }
+        if screen_held() { continue; }
+        if unknown {
+            // Text from before the shadow existed: only its pixels are known.
+            let ppr = fb.pitch / 4;
+            let to = fb.address.add((r as u64 * chh * ppr) as usize);
+            ptr::copy_nonoverlapping(to.add((chh * ppr) as usize), to, (chh * ppr) as usize);
+        } else if let Some((a, b)) = span {
+            draw_shadow_span(fb, r as u64, a as u64, b as u64);
+        }
+    }
+}
+
 /// Scroll screen content up by one text row (`cell_h()` pixels).
 fn scroll_up() {
     unsafe {
@@ -417,19 +480,23 @@ fn scroll_up() {
             let pixels_per_row = fb.pitch / 4;
             let chh = cell_h();
 
-            // One overlapping move of everything below the first text row.
+            if SHADOW_ON {
+                scroll_by_shadow(&fb);
+                SCROLLS = SCROLLS.wrapping_add(1);
+                return;
+            }
+            // Before the heap there is no shadow: one overlapping move of everything below
+            // the first text row.
             if screen_held() {
-                shadow_scroll();
                 SCROLLS = SCROLLS.wrapping_add(1);
                 return;
             }
             let src = fb.address.add((chh * pixels_per_row) as usize);
             let count = ((fb.height - chh) * pixels_per_row) as usize;
             ptr::copy(src, fb.address, count);
-            shadow_scroll();
 
             // Clear the bottom text row
-            let clear_start = fb.height - chh;
+            let clear_start = last_row_y(&fb);
             for y in clear_start..fb.height {
                 let row_base = fb.address.add((y * pixels_per_row) as usize);
                 for x in 0..fb.width {
@@ -524,12 +591,15 @@ unsafe fn shadow_alloc(cols: u64, rows: u64) {
 }
 
 /// Start recording drawn text so the console can be redrawn after a mode
-/// change. Call once after the heap is up, right after clearing the screen.
+/// change and scrolled without reading the framebuffer. Call once the heap is up.
 pub fn shadow_enable() {
     unsafe {
         if SHADOW_ON { return; }
         if let Some(fb) = FRAMEBUFFER {
             shadow_alloc((fb.width / cell_w()).max(1), (fb.height / cell_h()).max(1));
+            // What was drawn before is on the screen but not in the shadow.
+            let seen = if CURSOR_X == 0 && CURSOR_Y == 0 { 0 } else { (CURSOR_Y / cell_h() + 1).min(SH_ROWS) };
+            for c in SHADOW[..(seen * SH_COLS) as usize].iter_mut() { c.ch = UNKNOWN; }
             SHADOW_ON = true;
         }
     }
@@ -549,31 +619,17 @@ unsafe fn shadow_clear() {
     }
 }
 
-unsafe fn shadow_scroll() {
-    if SHADOW_ON && SH_ROWS > 0 {
-        let cols = SH_COLS as usize;
-        SHADOW.copy_within(cols.., 0);
-        let n = SHADOW.len();
-        let blank = Cell { ch: ' ', fg: 0x00FFFFFF, bg: 0 };
-        for c in SHADOW[n - cols..].iter_mut() { *c = blank; }
-    }
-}
-
-/// Redraw the whole screen from the text shadow (console only).
+/// Redraw the whole screen from the text shadow (console only), top to bottom, every pixel
+/// once: the screen does not flash empty in between.
 pub fn repaint() {
     unsafe {
         if let Some(fb) = FRAMEBUFFER {
-            fill_rect(0, 0, fb.width, fb.height, CLEAR_BG);
-            if !SHADOW_ON { return; }
-            let (cw, chh) = (cell_w(), cell_h());
-            for r in 0..SH_ROWS {
-                for c in 0..SH_COLS {
-                    let cell = SHADOW[(r * SH_COLS + c) as usize];
-                    if cell.ch != ' ' || cell.bg != CLEAR_BG {
-                        draw_char_at(c * cw, r * chh, cell.ch, cell.fg, cell.bg);
-                    }
-                }
-            }
+            if screen_held() { return; }
+            if !SHADOW_ON { return fill_rect(0, 0, fb.width, fb.height, CLEAR_BG); }
+            for r in 0..SH_ROWS { draw_shadow_span(&fb, r, 0, SH_COLS); }
+            let (w, h) = (SH_COLS * cell_w(), SH_ROWS * cell_h());
+            if w < fb.width { fill_rect(w, 0, fb.width - w, fb.height, CLEAR_BG); }
+            if h < fb.height { fill_rect(0, h, fb.width, fb.height - h, CLEAR_BG); }
         }
     }
 }

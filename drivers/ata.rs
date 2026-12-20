@@ -54,6 +54,7 @@ const ATA_CMD_CACHE_FLUSH:    u8 = 0xE7;
 
 const SECTOR_SIZE: usize = 512;
 const MAX_DRIVES: usize = 4; // Primary master/slave, secondary master/slave
+const CACHE_FLUSH_POLLS: u32 = 2_000_000;
 
 // ─── Drive info ────────────────────────────────────────────────────────────
 #[derive(Copy, Clone)]
@@ -133,6 +134,76 @@ fn wait_drq(_base: u16, ctrl: u16) -> bool {
         if timeout == 0 { return false; }
         unsafe { core::arch::asm!("pause"); }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CacheFlushError {
+    Timeout,
+    BadStatus(u8),
+}
+
+fn ready_for_non_data(status: u8) -> bool {
+    status & (ATA_SR_BSY | ATA_SR_DRQ | ATA_SR_ERR | ATA_SR_DF | ATA_SR_RDY) == ATA_SR_RDY
+}
+
+fn poll_cache_flush(polls: u32, mut alternate_status: impl FnMut() -> u8) -> Result<(), CacheFlushError> {
+    for _ in 0..polls {
+        let status = alternate_status();
+        // The other status bits are not meaningful while BSY is set.
+        if status & ATA_SR_BSY != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        return if ready_for_non_data(status) { Ok(()) } else { Err(CacheFlushError::BadStatus(status)) };
+    }
+    Err(CacheFlushError::Timeout)
+}
+
+/// Issue non-data FLUSH CACHE on the already selected drive, with nIEN set.
+fn flush_selected(base: u16, ctrl: u16) -> Result<(), CacheFlushError> {
+    let status = inb(ctrl);
+    if !ready_for_non_data(status) { return Err(CacheFlushError::BadStatus(status)); }
+    outb(base + ATA_REG_CMD, ATA_CMD_CACHE_FLUSH);
+    delay400ns(ctrl);
+    poll_cache_flush(CACHE_FLUSH_POLLS, || inb(ctrl))
+}
+
+/// Acknowledge any pending IRQ and restore IRQ delivery on either result.
+fn finish_cache_flush(base: u16, ctrl: u16, result: Result<(), CacheFlushError>) -> bool {
+    let _ = inb(base + ATA_REG_STATUS);
+    outb(ctrl, 0x00);
+    match result {
+        Ok(()) => true,
+        Err(CacheFlushError::Timeout) => {
+            crate::arch::x86_64::serial::write_str("[ATA] cache flush timeout\r\n");
+            false
+        }
+        Err(CacheFlushError::BadStatus(_)) => {
+            crate::arch::x86_64::serial::write_str("[ATA] cache flush: drive status not ready or error\r\n");
+            false
+        }
+    }
+}
+
+/// Flush the write cache of this PIO drive. True only on command completion without error.
+pub fn flush_cache(drive_idx: usize) -> bool {
+    let d = match drive_info(drive_idx) { Some(d) => *d, None => return false };
+    let base = channel_base(d.channel);
+    let ctrl = channel_ctrl(d.channel);
+    outb(ctrl, 0x02);
+    let result = if !wait_not_busy(base, ctrl) {
+        Err(CacheFlushError::Timeout)
+    } else {
+        // Do not change the selected drive if it still owns a PIO data phase.
+        let status = inb(ctrl);
+        if status & (ATA_SR_BSY | ATA_SR_DRQ) != 0 {
+            Err(CacheFlushError::BadStatus(status))
+        } else {
+            outb(base + ATA_REG_HEAD, 0xE0 | ((d.drive & 1) << 4));
+            if wait_not_busy(base, ctrl) { flush_selected(base, ctrl) } else { Err(CacheFlushError::Timeout) }
+        }
+    };
+    finish_cache_flush(base, ctrl, result)
 }
 
 // ─── Detect and initialize ────────────────────────────────────────────────
@@ -379,17 +450,8 @@ pub fn write_sectors(drive_idx: usize, lba: u32, count: u8, data: &[u8]) -> bool
         }
     }
 
-    // Flush write cache
-    outb(base + ATA_REG_CMD, ATA_CMD_CACHE_FLUSH);
-    if !wait_not_busy(base, ctrl) {
-        crate::arch::x86_64::serial::write_str("[ATA] write: cache flush timeout\r\n");
-    }
-
-    // Clear nIEN, read status to acknowledge any pending interrupt
-    outb(ctrl, 0x00);
-    let _ = inb(base + ATA_REG_STATUS);
-
-    true
+    let result = flush_selected(base, ctrl);
+    finish_cache_flush(base, ctrl, result)
 }
 
 fn serial_dec(mut v: u64) {
@@ -397,4 +459,30 @@ fn serial_dec(mut v: u64) {
     let mut buf = [0u8; 20]; let mut i = 0;
     while v > 0 { buf[i] = b'0' + (v % 10) as u8; v /= 10; i += 1; }
     for j in (0..i).rev() { crate::arch::x86_64::serial::write_byte(buf[j]); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_flush_ignores_other_status_bits_while_busy() {
+        let mut status = [ATA_SR_BSY | ATA_SR_ERR | ATA_SR_DF, ATA_SR_RDY].into_iter();
+        assert_eq!(poll_cache_flush(2, || status.next().unwrap()), Ok(()));
+    }
+
+    #[test]
+    fn cache_flush_rejects_invalid_completion() {
+        for status in [ATA_SR_RDY | ATA_SR_ERR, ATA_SR_RDY | ATA_SR_DF, ATA_SR_RDY | ATA_SR_DRQ, 0] {
+            assert_eq!(poll_cache_flush(1, || status), Err(CacheFlushError::BadStatus(status)));
+        }
+    }
+
+    #[test]
+    fn cache_flush_polling_is_bounded() {
+        let mut reads = 0;
+        let result = poll_cache_flush(3, || { reads += 1; 0xff });
+        assert_eq!(result, Err(CacheFlushError::Timeout));
+        assert_eq!(reads, 3);
+    }
 }

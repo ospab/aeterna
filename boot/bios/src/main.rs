@@ -166,6 +166,7 @@ fn boot_kernel(vol: &mut Volume, cfg: &Config, entry: &config::Entry, cmdline: &
             pt.pml4,
             HHDM_OFFSET + stack_phys + KERNEL_STACK,
             kernel.entry,
+            0,
         )
     }
 }
@@ -230,7 +231,7 @@ pub extern "sysv64" fn bios_main(_drive: u32) -> ! {
                 println!("{}", n);
                 notice = n;
             }
-            force_menu = out.state.failed;
+            force_menu = out.state.failed || out.recovery;
             upd_state = Some(out.state);
         }
     }
@@ -257,8 +258,9 @@ pub extern "sysv64" fn bios_main(_drive: u32) -> ! {
         let entry = &cfg.entries[index];
         match entry.typ {
             EntryType::Ospab => {
-                // Trial boot of an updated kernel: one try is used up before the jump.
-                if let Some(next) = upd_state.as_ref().and_then(|s| update::trial_boot(s, &entry.kernel, &mut cmdline)) {
+                // Trial boot of an updated kernel uses one try; a normal boot is counted, so that
+                // Recovery is chosen after boots that never reach the console.
+                if let Some(next) = upd_state.as_ref().and_then(|s| update::before_boot(s, &entry.kernel, &mut cmdline)) {
                     if let Some(b) = update::encode(&next) {
                         if !vol.write_in_place(&upd_path, &b) {
                             println!("update state: cannot write {}", upd_path);
