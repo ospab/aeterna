@@ -99,6 +99,10 @@ pub trait FileSystem: Send + Sync {
     /// Name of this filesystem (e.g., "ramfs", "ext2")
     fn name(&self) -> &str;
 
+    /// Wait for data and directory metadata on the backing filesystem.
+    /// None means this filesystem provides no sync operation.
+    fn sync_path(&self, _path: &str) -> Option<Result<(), ()>> { None }
+
     /// Read data from a file starting at offset into a buffer.
     /// Returns number of bytes read.
     fn read_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Option<usize>;
@@ -342,6 +346,12 @@ fn resolve(path: &str) -> Option<(&'static dyn FileSystem, String)> {
 // `stat` still see it.
 
 use crate::core::rights::allowed;
+
+/// The caller checks access through a descriptor or a directory path.
+pub fn sync_path(path: &str) -> Option<Result<(), ()>> {
+    let (fs, rel) = resolve(path)?;
+    fs.sync_path(&rel)
+}
 
 /// Read the entire contents of a file. Returns None if not found.
 pub fn read_file(path: &str) -> Option<Vec<u8>> {

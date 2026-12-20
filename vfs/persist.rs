@@ -50,6 +50,7 @@ impl SwitchFs {
 
 impl FileSystem for SwitchFs {
     fn name(&self) -> &str { self.t().name() }
+    fn sync_path(&self, path: &str) -> Option<Result<(), ()>> { self.t().sync_path(path) }
     fn read_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Option<usize> { self.t().read_at(path, offset, buf) }
     fn read_file(&self, path: &str) -> Option<Vec<u8>> { self.t().read_file(path) }
     fn write_at(&self, path: &str, offset: usize, data: &[u8]) -> bool { self.t().write_at(path, offset, data) }

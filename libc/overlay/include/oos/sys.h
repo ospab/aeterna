@@ -60,6 +60,7 @@ extern "C" {
 #define OOS_SYS_FILE_INFO     418
 #define OOS_SYS_SET_TIMES     419
 #define OOS_SYS_SOCKETPAIR    420
+#define OOS_SYS_FILE_SYNC     421
 #define OOS_SYS_SET_FS_BASE   380
 #define OOS_SYS_CLOCK_REAL_NS 381
 

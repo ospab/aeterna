@@ -796,6 +796,7 @@ fn take_dead_task() -> Option<TaskControlBlock> {
 /// kernel stack and address space are not in use.
 fn teardown(t: TaskControlBlock) {
     let TaskControlBlock { pid, kstack_phys, cr3, own_cr3, handles, ipc_wait, fds, .. } = t;
+    crate::core::syscall::record_locks::release_process(pid);
     // Close the descriptors first (pipe ends wake their peers), then tell the process table.
     // Never under SCHED: closing a pipe end takes it (this runs on the boot CPU, lock-free).
     drop(fds);

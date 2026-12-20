@@ -638,8 +638,18 @@ int chown(const char *p, uid_t u, gid_t g) { return 0; }
 int fchown(int fd, uid_t u, gid_t g) { return 0; }
 int lchown(const char *p, uid_t u, gid_t g) { return 0; }
 int fchownat(int fd, const char *p, uid_t u, gid_t g, int f) { return 0; }
-int fsync(int fd) { return 0; }
-int fdatasync(int fd) { return 0; }
+int fsync(int fd)
+{
+	if (__oos_is_dirfd(fd)) {
+		struct dir_state *state = dir_state_for(fd);
+		if (!state) return ret(-EBADF);
+		return oos_ret(oos_syscall2(OOS_SYS_FILE_SYNC, (long)state->path, strlen(state->path)), EIO);
+	}
+	return oos_ret(oos_syscall2(OOS_SYS_FILE_SYNC, 0, fd), EIO);
+}
+
+/* The storage backends commit data and metadata together. */
+int fdatasync(int fd) { return fsync(fd); }
 void sync(void) {}
 mode_t umask(mode_t m) { return 022; }
 
@@ -724,7 +734,7 @@ int ioctl(int fd, int req, ...)
  * stay in libc and do not enter the kernel's spawn descriptor map. */
 int fcntl(int fd, int cmd, ...)
 {
-	int arg = 0;
+	long arg = 0;
 	switch (cmd) {
 	case F_DUPFD:
 	case F_DUPFD_CLOEXEC:
@@ -733,6 +743,15 @@ int fcntl(int fd, int cmd, ...)
 		va_list ap;
 		va_start(ap, cmd);
 		arg = va_arg(ap, int);
+		va_end(ap);
+		break;
+	}
+	case F_GETLK:
+	case F_SETLK: {
+		if (__oos_is_dirfd(fd)) return ret(dir_state_for(fd) ? -EINVAL : -EBADF);
+		va_list ap;
+		va_start(ap, cmd);
+		arg = (long)va_arg(ap, struct flock *);
 		va_end(ap);
 		break;
 	}

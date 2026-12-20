@@ -1,0 +1,67 @@
+--- a/src/closures.c
++++ b/src/closures.c
+@@ -159,1 +159,1 @@
+-#if FFI_CLOSURES
++#if FFI_CLOSURES && !defined(__ospab__)
+--- a/include/ffi_common.h
++++ b/include/ffi_common.h
+@@ -148,1 +148,7 @@
+-int ffi_tramp_is_present (void *closure) FFI_HIDDEN;
++int ffi_tramp_is_present (void *closure) FFI_HIDDEN;
++
++#ifdef __ospab__
++ffi_status ffi_aeterna_prep_closure (ffi_closure *, ffi_cif *,
++    void (*fun)(ffi_cif *, void *, void **, void *), void *user_data,
++    void *codeloc, void (*target)(void)) FFI_HIDDEN;
++#endif
+--- a/src/x86/ffi64.c
++++ b/src/x86/ffi64.c
+@@ -763,1 +763,2 @@
+-  static const unsigned char trampoline[24] = {
++#ifndef __ospab__
++  static const unsigned char trampoline[24] = {
+@@ -773,2 +774,3 @@
+-  void (*dest)(void);
+-  char *tramp = closure->tramp;
++  char *tramp = closure->tramp;
++#endif
++  void (*dest)(void);
+@@ -788,2 +790,5 @@
+-#if defined(FFI_EXEC_STATIC_TRAMP)
+-  if (ffi_tramp_is_present(closure))
++#ifdef __ospab__
++  return ffi_aeterna_prep_closure (closure, cif, fun, user_data, codeloc, dest);
++#else
++#if defined(FFI_EXEC_STATIC_TRAMP)
++  if (ffi_tramp_is_present(closure))
+@@ -812,2 +817,3 @@
+-  return FFI_OK;
+-}
++  return FFI_OK;
++#endif /* __ospab__ */
++}
+--- a/src/x86/ffiw64.c
++++ b/src/x86/ffiw64.c
+@@ -232,1 +232,2 @@
+-  static const unsigned char trampoline[FFI_TRAMPOLINE_SIZE - 8] = {
++#ifndef __ospab__
++  static const unsigned char trampoline[FFI_TRAMPOLINE_SIZE - 8] = {
+@@ -242,1 +243,2 @@
+-  char *tramp = closure->tramp;
++  char *tramp = closure->tramp;
++#endif
+@@ -253,2 +255,6 @@
+-#if defined(FFI_EXEC_STATIC_TRAMP)
+-  if (ffi_tramp_is_present(closure))
++#ifdef __ospab__
++  return ffi_aeterna_prep_closure (closure, cif, fun, user_data, codeloc,
++                                  ffi_closure_win64);
++#else
++#if defined(FFI_EXEC_STATIC_TRAMP)
++  if (ffi_tramp_is_present(closure))
+@@ -273,2 +279,3 @@
+-  return FFI_OK;
+-}
++  return FFI_OK;
++#endif /* __ospab__ */
++}

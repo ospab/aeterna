@@ -354,6 +354,10 @@ impl AeFs {
 }
 
 impl FileSystem for AeFs {
+    fn sync_path(&self, _path: &str) -> Option<Result<(), ()>> {
+        Some(self.commit(true).then_some(()).ok_or(()))
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
