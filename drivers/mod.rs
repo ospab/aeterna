@@ -28,6 +28,8 @@ pub mod parttab;
 pub mod block;
 pub mod driver_trait;
 pub mod registry;
+pub mod firmware;
+pub mod firmware_vfs;
 
 /// Unified disk info for terminal/installer
 #[derive(Copy, Clone)]
