@@ -4,6 +4,7 @@
 # Run in WSL or Linux after scripts/build-libc.sh. Guide: docs/en/dev/ports.md.
 #
 #   ports/port.sh list                 the recipes
+#   ports/port.sh plan NAME...|all     show build order without downloading or building
 #   ports/port.sh build NAME...|all    download, check, patch, build, pack into ports/out/
 #   ports/port.sh fetch NAME...|all    only download and check the sources
 #   ports/port.sh scan NAME...         build, then name the missing functions the program calls
@@ -60,7 +61,7 @@ load() {
     PORT="$PORTS/$1"
     [ -f "$PORT/recipe.sh" ] || die "no recipe $1 (ports/port.sh list)"
     NAME="$1" VERSION='' REV=0 DESCRIPTION='' LICENSE='' HOMEPAGE='' URL='' SHA256='' TRY=''
-    GUI=tui DEPENDS=() RIGHTS=()
+    GUI=tui DEPENDS=() BUILD_DEPENDS=() RIGHTS=() SOURCE_KIND=tar NEEDS_LIBC=1
     CC="$ROOT/scripts/oos-cc" AR=ar RANLIB=ranlib CFLAGS='-O2 -D__ospab__'
     HOST=x86_64-unknown-none
     unset -f build
@@ -71,11 +72,38 @@ load() {
         [ -n "${!v}" ] || die "$NAME: recipe.sh does not set $v"
     done
     [ "$(type -t build)" = function ] || die "$NAME: recipe.sh has no build()"
+    case "$SOURCE_KIND" in
+        tar|file) ;;
+        *) die "$NAME: SOURCE_KIND must be tar or file" ;;
+    esac
+    case "$NEEDS_LIBC" in
+        0|1) ;;
+        *) die "$NAME: NEEDS_LIBC must be 0 or 1" ;;
+    esac
     ARCHIVE="$SOURCES/${URL##*/}"
     SRC="$WORK/$NAME/src"
     DEST="$WORK/$NAME/dest"
     PKGVER="$VERSION"
     [ "$REV" = 0 ] || PKGVER="$VERSION-$REV"
+}
+
+# Resolve dependencies before fetching anything. Build-only edges are not put in TMT metadata.
+declare -A marks=()
+build_order() {
+    local n="$1" dep edges
+    [[ "$n" =~ ^[a-z0-9][a-z0-9+._-]*$ ]] || die "bad dependency name: $n"
+    case "${marks[$n]:-}" in
+        active) die "dependency cycle: ${2:+$2 -> }$n" ;;
+        done) return 0 ;;
+    esac
+    marks[$n]=active
+    edges="$(load "$n"; printf '%s\n' "${BUILD_DEPENDS[@]}" "${DEPENDS[@]}")" || exit 1
+    while IFS= read -r dep; do
+        [ -n "$dep" ] || continue
+        build_order "$dep" "${2:+$2 -> }$n"
+    done <<< "$edges"
+    marks[$n]=done
+    printf '%s\n' "$n"
 }
 
 fetch() {
@@ -95,7 +123,10 @@ fetch() {
 unpack() {
     rm -rf "${WORK:?}/$NAME"
     mkdir -p "$SRC" "$DEST"
-    tar xf "$ARCHIVE" -C "$SRC" --strip-components=1
+    case "$SOURCE_KIND" in
+        tar) tar xf "$ARCHIVE" -C "$SRC" --strip-components=1 ;;
+        file) install -m 644 "$ARCHIVE" "$SRC/${ARCHIVE##*/}" ;;
+    esac
     local p
     for p in "$PORT"/patches/*.patch; do
         [ -f "$p" ] || continue
@@ -105,7 +136,8 @@ unpack() {
 }
 
 compile() {
-    [ -f "$SYSROOT/lib/libc.a" ] || die "no C library: run scripts/build-libc.sh first"
+    [ "$NEEDS_LIBC" = 0 ] || [ -f "$SYSROOT/lib/libc.a" ] \
+        || die "no C library: run scripts/build-libc.sh first"
     say "building $PKGVER"
     # No "|| die" here either: every failed command of build() has to stop it.
     ( trap '[ $? = 0 ] || echo "port: $NAME: build failed (sources: $SRC)" >&2' EXIT
@@ -157,6 +189,10 @@ missing_functions() {
 
 scan() {
     local found
+    if [ "$NEEDS_LIBC" = 0 ] && [ -z "$(find "$SRC" -name '*.o' -print -quit)" ]; then
+        say "scan: data package, no object files"
+        return
+    fi
     found="$(find "$SRC" -name '*.o' -exec nm -u {} + 2>/dev/null | awk '$1 == "U" { print $2 }' | sort -u \
         | comm -12 - <(missing_functions | sort -u))"
     if [ -z "$(find "$SRC" -name '*.o' -print -quit)" ]; then
@@ -174,9 +210,15 @@ scan() {
 cmd="${1:-}"
 [ $# -gt 0 ] && shift
 case "$cmd" in
-    build|fetch|scan)
+    build|fetch|scan|plan)
         [ $# -gt 0 ] || die "usage: ports/port.sh $cmd NAME..."
         if [ "$1" = all ]; then mapfile -t todo < <(names); set -- "${todo[@]}"; fi
+        if [ "$cmd" != fetch ]; then
+            ordered="$(for n in "$@"; do build_order "$n"; done)"
+            if [ "$cmd" = plan ]; then printf '%s\n' "$ordered"; exit 0; fi
+            mapfile -t todo <<< "$ordered"
+            set -- "${todo[@]}"
+        fi
         for n in "$@"; do
             # A subshell for each recipe: what one sets does not reach the next.
             # Not "( ... ) || exit": inside a tested list the shell ignores "set -e".

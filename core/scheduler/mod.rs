@@ -18,6 +18,8 @@ ring-3 tasks run anywhere until they make a syscall that reaches a legacy subsys
 */
 use crate::arch::x86_64::percpu::{self, MAX_CPUS, NO_SLOT};
 use crate::core::sync::IrqSpinLock;
+use alloc::sync::Arc;
+use core::cell::UnsafeCell;
 use core::sync::atomic::Ordering;
 
 /// Task state
@@ -98,12 +100,42 @@ impl FxArea {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Each published TCB owns one reference. Only TCBs retain references so the
+/// last reap can take ownership after task cleanup.
+#[derive(Debug)]
+struct ProcessResources {
+    /// Assigned on the first successful insertion and kept across task exits.
+    pid: TaskId,
+    cr3: u64,
+    /// Destroy this address space when the last published TCB is reaped.
+    own_cr3: bool,
+    /// Always accessed under SCHED after publication.
+    state: spin::Mutex<ProcessState>,
+    /// Accessed under OBJ. Its address stays stable until the last TCB is reaped.
+    handles: UnsafeCell<crate::core::object::HandleTable>,
+}
+
+// SAFETY: OBJ serializes handle access. After removing a TCB from SCHED, its
+// task_object_cleanup acquires OBJ before its reference can be consumed.
+unsafe impl Sync for ProcessResources {}
+
+#[derive(Debug)]
+struct ProcessState {
+    capabilities: alloc::vec::Vec<Capability>,
+    /// Which files, hosts and programs the capabilities may be used on (core/rights.rs).
+    rights: alloc::sync::Arc<crate::core::rights::Rights>,
+    /// Next free virtual address for mmap in this task's address space (0 = not started).
+    mmap_next: u64,
+    /// Open files (fd 3 and up); closed at process teardown.
+    fds: crate::core::fd::FdTable,
+}
+
+#[derive(Debug)]
 pub struct TaskControlBlock {
     pub pid: TaskId,
     pub priority: Priority,
     pub state: TaskState,
-    pub cr3: u64,
+    resources: Arc<ProcessResources>,
     pub cpu_ticks: u64,
     pub memory_bytes: u64,
     pub stack_pointer: u64,
@@ -112,9 +144,6 @@ pub struct TaskControlBlock {
     pub has_frame: bool,
     pub name: [u8; 24],
     pub name_len: u8,
-    pub capabilities: alloc::vec::Vec<Capability>,
-    /// Which files, hosts and programs the capabilities may be used on (core/rights.rs).
-    pub rights: alloc::sync::Arc<crate::core::rights::Rights>,
     pub preemption_disabled: bool,
     pub med_id: Option<u64>,
     /// Saved x87/SSE state.
@@ -123,10 +152,6 @@ pub struct TaskControlBlock {
     pub kstack_phys: u64,
     /// Top of the kernel stack (HHDM address), loaded into TSS.RSP0 and the syscall stack on switch-in.
     pub kstack_top: u64,
-    /// Next free virtual address for mmap in this task's address space (0 = not started).
-    pub mmap_next: u64,
-    /// Kernel-object handles of this process (see core/object.rs).
-    pub handles: crate::core::object::HandleTable,
     /// Reply object (+1) this task is blocked on inside `ipc_call`; 0 = none.
     pub ipc_wait: u32,
     /// Timer tick at which a Waiting task wakes up on its own; 0 = no deadline.
@@ -134,10 +159,6 @@ pub struct TaskControlBlock {
     /// I/O permission bitmap (bit set = denied) for the ports this process enabled through
     /// IoPortRange handles; loaded into the TSS when it is switched in. Empty = no ports.
     pub io_bitmap: alloc::vec::Vec<u8>,
-    /// Open files (fd 3 and up); closed when the task is reaped (see core/fd.rs).
-    pub fds: crate::core::fd::FdTable,
-    /// The address space was created for this task (not the kernel's): free it on reaping.
-    pub own_cr3: bool,
     /// IA32_FS_BASE of a ring-3 task (thread pointer of the C library); loaded on switch-in.
     pub fs_base: u64,
     /// CPU the task is restricted to (`ANY_CPU` = none).
@@ -147,6 +168,11 @@ pub struct TaskControlBlock {
     pub pin_until_run: bool,
     /// `wake` found the task awake: the next `park` returns at once (no lost wake-up on SMP).
     pub wake_pending: bool,
+    /// User address of the private futex this task is waiting on, or zero.
+    futex_addr: u64,
+    /// Futex deadline, independent of other scheduler wakeups.
+    futex_deadline: u64,
+    futex_timed_out: bool,
     /// CPU that is running the task, or is still leaving its kernel stack (`NO_CPU` = none).
     pub on_cpu: u8,
     /// CPU the task ran on last (for ps / statistics).
@@ -217,6 +243,9 @@ impl SchedState {
                 let pid = self.next_pid;
                 self.next_pid = self.next_pid.wrapping_add(1).max(1);
                 tcb.pid = pid;
+                if tcb.resources.pid == 0 {
+                    Arc::get_mut(&mut tcb.resources).unwrap().pid = pid;
+                }
                 self.tasks[i] = Some(tcb);
                 return Ok(pid);
             }
@@ -256,7 +285,18 @@ fn new_tcb(name: &str, priority: Priority) -> TaskControlBlock {
         pid: 0,
         priority,
         state: TaskState::Ready,
-        cr3: 0,
+        resources: Arc::new(ProcessResources {
+            pid: 0,
+            cr3: 0,
+            own_cr3: false,
+            state: spin::Mutex::new(ProcessState {
+                capabilities: alloc::vec::Vec::new(),
+                rights: Arc::new(crate::core::rights::Rights::full()),
+                mmap_next: 0,
+                fds: crate::core::fd::FdTable::new(),
+            }),
+            handles: UnsafeCell::new(crate::core::object::HandleTable::new()),
+        }),
         cpu_ticks: 0,
         memory_bytes: 0,
         stack_pointer: 0,
@@ -265,24 +305,21 @@ fn new_tcb(name: &str, priority: Priority) -> TaskControlBlock {
         has_frame: false,
         name: task_name,
         name_len,
-        capabilities: alloc::vec::Vec::new(),
-        rights: alloc::sync::Arc::new(crate::core::rights::Rights::full()),
         preemption_disabled: false,
         med_id: None,
         fx: FxArea::initial(),
         kstack_phys: 0,
         kstack_top: 0,
-        mmap_next: 0,
-        handles: crate::core::object::HandleTable::new(),
         ipc_wait: 0,
         wake_at: 0,
         io_bitmap: alloc::vec::Vec::new(),
-        fds: crate::core::fd::FdTable::new(),
-        own_cr3: false,
         fs_base: 0,
         affinity: ANY_CPU,
         pin_until_run: false,
         wake_pending: false,
+        futex_addr: 0,
+        futex_deadline: 0,
+        futex_timed_out: false,
         on_cpu: NO_CPU,
         last_cpu: 0,
     }
@@ -303,8 +340,9 @@ pub fn set_current_fs_base(addr: u64) {
 pub fn init() {
     let mut idle = new_tcb("idle", Priority::Normal);
     idle.state = TaskState::Running;
-    idle.cr3 = current_cr3();
-    idle.capabilities = alloc::vec![Capability::Serial, Capability::System];
+    let resources = Arc::get_mut(&mut idle.resources).unwrap();
+    resources.cr3 = current_cr3();
+    resources.state.get_mut().capabilities = alloc::vec![Capability::Serial, Capability::System];
     // The boot task also runs the console and every legacy kernel subsystem: boot CPU only.
     idle.affinity = 0;
     idle.on_cpu = 0;
@@ -328,8 +366,9 @@ const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 pub fn register_ap_idle(cpu: usize, kernel_cr3: u64) {
     let mut idle = new_tcb("idle", Priority::Idle);
     idle.state = TaskState::Running;
-    idle.cr3 = kernel_cr3;
-    idle.capabilities = alloc::vec![Capability::Serial, Capability::System];
+    let resources = Arc::get_mut(&mut idle.resources).unwrap();
+    resources.cr3 = kernel_cr3;
+    resources.state.get_mut().capabilities = alloc::vec![Capability::Serial, Capability::System];
     idle.affinity = cpu as u8;
     idle.on_cpu = cpu as u8;
     idle.last_cpu = cpu as u8;
@@ -384,7 +423,6 @@ pub fn spawn_named(
     tcb.stack_pointer = stack_pointer;
     tcb.instruction_pointer = entry_point;
     tcb.has_frame = entry_point != 0 && stack_pointer != 0;
-    tcb.capabilities.push(Capability::Serial);
     // Kernel threads call into the legacy subsystems: they stay on the boot CPU.
     tcb.affinity = 0;
 
@@ -393,21 +431,26 @@ pub fn spawn_named(
     } else {
         None
     };
-    tcb.cr3 = own.unwrap_or_else(current_cr3);
-    tcb.own_cr3 = own.is_some();
+    let resources = Arc::get_mut(&mut tcb.resources).unwrap();
+    resources.cr3 = own.unwrap_or_else(current_cr3);
+    resources.own_cr3 = own.is_some();
+    let capabilities = &mut resources.state.get_mut().capabilities;
+    capabilities.push(Capability::Serial);
 
     let mut s = SCHED.lock();
     // Capability manifest enforcement (least-privilege intersection). An empty manifest
     // means minimal rights (Serial only).
     for &requested in manifest {
-        if requested == Capability::Serial || tcb.capabilities.contains(&requested) {
+        if capabilities.contains(&requested) {
             continue;
         }
         let parent_has = s.cur().map_or(false, |p| {
-            p.capabilities.contains(&requested) || p.capabilities.contains(&Capability::System)
+            let state = p.resources.state.lock();
+            state.capabilities.contains(&requested)
+                || state.capabilities.contains(&Capability::System)
         });
         if parent_has {
-            tcb.capabilities.push(requested);
+            capabilities.push(requested);
         }
     }
     let r = s.insert(tcb);
@@ -418,8 +461,8 @@ pub fn spawn_named(
             Some(pid)
         }
         Err(tcb) => {
-            if tcb.own_cr3 {
-                crate::mm::r#virtual::destroy_address_space(tcb.cr3);
+            if tcb.resources.own_cr3 {
+                crate::mm::r#virtual::destroy_address_space(tcb.resources.cr3);
             }
             None
         }
@@ -498,15 +541,18 @@ pub fn spawn_user_task_fds(
     tcb.frame[18] = 0x202; // RFLAGS (IF=1)
     tcb.frame[19] = user_stack;
     tcb.frame[20] = gdt_simple::USER_DS as u64;
-    tcb.cr3 = cr3;
+    let resources = Arc::get_mut(&mut tcb.resources).unwrap();
+    resources.cr3 = cr3;
+    resources.own_cr3 = true;
     tcb.stack_pointer = user_stack;
     tcb.instruction_pointer = entry;
     tcb.has_frame = true;
-    tcb.capabilities = capabilities;
-    tcb.rights = rights;
+    let state = resources.state.get_mut();
+    state.capabilities = capabilities;
+    state.rights = rights;
     tcb.kstack_phys = kstack_phys;
     tcb.kstack_top = kstack_top;
-    tcb.fds = fds;
+    state.fds = fds;
     // A caller that spawns with interrupts off is still setting the task up (handles): no other
     // CPU may start it yet. Pin it to this CPU until it is dispatched for the first time; this
     // CPU cannot run the scheduler before it enables interrupts again.
@@ -539,6 +585,8 @@ pub fn spawn_user_task_fds(
             Some(pid)
         }
         Err(_) => {
+            // The caller still owns cr3 on failure. Dropping the unpublished TCB
+            // releases its rights and descriptors without destroying that space.
             crate::mm::physical::free_frames(kstack_phys, KSTACK_FRAMES);
             None
         }
@@ -572,20 +620,21 @@ pub fn signal_user_pid(pid: TaskId, signal: u32) -> i64 {
 }
 
 pub fn has_capability(cap: Capability) -> bool {
-    SCHED.lock().cur().map_or(false, |t| t.capabilities.contains(&cap))
+    SCHED.lock().cur().map_or(false, |t| t.resources.state.lock().capabilities.contains(&cap))
 }
 
 /// Grant a capability to a task by PID. (Privileged operation)
 pub fn grant_capability(pid: TaskId, cap: Capability) -> bool {
     let mut s = SCHED.lock();
-    let allowed = s.cur().map_or(false, |t| t.capabilities.contains(&Capability::System));
+    let allowed = s.cur().map_or(false, |t| t.resources.state.lock().capabilities.contains(&Capability::System));
     if !allowed {
         return false;
     }
     match s.find(pid) {
         Some(t) => {
-            if !t.capabilities.contains(&cap) {
-                t.capabilities.push(cap);
+            let mut state = t.resources.state.lock();
+            if !state.capabilities.contains(&cap) {
+                state.capabilities.push(cap);
             }
             true
         }
@@ -735,6 +784,7 @@ pub fn thread_name(slot: usize) -> alloc::string::String {
 
 fn apply_signal(task: &mut TaskControlBlock, signal: u32) {
     match signal {
+        0 => {} // Existence and permission probe; do not change the task.
         18 => {
             // SIGCONT: resume a stopped task
             if task.state == TaskState::Waiting {
@@ -789,27 +839,33 @@ fn take_dead_task() -> Option<TaskControlBlock> {
     None
 }
 
-/// Free everything a reaped task owned. Runs without the SCHED lock (it takes PMM, VMM,
-/// OBJ and HEAP). Safe because the task is off the table and was not the running one: its
-/// kernel stack and address space are not in use.
+/// Free task-local state, then release process resources on the final reap.
+/// Runs without SCHED after the task has left both the CPU and the task table.
 fn teardown(t: TaskControlBlock) {
-    let TaskControlBlock { pid, kstack_phys, cr3, own_cr3, handles, ipc_wait, fds, .. } = t;
+    let TaskControlBlock { pid, kstack_phys, resources, ipc_wait, .. } = t;
+    // Taking OBJ also drains any table access that found this TCB before removal.
+    crate::core::object::task_object_cleanup(pid, ipc_wait);
+    if kstack_phys != 0 {
+        crate::mm::physical::free_frames(kstack_phys, KSTACK_FRAMES);
+    }
+
+    let Some(ProcessResources { pid, cr3, own_cr3, handles, state }) = Arc::into_inner(resources) else {
+        return;
+    };
+    let ProcessState { fds, .. } = state.into_inner();
     // Close the descriptors first (pipe ends wake their peers), then tell the process table.
     // Never under SCHED: closing a pipe end takes it (this runs on the boot CPU, lock-free).
     drop(fds);
     crate::core::proc::task_reaped(pid);
-    if kstack_phys != 0 {
-        crate::mm::physical::free_frames(kstack_phys, KSTACK_FRAMES);
-    }
     // Ring-3 tasks and kernel threads with a private space: page tables and owned pages go
     // back to the allocator (the CR3 is no longer active).
-    if kstack_phys != 0 || own_cr3 {
+    if own_cr3 {
         crate::mm::r#virtual::destroy_address_space(cr3);
     }
     // Close its handles (frees its kernel objects) and wake waiters. The rest of the block
     // (open files, FPU image, ...) is dropped on return.
     crate::core::syscall::screen::process_gone(pid);
-    crate::core::object::task_reaped(pid, handles, ipc_wait);
+    crate::core::object::process_object_cleanup(pid, handles.into_inner());
 }
 
 /// Reap up to a few dead tasks. Called at the start of every preemption pass.
@@ -981,6 +1037,104 @@ pub fn wake(pid: TaskId) {
     }
 }
 
+/// Compare and queue while holding SCHED, so a concurrent store followed by a
+/// wake cannot slip between observing the old value and joining the waiters.
+pub fn futex_wait(addr: u64, expected: u32, timeout_ms: u64) -> Result<(), crate::core::syscall::SyscallError> {
+    use crate::arch::x86_64::idt::timer_ticks;
+    use crate::core::syscall::SyscallError;
+
+    let deadline = if timeout_ms == u64::MAX {
+        0
+    } else {
+        // Scheduler ticks are 10 ms. Allow for the partial tick at entry.
+        timer_ticks().saturating_add(timeout_ms.div_ceil(10)).saturating_add(1)
+    };
+    without_interrupts(|| {
+        {
+            let mut s = SCHED.lock();
+            let t = s.cur().ok_or(SyscallError::NoSuchProcess)?;
+            if crate::mm::usercopy::read_atomic_u32(addr)? != expected {
+                return Err(SyscallError::WouldBlock);
+            }
+            if timeout_ms == 0 {
+                return Err(SyscallError::Timeout);
+            }
+            t.futex_addr = addr;
+            t.futex_deadline = deadline;
+            t.futex_timed_out = false;
+        }
+        loop {
+            {
+                let mut s = SCHED.lock();
+                let t = s.cur().ok_or(SyscallError::NoSuchProcess)?;
+                if t.futex_timed_out {
+                    t.futex_timed_out = false;
+                    t.futex_deadline = 0;
+                    t.wake_pending = false;
+                    return Err(SyscallError::Timeout);
+                }
+                if t.futex_addr == 0 {
+                    t.futex_deadline = 0;
+                    t.wake_pending = false;
+                    return Ok(());
+                }
+                if deadline != 0 && timer_ticks() >= deadline {
+                    t.futex_addr = 0;
+                    t.futex_deadline = 0;
+                    return Err(SyscallError::Timeout);
+                }
+            }
+            park(deadline);
+        }
+    })
+}
+
+/// Wake up to `limit` tasks waiting at this address in the caller's address space.
+pub fn futex_wake(addr: u64, limit: u32) -> u32 {
+    let mut kicks = [ANY_CPU; MAX_TASKS];
+    let mut kick_count = 0;
+    let mut woken = 0;
+    {
+        let mut s = SCHED.lock();
+        let Some(cr3) = s.cur().map(|t| t.resources.cr3) else { return 0 };
+        for t in s.tasks.iter_mut().flatten() {
+            if woken == limit {
+                break;
+            }
+            if t.resources.cr3 != cr3 || t.futex_addr != addr || t.state == TaskState::Dead {
+                continue;
+            }
+            if t.futex_deadline != 0 && crate::arch::x86_64::idt::timer_ticks() >= t.futex_deadline {
+                t.futex_addr = 0;
+                t.futex_timed_out = true;
+                if t.state == TaskState::Waiting {
+                    t.state = TaskState::Ready;
+                    t.wake_at = 0;
+                    kicks[kick_count] = t.affinity;
+                    kick_count += 1;
+                } else {
+                    t.wake_pending = true;
+                }
+                continue;
+            }
+            t.futex_addr = 0;
+            woken += 1;
+            if t.state == TaskState::Waiting {
+                t.state = TaskState::Ready;
+                t.wake_at = 0;
+                kicks[kick_count] = t.affinity;
+                kick_count += 1;
+            } else {
+                t.wake_pending = true;
+            }
+        }
+    }
+    for &affinity in &kicks[..kick_count] {
+        kick_for_new_task(affinity);
+    }
+    woken
+}
+
 /// Wake tasks whose park deadline has passed. Called from the timer interrupt.
 fn wake_expired(s: &mut SchedState) {
     let now = crate::arch::x86_64::idt::timer_ticks();
@@ -1004,22 +1158,21 @@ pub fn task_state(pid: TaskId) -> Option<TaskState> {
 
 /// Handle table of the running task.
 ///
-/// The reference outlives the SCHED lock. It is valid because the running task's control
-/// block cannot be reaped, and the table is only touched under the OBJ lock (core/object.rs).
-pub fn current_handles() -> &'static mut crate::core::object::HandleTable {
+/// The object subsystem must hold OBJ for the full borrow.
+pub(super) fn current_handles() -> &'static mut crate::core::object::HandleTable {
     let mut s = SCHED.lock();
     let t = s.cur().expect("current task");
-    // SAFETY: see above; the slot is a fixed address inside the static table.
-    unsafe { &mut *(&mut t.handles as *mut crate::core::object::HandleTable) }
+    // SAFETY: OBJ serializes the borrow, and the running TCB keeps the Arc alive.
+    unsafe { &mut *t.resources.handles.get() }
 }
 
 /// Handle table of task `pid`, if it exists. Same rules as `current_handles`.
-pub fn handles_of(pid: TaskId) -> Option<&'static mut crate::core::object::HandleTable> {
+pub(super) fn handles_of(pid: TaskId) -> Option<&'static mut crate::core::object::HandleTable> {
     let mut s = SCHED.lock();
     let t = s.find(pid)?;
-    // SAFETY: as in `current_handles`; the caller holds OBJ and the task is not being reaped
-    // (reaping needs SCHED and OBJ, and the table is taken out before OBJ is used).
-    Some(unsafe { &mut *(&mut t.handles as *mut crate::core::object::HandleTable) })
+    // SAFETY: OBJ serializes the borrow and the reaper must acquire OBJ after
+    // removing this TCB and before consuming its Arc.
+    Some(unsafe { &mut *t.resources.handles.get() })
 }
 
 /// Run `f` on the running task's file descriptor table. SCHED is held and interrupts are
@@ -1027,28 +1180,29 @@ pub fn handles_of(pid: TaskId) -> Option<&'static mut crate::core::object::Handl
 pub fn with_current_fds<R>(f: impl FnOnce(&mut crate::core::fd::FdTable) -> R) -> R {
     let mut s = SCHED.lock();
     let t = s.cur().expect("current task");
-    f(&mut t.fds)
+    let mut state = t.resources.state.lock();
+    f(&mut state.fds)
 }
 
 /// A task that holds a file open whose path `f` accepts. SCHED is held: `f` only compares.
 pub fn who_has_open(f: &dyn Fn(&str) -> bool) -> Option<TaskId> {
-    SCHED.lock().tasks.iter().flatten().find(|t| t.fds.any_path(f)).map(|t| t.pid)
+    SCHED.lock().tasks.iter().flatten().find(|t| t.resources.state.lock().fds.any_path(f)).map(|t| t.pid)
 }
 
 /// Rights of the running task (core/rights.rs). Before the scheduler starts: everything.
 pub fn current_rights() -> alloc::sync::Arc<crate::core::rights::Rights> {
-    let found = SCHED.lock().cur().map(|t| t.rights.clone());
+    let found = SCHED.lock().cur().map(|t| t.resources.state.lock().rights.clone());
     found.unwrap_or_else(|| alloc::sync::Arc::new(crate::core::rights::Rights::full()))
 }
 
 /// Rights of another task. None: there is no such task.
 pub fn rights_of(pid: u32) -> Option<alloc::sync::Arc<crate::core::rights::Rights>> {
-    SCHED.lock().tasks.iter().flatten().find(|t| t.pid == pid).map(|t| t.rights.clone())
+    SCHED.lock().tasks.iter().flatten().find(|t| t.pid == pid).map(|t| t.resources.state.lock().rights.clone())
 }
 
 /// Replace the rights of the running task (an answer of the user, a login).
 pub fn set_current_rights(r: alloc::sync::Arc<crate::core::rights::Rights>) {
-    let old = SCHED.lock().cur().map(|t| core::mem::replace(&mut t.rights, r));
+    let old = SCHED.lock().cur().map(|t| core::mem::replace(&mut t.resources.state.lock().rights, r));
     drop(old); // outside the lock
 }
 
@@ -1208,17 +1362,18 @@ fn pass(saved_state: *mut u8, fx_area: *mut u8, tick: bool) {
             next.affinity = ANY_CPU;
         }
 
-        if next.cr3 != 0 && next.cr3 != current_cr3() {
+        let cr3 = next.resources.cr3;
+        if cr3 != 0 && cr3 != current_cr3() {
             // Refresh kernel upper-half entries in the target PML4 so that any dynamic
             // kernel mappings added after this task was spawned are visible immediately.
             // Without this, a stale PML4 causes #PF 0x0 (not-present, kernel).
             if crate::mm::r#virtual::is_initialized() {
-                crate::mm::r#virtual::sync_kernel_mappings(next.cr3);
+                crate::mm::r#virtual::sync_kernel_mappings(cr3);
             }
             // Published before the switch: a TLB shootdown that finds this CPU on the old
             // root only sends a flush too many, one that finds the new root gets its flush.
-            me.cur_cr3.store(next.cr3 & ADDR_MASK, Ordering::SeqCst);
-            write_cr3(next.cr3);
+            me.cur_cr3.store(cr3 & ADDR_MASK, Ordering::SeqCst);
+            write_cr3(cr3);
         }
 
         if next.has_frame {
@@ -1260,7 +1415,7 @@ const MMAP_LIMIT: u64 = 0x0000_7000_0000_0000;
 
 /// The current task's address space, if it is a ring-3 task with its own one.
 pub fn current_user_cr3() -> Option<u64> {
-    SCHED.lock().cur().filter(|t| t.kstack_phys != 0).map(|t| t.cr3)
+    SCHED.lock().cur().filter(|t| t.kstack_phys != 0).map(|t| t.resources.cr3)
 }
 
 /// Reserve `pages` pages of virtual address space for mmap in the current ring-3 task.
@@ -1268,15 +1423,16 @@ pub fn current_user_cr3() -> Option<u64> {
 pub fn reserve_user_range(pages: u64) -> Option<u64> {
     let mut s = SCHED.lock();
     let t = s.cur().filter(|t| t.kstack_phys != 0)?;
-    if t.mmap_next == 0 {
-        t.mmap_next = MMAP_BASE;
+    let mut state = t.resources.state.lock();
+    if state.mmap_next == 0 {
+        state.mmap_next = MMAP_BASE;
     }
-    let start = t.mmap_next;
+    let start = state.mmap_next;
     let end = start.checked_add((pages + 1) * crate::mm::physical::FRAME_SIZE)?;
     if end > MMAP_LIMIT {
         return None;
     }
-    t.mmap_next = end;
+    state.mmap_next = end;
     Some(start)
 }
 
@@ -1318,7 +1474,7 @@ pub fn get_tasks(out: &mut [TaskSnapshot]) -> usize {
             pid: task.pid,
             priority: task.priority,
             state: task.state,
-            cr3: task.cr3,
+            cr3: task.resources.cr3,
             cpu_ticks: task.cpu_ticks,
             memory_bytes: task.memory_bytes,
             name: task.name,

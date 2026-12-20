@@ -962,7 +962,10 @@ pub fn sock_poll(fds: u64, count: u64, timeout_ms: u64) -> i64 {
 }
 
 /// 351. 20 bytes to `out`: kind (1 UDP, 2 TCP), state (STATE_*), 2 zero bytes,
-/// local ip[4], local port (u16 LE), remote port (u16 LE), remote ip[4], 4 zero bytes.
+/// local ip[4], local port (u16 LE), remote port (u16 LE), remote ip[4], and for a TCP
+/// connection the bytes queued but not yet acknowledged by the peer (u32 LE). A program
+/// that must not lose data waits for that to reach 0 before `sock_close`, which gives
+/// what is left only 3 s.
 pub fn sock_info(id: u64, out: u64) -> i64 {
     if !can_net() {
         return E::PermissionDenied as i64;
@@ -994,6 +997,9 @@ pub fn sock_info(id: u64, out: u64) -> i64 {
     rec[8..10].copy_from_slice(&lport.to_le_bytes());
     rec[10..12].copy_from_slice(&rport.to_le_bytes());
     rec[12..16].copy_from_slice(&rip);
+    if let Tcp::Stream(c) = tcpk {
+        rec[16..20].copy_from_slice(&(tcp::unacked(c) as u32).to_le_bytes());
+    }
     match usercopy::copy_to_user(out, &rec) {
         Ok(()) => 0,
         Err(e) => uerr(e),

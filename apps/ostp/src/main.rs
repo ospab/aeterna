@@ -95,12 +95,13 @@ fn load_store() -> Result<Store, String> {
 
 fn save_store(st: &Store) -> Result<(), String> {
     let _ = liboos::fs::mkdir(DIR);
-    let tmp = format!("{SUBS_PATH}.new");
+    let tmp = format!("{SUBS_PATH}.new.{}", liboos::getpid());
     if !liboos::fs::write_file(&tmp, st.to_json().as_bytes()) {
         return Err(format!("cannot write {tmp}"));
     }
-    let _ = liboos::fs::remove(SUBS_PATH);
+    // Rename replaces the old file in the same VFS. Keep it intact if rename fails.
     if !liboos::fs::rename(&tmp, SUBS_PATH) {
+        let _ = liboos::fs::remove(&tmp);
         return Err(format!("cannot replace {SUBS_PATH}"));
     }
     Ok(())

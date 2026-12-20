@@ -47,6 +47,34 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
     Some(data)
 }
 
+/// Read a procfs file into memory, preserving the kernel error code.
+pub fn read_proc(path: &str) -> Result<Vec<u8>, i64> {
+    let fd = crate::open(path, crate::O_READ);
+    if fd < 0 {
+        return Err(fd);
+    }
+
+    let fd = fd as u64;
+    let mut data = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        let n = crate::read(fd, &mut buf);
+        if n < 0 {
+            crate::close(fd);
+            return Err(n);
+        }
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n as usize]);
+    }
+    let close_result = crate::close(fd);
+    if close_result < 0 {
+        return Err(close_result);
+    }
+    Ok(data)
+}
+
 /// Write bytes to a file (creates or replaces).
 pub fn write_file(path: &str, data: &[u8]) -> bool {
     let fd = crate::open(path, crate::O_WRITE);

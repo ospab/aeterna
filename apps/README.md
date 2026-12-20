@@ -28,10 +28,13 @@ Package manifest (`apps/pkg/<name>.toml`): name, version, description, arch, dep
 Packages in `dist/` are named `<name>-<version>.tmt`. `c-examples` is packed only
 after `apps/c-examples/build.sh` has built it. Programs of others (`lua`) come from `ports/`
 (docs/en/dev/ports.md). `./build.sh` puts the
-files named in `ISO_PACKAGES` on the ISO, at most 13 (docs/en/building.md).
+files named in `ISO_PACKAGES` on the ISO as one boot module (docs/en/building.md).
 
 ## Run
-`tomato install dist/x.tmt` (or `tomato install x` from a repository), then type the name: plum
+`apps/dist/` is on the build host. Put the `.tmt` on media readable by the guest and run
+`tomato install /path/to/x.tmt`, or use `tomato update` and `tomato install x` from a repository.
+A recipe in `ports/` is not automatically included in the ISO or published to a repository.
+Then type the name: plum
 looks in `$PATH` and runs ELF files as ring-3 processes; Ctrl+C kills them. Programs write to the
 console, read the keyboard as standard input, and can take over the screen, the raw keyboard and
 the sound card (see docs/en/dev/liboos.md).

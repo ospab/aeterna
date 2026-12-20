@@ -12,8 +12,10 @@ SHA256=
 # A command that shows in ospab.os that the port works.
 TRY='program --version'
 
-# Packages this one needs, and what the program may do without a question (docs/en/rights.md).
+# Build-only recipes and runtime package dependencies for Tomato.
+BUILD_DEPENDS=()
 DEPENDS=()
+# What the program may do without a question (docs/en/rights.md).
 RIGHTS=()
 
 # Runs in the unpacked source. Files for the package go to put [-x] FILE /path/in/the/system.

@@ -140,8 +140,8 @@ pub struct TomatoGuiApp {
     /// Name of the selected package: it stays selected when the list changes.
     current: Option<String>,
     tab: usize,
-    /// The command that runs and what is said when it is done.
-    job: Option<(u32, String)>,
+    /// The command that is running.
+    job: Option<u32>,
     dialog: Option<(DialogId, String)>,
 }
 
@@ -169,9 +169,6 @@ impl TomatoGuiApp {
         let at = self.shown.iter().position(|&i| Some(&self.packages[i].name) == self.current.as_ref()).or(if self.shown.is_empty() { None } else { Some(0) });
         ui.set_selected(self.list, at);
         self.current = at.map(|a| self.packages[self.shown[a]].name.clone());
-        if self.job.is_none() && !self.packages.iter().any(|p| p.offered.is_some()) {
-            ui.set_text(self.status, "Only installed packages are known. “Update the list” asks the repository for the rest.");
-        }
         self.details(cx);
     }
 
@@ -181,7 +178,16 @@ impl TomatoGuiApp {
         let Some(ui) = cx.ui(self.win) else { return };
         ui.set_enabled(self.update, idle);
         let Some(p) = p else {
-            ui.set_text(self.name, if self.tab == 2 { "Everything is up to date" } else { "Nothing found" });
+            let empty = if self.tab != 2 {
+                "Nothing found"
+            } else if !self.packages.iter().any(|p| p.offered.is_some()) {
+                "Update status unknown. Update the list first."
+            } else if !ui.text(self.search).trim().is_empty() {
+                "No matching updates"
+            } else {
+                "No updates found in the cached list"
+            };
+            ui.set_text(self.name, empty);
             for n in [self.version, self.about, self.more] { ui.set_text(n, ""); }
             for n in [self.get, self.drop, self.open] { ui.set_visible(n, false); }
             return;
@@ -209,12 +215,12 @@ impl TomatoGuiApp {
         ui.set_enabled(self.drop, idle);
     }
 
-    /// Run tomato. `doing` is shown meanwhile, `done` after success.
-    fn tomato(&mut self, cx: &mut Ctx, args: &[&str], doing: &str, done: String) {
+    /// Run tomato and display its own output when it finishes.
+    fn tomato(&mut self, cx: &mut Ctx, args: &[&str], doing: &str) {
         let mut argv = vec!["tomato"];
         argv.extend_from_slice(args);
         let msg = match cx.platform().run(&argv) {
-            Some(id) => { self.job = Some((id, done)); doing }
+            Some(id) => { self.job = Some(id); doing }
             None => "The command tomato could not be started",
         };
         if let Some(ui) = cx.ui(self.win) { ui.set_text(self.status, msg); }
@@ -289,12 +295,12 @@ impl Application for TomatoGuiApp {
                 self.details(cx);
             }
             AppEvent::Action(Action::Clicked(n)) if *n == self.update => {
-                self.tomato(cx, &["update"], "Asking the repository…", "The list is up to date".into());
+                self.tomato(cx, &["update"], "Asking the repository…");
             }
             AppEvent::Action(Action::Clicked(n)) => {
                 let Some(p) = self.selected().cloned() else { return };
                 if *n == self.get {
-                    self.tomato(cx, &["install", &p.name, "-y"], &format!("Installing {}…", p.name), format!("{} is installed", p.name));
+                    self.tomato(cx, &["install", &p.name, "-y"], &format!("Installing {}…", p.name));
                 } else if *n == self.drop {
                     let msg = format!("{} and its {} files will be removed.", p.name, p.files.len());
                     self.dialog = Some((cx.confirm(win, "Remove", &msg, "Remove", true), p.name));
@@ -305,7 +311,7 @@ impl Application for TomatoGuiApp {
             AppEvent::Dialog(id, res) => {
                 if let Some((_, name)) = self.dialog.take_if(|d| d.0 == *id) {
                     if *res == DialogResult::Ok {
-                        self.tomato(cx, &["remove", &name], &format!("Removing {}…", name), format!("{} was removed", name));
+                        self.tomato(cx, &["remove", &name], &format!("Removing {}…", name));
                     }
                 }
             }
@@ -314,14 +320,18 @@ impl Application for TomatoGuiApp {
     }
 
     fn tick(&mut self, cx: &mut Ctx) {
-        let Some((id, _)) = &self.job else { return };
-        let Some((_, out)) = cx.platform().poll(*id) else { return };
-        let Some((_, done)) = self.job.take() else { return };
+        let Some(id) = self.job else { return };
+        let Some((status, out)) = cx.platform().poll(id) else { return };
+        self.job = None;
         // tomato reports a failure in words, not with its exit status.
         let error = out.lines().rev().find(|l| l.contains("tomato: ") && !l.contains("warning"));
+        let last = last_line(&out);
         let msg = match error {
             Some(l) => last_line(l),
-            None => done,
+            None if status != 0 && last.is_empty() => format!("tomato exited with status {}", status),
+            None if status != 0 => format!("tomato exited with status {}: {}", status, last),
+            None if last.is_empty() => "tomato returned no result".into(),
+            None => last,
         };
         if let Some(ui) = cx.ui(self.win) { ui.set_text(self.status, &msg); }
         self.reload(cx);

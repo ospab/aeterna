@@ -1,0 +1,49 @@
+--- a/Modules/socketmodule.c
++++ b/Modules/socketmodule.c
+@@ -407,6 +407,16 @@
+ 
+ #include <stddef.h>
+ 
++#if defined(__ospab__)
++/* The SDK can scatter/gather data but does not support ancillary data.
++   CPython uses CMSG_LEN to enable sendmsg/recvmsg and fd passing. */
++#  undef CMSG_LEN
++#  undef CMSG_SPACE
++#  undef SCM_RIGHTS
++#  undef AF_PACKET
++#  undef PF_PACKET
++#endif
++
+ #ifndef O_NONBLOCK
+ # define O_NONBLOCK O_NDELAY
+ #endif
+@@ -7006,6 +7016,16 @@
+     }
+ 
+     memset(&hints, 0, sizeof(hints));
++#if defined(__ospab__)
++    /* musl can still return IPv6 literals and wildcard addresses on
++       an IPv4-only kernel. Do not return an unusable socket family. */
++    if (family == AF_UNSPEC) {
++        family = AF_INET;
++    } else if (family != AF_INET) {
++        set_gaierror(get_module_state(self), EAI_FAMILY);
++        goto err;
++    }
++#endif
+     hints.ai_family = family;
+     hints.ai_socktype = socktype;
+     hints.ai_protocol = protocol;
+--- a/Modules/socketmodule.h
++++ b/Modules/socketmodule.h
+@@ -139,6 +139,10 @@
+ # include <net/if.h>
+ #endif
+ 
++#if defined(__ospab__)
++/* The SDK has this musl header, but the kernel has no packet sockets. */
++# undef HAVE_NETPACKET_PACKET_H
++#endif
+ #ifdef HAVE_NETPACKET_PACKET_H
+ # include <sys/ioctl.h>
+ # include <netpacket/packet.h>

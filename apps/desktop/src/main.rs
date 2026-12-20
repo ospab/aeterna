@@ -75,7 +75,13 @@ impl Platform for System {
     fn list_dir(&mut self, path: &str) -> Option<Vec<DirItem>> {
         Some(liboos::fs::read_dir(path)?.into_iter().map(|e| DirItem { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
     }
-    fn read_file(&mut self, path: &str) -> Option<Vec<u8>> { liboos::fs::read_file(path) }
+    fn read_file(&mut self, path: &str) -> Option<Vec<u8>> {
+        if path.starts_with("/proc/") {
+            liboos::fs::read_proc(path).ok()
+        } else {
+            liboos::fs::read_file(path)
+        }
+    }
     fn write_file(&mut self, path: &str, data: &[u8]) -> bool { liboos::fs::write_file(path, data) }
     fn rename(&mut self, from: &str, to: &str) -> bool { liboos::fs::rename(from, to) }
     fn remove(&mut self, path: &str) -> bool { liboos::fs::remove(path) }

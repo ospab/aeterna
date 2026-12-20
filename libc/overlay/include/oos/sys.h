@@ -62,6 +62,11 @@ extern "C" {
 #define OOS_SYS_SOCKETPAIR    420
 #define OOS_SYS_SET_FS_BASE   380
 #define OOS_SYS_CLOCK_REAL_NS 381
+#define OOS_SYS_FUTEX_WAIT    382
+#define OOS_SYS_FUTEX_WAKE    383
+#define OOS_SYS_THREAD_CREATE 384
+#define OOS_SYS_THREAD_EXIT   385
+#define OOS_SYS_THREAD_JOIN   386
 
 /* ---- kernel error codes (negated in the result) ---- */
 #define OOS_E_INVALID_SYSCALL  1

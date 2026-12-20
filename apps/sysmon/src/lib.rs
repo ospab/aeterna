@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use data::{fmt_bytes, fmt_uptime, Monitor, Sort, HISTORY};
+use data::{fmt_bytes, fmt_pct, fmt_rate, fmt_tsc, fmt_uptime, fmt_usage, Monitor, Sort, HISTORY};
 use oos_ui::app::{Action, AppEvent, AppInfo, Application, Ctx, WindowSpec};
 use oos_ui::color::Color;
 use oos_ui::geom::{Insets, Rect};
@@ -153,10 +153,6 @@ impl<'a> Gfx<'a> {
     }
 }
 
-fn pct(pm: u32) -> String {
-    format!("{}.{}%", pm / 10, pm % 10)
-}
-
 impl SysmonApp {
     fn refresh(&mut self, cx: &mut Ctx) {
         let now = cx.platform().uptime_ms();
@@ -181,8 +177,8 @@ impl SysmonApp {
                     format!("{}", p.pid),
                     p.name.clone(),
                     p.state.clone(),
-                    format!("{}.{}", p.cpu_pm / 10, p.cpu_pm % 10),
-                    format!("{}", p.mem_kb / 1024),
+                    fmt_pct(p.cpu_pm),
+                    format!("{}", p.mem_kb),
                     format!("{}", p.threads),
                 ];
                 let refs: Vec<&str> = cells.iter().map(|s| s.as_str()).collect();
@@ -203,12 +199,13 @@ impl SysmonApp {
             }
         }
         let m = &self.mon;
+        let procs = if m.procs_available { format!("{} processes", m.procs.len()) }
+            else { String::from("Process data unavailable") };
         let s = format!(
-            "{} processes   CPU {}   Memory {} / {} MiB   Up {}",
-            m.procs.len(),
-            pct(m.cpu_pm),
-            m.mem_used_kb / 1024,
-            m.mem_total_kb / 1024,
+            "{}   CPU {}   Memory {}   Up {}",
+            procs,
+            fmt_pct(m.cpu_pm),
+            fmt_usage(m.mem_kb, 1024, "MiB"),
             fmt_uptime(m.uptime_s)
         );
         ui.set_text(self.status, &s);
@@ -222,14 +219,14 @@ impl SysmonApp {
         let half = (w - 12) / 2;
         let cpu: Vec<u64> = m.cpu_hist.iter().map(|&v| v as u64).collect();
         let mem: Vec<u64> = m.mem_hist.iter().map(|&v| v as u64).collect();
-        g.graph(0, 0, half, 150, "CPU", &pct(m.cpu_pm), &cpu, 1000, col.accent_text);
-        g.graph(half + 12, 0, half, 150, "Memory", &format!("{} / {} MiB", m.mem_used_kb / 1024, m.mem_total_kb / 1024), &mem, 1000, col.success);
+        g.graph(0, 0, half, 150, "CPU", &fmt_pct(m.cpu_pm), &cpu, 1000, col.accent_text);
+        g.graph(half + 12, 0, half, 150, "Memory", &fmt_usage(m.mem_kb, 1024, "MiB"), &mem, 1000, col.success);
         g.card(0, 162, w, 110);
         let model = if m.cpu_model.is_empty() { "unknown CPU" } else { m.cpu_model.as_str() };
         g.text(12, 170, model, 14, col.text, true);
-        let l1 = format!("{} MHz (TSC)   uptime {}   {} processes", m.cpu_mhz, fmt_uptime(m.uptime_s), m.procs.len());
+        let l1 = format!("{}   uptime {}   {}", fmt_tsc(m.cpu_mhz), fmt_uptime(m.uptime_s), procs);
         g.text(12, 192, &l1, 13, col.text_secondary, false);
-        let l2 = format!("Kernel heap {} / {} KiB", m.heap_used_kb, m.heap_total_kb);
+        let l2 = format!("Kernel heap {}", fmt_usage(m.heap_kb, 1, "KiB"));
         g.text(12, 212, &l2, 13, col.text_secondary, false);
         g.text(12, 232, "Load is the share of timer ticks spent outside the idle task.", 12, col.text_disabled, false);
         g.c.height = 280;
@@ -242,8 +239,8 @@ impl SysmonApp {
             Some(n) => {
                 let half = (w - 12) / 2;
                 let max = m.rx_hist.iter().chain(m.tx_hist.iter()).copied().max().unwrap_or(0).max(1024);
-                g.graph(0, 0, half, 150, "Receive", &format!("{}/s", fmt_bytes(n.rx_bps)), &m.rx_hist, max, col.accent_text);
-                g.graph(half + 12, 0, half, 150, "Send", &format!("{}/s", fmt_bytes(n.tx_bps)), &m.tx_hist, max, col.warning);
+                g.graph(0, 0, half, 150, "Receive", &fmt_rate(n.rx_bps), &m.rx_hist, max, col.accent_text);
+                g.graph(half + 12, 0, half, 150, "Send", &fmt_rate(n.tx_bps), &m.tx_hist, max, col.warning);
                 g.card(0, 162, w, 100);
                 g.text(12, 170, &format!("{}  link {}", n.iface, if n.link_up { "up" } else { "down" }), 14, col.text, true);
                 g.text(12, 192, &format!("Received {} in {} packets", fmt_bytes(n.rx_bytes), n.rx_packets), 13, col.text_secondary, false);
@@ -252,7 +249,8 @@ impl SysmonApp {
             }
             None => {
                 g.card(0, 0, w, 60);
-                g.text(12, 20, "No network interface is up.", 14, col.text_secondary, false);
+                let info = if m.net_available { "No active network interface." } else { "Network data unavailable." };
+                g.text(12, 20, info, 14, col.text_secondary, false);
             }
         }
         g.c.height = 280;
@@ -263,14 +261,14 @@ impl SysmonApp {
         let mut g = Gfx::new(&theme);
         let half = (w - 12) / 2;
         let max = m.disk_r_hist.iter().chain(m.disk_w_hist.iter()).copied().max().unwrap_or(0).max(4096);
-        let rn = m.disk_r_hist.last().copied().unwrap_or(0);
-        let wn = m.disk_w_hist.last().copied().unwrap_or(0);
-        g.graph(0, 0, half, 150, "Read", &format!("{}/s", fmt_bytes(rn)), &m.disk_r_hist, max, col.accent_text);
-        g.graph(half + 12, 0, half, 150, "Write", &format!("{}/s", fmt_bytes(wn)), &m.disk_w_hist, max, col.warning);
+        let (rn, wn) = m.disk_rates();
+        g.graph(0, 0, half, 150, "Read", &fmt_rate(rn), &m.disk_r_hist, max, col.accent_text);
+        g.graph(half + 12, 0, half, 150, "Write", &fmt_rate(wn), &m.disk_w_hist, max, col.warning);
         let mut y = 162;
         if m.disks.is_empty() {
             g.card(0, y, w, 50);
-            g.text(12, y + 16, "No disks found.", 14, col.text_secondary, false);
+            let info = if m.disks_available { "No disks found." } else { "Disk data unavailable." };
+            g.text(12, y + 16, info, 14, col.text_secondary, false);
             y += 62;
         }
         for d in &m.disks {
@@ -280,9 +278,10 @@ impl SysmonApp {
                 12,
                 y + 32,
                 &format!(
-                    "read {} ({} ops)   write {} ({} ops)   now {}/s read, {}/s write",
-                    fmt_bytes(d.sectors_read * 512), d.reads, fmt_bytes(d.sectors_written * 512), d.writes,
-                    fmt_bytes(d.read_bps), fmt_bytes(d.write_bps)
+                    "read {} ({} ops)   write {} ({} ops)   now {} read, {} write",
+                    fmt_bytes(d.sectors_read.saturating_mul(512)), d.reads,
+                    fmt_bytes(d.sectors_written.saturating_mul(512)), d.writes,
+                    fmt_rate(d.read_bps), fmt_rate(d.write_bps)
                 ),
                 12,
                 col.text_secondary,
@@ -347,8 +346,8 @@ impl Application for SysmonApp {
             Column::new("PID", Length::Px(56)),
             Column::new("Name", Length::Fill(1)),
             Column::new("State", Length::Px(80)),
-            Column::new("CPU %", Length::Px(64)).right(),
-            Column::new("Mem MiB", Length::Px(76)).right(),
+            Column::new("CPU share", Length::Px(80)).right(),
+            Column::new("Charged KiB", Length::Px(96)).right(),
             Column::new("Thr", Length::Px(44)).right(),
         ];
         self.proc_list = ui.list(self.page_procs, cols, true, Vec::new(), 26);

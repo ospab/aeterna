@@ -21,6 +21,7 @@ const TSD0: u16 = 0x10;
 const TSAD0: u16 = 0x20;
 const RBSTART: u16 = 0x30;
 const CMD: u16 = 0x37;
+const CMD_RESET: u8 = 0x10;
 const CAPR: u16 = 0x38;
 const IMR: u16 = 0x3C;
 const ISR: u16 = 0x3E;
@@ -78,12 +79,18 @@ fn main(d: Driver) -> i32 {
 
     unsafe {
         outb(io + CONFIG1, 0);
-        outb(io + CMD, 0x10);
+        outb(io + CMD, CMD_RESET);
         let mut n = 0;
-        while inb(io + CMD) & 0x10 != 0 && n < 1000 {
+        while inb(io + CMD) & CMD_RESET != 0 && n < 1000 {
             sleep_ms(1);
             n += 1;
         }
+    }
+    // SAFETY: the PCI command port is within the enabled I/O BAR.
+    if unsafe { inb(io + CMD) } & CMD_RESET != 0 {
+        log!("device reset timed out");
+        d.failed("reset timeout");
+        return 1;
     }
     let mut mac = [0u8; 6];
     for (i, m) in mac.iter_mut().enumerate() {

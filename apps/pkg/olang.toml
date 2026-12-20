@@ -1,5 +1,5 @@
 name = "olang"
-version = "0.1.0"
+version = "0.1.1"
 description = "olang interpreter (ol): scripts and REPL, no JIT, no networking yet"
 arch = "x86_64"
 depends = []

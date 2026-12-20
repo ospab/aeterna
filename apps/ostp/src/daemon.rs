@@ -28,6 +28,8 @@ const READ_CHUNK: usize = 16 * 1024;
 /// Hold at most this much for a program that reads slowly before reading more from the
 /// server (with flow control the server stops on its own at 8 MiB).
 const MAX_TO_CLIENT: usize = 1024 * 1024;
+/// Longest wait for a program to take the last bytes of a closed stream.
+const DRAIN_LIMIT_MS: u64 = 60_000;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum State {
@@ -56,6 +58,8 @@ struct Client {
     reply: Vec<u8>,
     /// Stream data for the program, not yet written.
     down: VecDeque<u8>,
+    /// When everything was handed to the kernel in `Draining` (ms).
+    drain_since: Option<u64>,
     done: bool,
 }
 
@@ -209,7 +213,14 @@ pub fn run(server: &Server, label: &str, proxy_addr: Addr) -> i32 {
         }
         let polled_clients = clients.len();
         let client_fds = fds.len() - polled_clients;
-        let wait = if clients.iter().any(|c| !c.up.is_empty() || c.done) { 0 } else { s.next_wakeup_ms() };
+        let wait = if clients.iter().any(|c| !c.up.is_empty() || c.done) {
+            0
+        } else if clients.iter().any(|c| c.drain_since.is_some()) {
+            // A send queue is emptying; nothing to poll for, look again next tick.
+            10
+        } else {
+            s.next_wakeup_ms()
+        };
         if let Err(c) = net::poll(&mut fds, wait) {
             println!("ostp: poll failed: {}", errtext(c));
             break;
@@ -322,6 +333,7 @@ pub fn run(server: &Server, label: &str, proxy_addr: Addr) -> i32 {
                     up: Vec::new(),
                     reply: Vec::new(),
                     down: VecDeque::new(),
+                    drain_since: None,
                     done: false,
                 }),
                 Err(_) => break,
@@ -419,7 +431,16 @@ pub fn run(server: &Server, label: &str, proxy_addr: Addr) -> i32 {
                 }
             }
             if c.state == State::Draining && !c.pending_out() {
-                c.done = true;
+                // Close only once the kernel has delivered what we wrote: `sock_close`
+                // gives a TCP send queue 3 s and drops the rest.
+                let since = *c.drain_since.get_or_insert(now);
+                let delivered = match c.sock.info() {
+                    Ok(i) => i.unacked == 0 || !matches!(i.state, net::STATE_CONNECTED | net::STATE_PEER_CLOSED),
+                    Err(_) => true,
+                };
+                if delivered || now.saturating_sub(since) > DRAIN_LIMIT_MS {
+                    c.done = true;
+                }
             }
         }
         // Peers that vanished (reset) while their socket was polled.

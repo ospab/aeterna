@@ -67,6 +67,10 @@ fn bench_workload() -> f64 {
 }
 
 fn run_bench(iters: usize) -> bool {
+    if iters == 0 {
+        liboos::println!("testbox: iterations must be a positive integer");
+        return false;
+    }
     liboos::println!("=== testbox bench ({} iterations) ===", iters);
     liboos::println!("Measuring CPU cycle latency (TSC) and scheduler jitter...");
 
@@ -77,7 +81,7 @@ fn run_bench(iters: usize) -> bool {
 
     let mut min_cycles: u64 = u64::MAX;
     let mut max_cycles: u64 = 0;
-    let mut sum_cycles: u64 = 0;
+    let mut sum_cycles: u128 = 0;
 
     let t_total_start = tsc_start();
     for _ in 0..iters {
@@ -88,12 +92,12 @@ fn run_bench(iters: usize) -> bool {
 
         if diff < min_cycles { min_cycles = diff; }
         if diff > max_cycles { max_cycles = diff; }
-        sum_cycles += diff;
+        sum_cycles += u128::from(diff);
     }
     let t_total_end = tsc_stop();
     let total_elapsed = t_total_end.saturating_sub(t_total_start);
 
-    let avg = if iters > 0 { sum_cycles / (iters as u64) } else { 0 };
+    let avg = sum_cycles / (iters as u128);
     let jitter = max_cycles.saturating_sub(min_cycles);
 
     liboos::println!("Results:");
@@ -159,44 +163,51 @@ fn run_mem() -> bool {
 
 fn run_fs() -> bool {
     liboos::println!("=== testbox VFS test ===");
-    let test_path = "/tmp/testbox_io.tmp";
+    let test_path = alloc::format!("/tmp/testbox_io_{}.tmp", liboos::getpid());
     let test_data = b"Hello from testbox Ring-3 VFS test!\n";
 
+    if liboos::fs::stat(&test_path).is_some() {
+        liboos::println!("[-] FAIL: test path already exists: {}", test_path);
+        return false;
+    }
     liboos::println!("[+] Writing test file: {}", test_path);
-    let fd = liboos::open(test_path, liboos::O_WRITE);
+    let fd = liboos::open(&test_path, liboos::O_WRITE);
     if fd < 0 {
         liboos::println!("[-] FAIL: open(O_WRITE) returned error {}", fd);
         return false;
     }
-    let written = liboos::write(fd as u64, test_data);
-    liboos::close(fd as u64);
+    let io_ok = (|| {
+        let written = liboos::write(fd as u64, test_data);
+        let closed = liboos::close(fd as u64);
+        if written != test_data.len() as i64 || closed != 0 {
+            liboos::println!("[-] FAIL: wrote {} of {} bytes; close returned {}",
+                written, test_data.len(), closed);
+            return false;
+        }
 
-    if written != test_data.len() as i64 {
-        liboos::println!("[-] FAIL: write returned {} expected {}", written, test_data.len());
-        return false;
+        liboos::println!("[+] Reading back test file: {}", test_path);
+        let fd2 = liboos::open(&test_path, liboos::O_READ);
+        if fd2 < 0 {
+            liboos::println!("[-] FAIL: open(O_READ) returned error {}", fd2);
+            return false;
+        }
+        let mut buf = [0u8; 64];
+        let nread = liboos::read(fd2 as u64, &mut buf);
+        let closed = liboos::close(fd2 as u64);
+        if nread != test_data.len() as i64 || &buf[..test_data.len()] != test_data || closed != 0 {
+            liboos::println!("[-] FAIL: readback or close failed");
+            return false;
+        }
+        true
+    })();
+
+    let removed = liboos::fs::remove(&test_path);
+    if !removed {
+        liboos::println!("[-] FAIL: could not remove {}", test_path);
     }
-    liboos::println!("[+] Wrote {} bytes", written);
-
-    liboos::println!("[+] Reading back test file: {}", test_path);
-    let fd2 = liboos::open(test_path, liboos::O_READ);
-    if fd2 < 0 {
-        liboos::println!("[-] FAIL: open(O_READ) returned error {}", fd2);
-        return false;
-    }
-    let mut buf = [0u8; 64];
-    let nread = liboos::read(fd2 as u64, &mut buf);
-    liboos::close(fd2 as u64);
-
-    if nread < 0 || nread as usize != test_data.len() || &buf[..nread as usize] != test_data {
-        liboos::println!("[-] FAIL: readback verification failed");
-        return false;
-    }
-    liboos::println!("[+] Readback verified successfully");
-
-    liboos::println!("[+] Cleaning up test file...");
-    liboos::fs::remove(test_path);
-    liboos::println!("  Status: PASSED\n");
-    true
+    let ok = io_ok && removed;
+    liboos::println!("  Status: {}\n", if ok { "PASSED" } else { "FAILED" });
+    ok
 }
 
 /// Hidden kernel self-test syscall (360). Ids: 1 heap, 2 sched, 3 net,
@@ -218,7 +229,15 @@ fn run_kheap() -> bool { kernel_test("kheap", 1) }
 fn run_sched() -> bool { kernel_test("sched", 2) }
 fn run_net() -> bool { kernel_test("net", 3) }
 fn run_audio() -> bool { kernel_test("audio", 4) }
-fn run_netdiag() -> bool { kernel_test("netdiag", 6) }
+fn run_netdiag() -> bool {
+    let r = unsafe { liboos::sys::syscall2(SYS_SELFTEST, 6, 0) };
+    if r != 0 {
+        liboos::println!("testbox: netdiag did not complete (status {})", r);
+        return false;
+    }
+    liboos::println!("netdiag completed; see COM1 for the report. Connectivity is not graded.");
+    true
+}
 
 fn print_help() {
     liboos::println!("testbox - ospab.os test suite and benchmark runner");
@@ -250,10 +269,15 @@ fn main(args: liboos::Args) -> i32 {
 
     match cmd {
         "bench" => {
-            let iters = if argv.len() > 2 {
-                argv[2].parse::<usize>().unwrap_or(DEFAULT_BENCH_ITERS)
-            } else {
-                DEFAULT_BENCH_ITERS
+            let iters = match argv.get(2) {
+                None => DEFAULT_BENCH_ITERS,
+                Some(s) => match s.parse::<usize>() {
+                    Ok(n) if n > 0 => n,
+                    _ => {
+                        liboos::println!("testbox: iterations must be a positive integer");
+                        return 2;
+                    }
+                },
             };
             if run_bench(iters) { 0 } else { 1 }
         }

@@ -115,6 +115,8 @@ pub fn encode_status(code: i64) -> i64 {
 pub fn task_reaped(pid: u32) {
     // The exit log is under SCHED, which ranks above PROC: read it first.
     let code = scheduler::exit_code(pid).unwrap_or(EXIT_KILLED);
+    // The task is off CPU. Release its in-flight I/O references before notifying waiters.
+    crate::fs::reap_ofd_refs(pid);
     let wake_parent = {
         let mut g = TABLE.lock();
         let sub = if g.subreaper != pid { g.subreaper } else { 0 };
