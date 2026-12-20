@@ -14,6 +14,11 @@ bash ports/port.sh build curl wget libpng pngcheck
 Install the package in ospab.os with `tomato install` and run the recipe's guest check. For a
 library, run a consumer or a small test program linked against that library.
 
+Save the guest output of `rights log PROGRAM` and run
+`bash ports/rights-audit.sh PROGRAM guest.log /home/live` on the build host.
+Review its suggested `RIGHTS` before using them in a recipe. The script reports
+refusals separately. It only sees actions and programs recorded in the supplied log.
+
 See the recipe guide and list of ports in [English](../docs/en/dev/ports.md) or
 [Russian](../docs/ru/dev/ports.md). Native apps follow [`apps/README.md`](../apps/README.md).
 The musl overlay in `libc/` builds the common C SDK, not a standalone app. The optional
