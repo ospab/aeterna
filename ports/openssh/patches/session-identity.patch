@@ -1,0 +1,27 @@
+--- a/misc.c
++++ b/misc.c
+@@ -541,3 +541,24 @@
++#ifdef __ospab__
++/* The shell supplies the current session identity. The system account
++ * file has a native format, and the libc UID is a placeholder. */
++struct passwd *
++__wrap_getpwuid(uid_t uid)
++{
++	static struct passwd session;
++
++	session.pw_name = getenv("USER");
++	session.pw_dir = getenv("HOME");
++	if (uid != getuid() || session.pw_name == NULL ||
++	    *session.pw_name == '\0' || session.pw_dir == NULL ||
++	    session.pw_dir[0] != '/')
++		return NULL;
++	session.pw_uid = uid;
++	session.pw_gid = getgid();
++	session.pw_shell = "/bin/sh";
++	return &session;
++}
++#endif
++
+ struct passwd *
+ pwcopy(struct passwd *pw)
+ {

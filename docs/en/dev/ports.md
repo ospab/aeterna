@@ -30,6 +30,7 @@ there is not downloaded again. The program is compiled in `/tmp/oos-ports`.
 | `cpython` | 3.14.11-1 | PSF-2.0 |
 | `tcc` | 0.9.27 | LGPL-2.1 |
 | `openssl` | 3.5.10 | Apache-2.0 |
+| `openssh` | 10.6p2 | OpenSSH |
 | `zlib` | 1.4 | Zlib |
 | `zstd` | 1.6.0 | BSD-3-Clause |
 | `libpng` | 1.6.59 | libpng-2.0 |
@@ -50,6 +51,16 @@ Both downloaders depend on the separate `ca-certificates` package, which install
 trust store at `/etc/ssl/cert.pem`. For a private CA, specify its public certificate with
 `curl --cacert FILE` or `wget --ca-certificate=FILE`.
 The current native builds have no IPv6 support. See [Wget port notes](../../../ports/wget/PORT-NOTES.md).
+
+Build the SSH client with `bash ports/port.sh build openssh`. The package installs
+`/usr/bin/ssh` and links OpenSSL statically. Boot Live with `shell=ring3` for the
+password prompt. In QEMU, use `-cpu max` so the guest can obtain random bytes.
+Create `~/.ssh` and populate `~/.ssh/known_hosts` with the server key verified
+through a trusted channel. Try `ssh -4 -T -o StrictHostKeyChecking=yes user@host uname -s`.
+
+This port ships the client for IPv4 and password authentication. Private-key
+authentication needs file permission reporting that preserves OpenSSH's checks.
+The package has no SSH server, file transfer client or agent.
 
 The `zlib` build stages `libz.a`, headers and `zlib.pc` under `$OOS_WORK/zlib/dest/usr`
 (default `/tmp/oos-ports/zlib/dest/usr`). Both `pngcheck` and `libpng` build against this
