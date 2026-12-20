@@ -5,6 +5,7 @@
 //!   417 truncate(path, path_len, size)
 //!   418 file_info(path, path_len, out)
 //!   419 set_times(path, path_len, atime, mtime)
+//!   421 sync(path, path_len)
 //!
 //! With `path` 0, `path_len` is a descriptor of an open file. Times are nanoseconds since 1970.
 
@@ -18,6 +19,27 @@ use crate::mm::usercopy;
 
 /// `set_times`: leave this one as it is.
 const KEEP: i64 = i64::MIN;
+
+/// 421: flush the file's volume synchronously. Directory descriptors live in libc,
+/// which passes their path so SQLite can flush rollback-journal directory changes.
+pub fn sync(path: u64, len: u64) -> i64 {
+    let (path, open) = match target(path, len) { Ok(t) => t, Err(e) => return e };
+    if open.is_none() {
+        if !super::can_fs_read() || !rights::read(&path) {
+            return E::PermissionDenied as i64;
+        }
+        match fs::stat(&path) {
+            Some(st) if st.node_type == fs::NodeType::Directory => {}
+            Some(_) => return E::WrongType as i64,
+            None => return E::NotFound as i64,
+        }
+    }
+    match fs::sync_path(&path) {
+        Some(Ok(())) => 0,
+        Some(Err(())) => E::IoError as i64,
+        None => E::NotSupported as i64,
+    }
+}
 
 /// Path of an argument pair. For a descriptor also whether it is open for writing.
 fn target(path: u64, len: u64) -> Result<(String, Option<bool>), i64> {

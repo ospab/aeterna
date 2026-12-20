@@ -60,12 +60,15 @@ pub fn last_snapshot_bytes() -> usize {
     super::aeternafs::root_volume_info().map_or(0, |i| ((i.total_blocks - i.free_blocks) * 4096) as usize)
 }
 
-/// Choose the primary persistence disk: one with an AETERNA partition (another disk that was
-/// added must not hide the installed system), else AHCI, else the first disk.
+/// Choose the primary persistence disk. A legacy disk without GPT remains eligible when no
+/// AETERNA partition exists. With multiple AETERNA disks, do not guess which one booted us.
 pub fn select_disk() -> Option<(usize, crate::drivers::DiskKind, usize)> {
     let total = crate::drivers::disk_count();
-    let ahci_last = |i: &usize| crate::drivers::disk_info(*i).map_or(true, |d| d.kind != crate::drivers::DiskKind::Ahci);
-    if let Some(i) = (0..total).filter(|&i| area(i).is_some_and(|a| a.gpt)).min_by_key(ahci_last) {
+    let mut candidates = (0..total).filter(|&i| area(i).is_some_and(|a| a.gpt));
+    if let Some(i) = candidates.next() {
+        if candidates.next().is_some() {
+            return None;
+        }
         let kind = crate::drivers::disk_info(i)?.kind;
         return Some((i, kind, crate::drivers::disk_info_count_before(i, kind)));
     }

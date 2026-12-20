@@ -218,6 +218,11 @@ fn parent(path: &str) -> String {
 // ─── FileSystem trait implementation ────────────────────────────────────────
 
 impl FileSystem for RamFs {
+    fn sync_path(&self, _path: &str) -> Option<Result<(), ()>> {
+        // Writes reach this filesystem immediately. There is no backing device to flush.
+        Some(Ok(()))
+    }
+
     fn name(&self) -> &str {
         "ramfs"
     }

@@ -148,6 +148,11 @@ impl FileSystem for CowFs {
         &self.name
     }
 
+    fn sync_path(&self, path: &str) -> Option<Result<(), ()>> {
+        // All writes, including the whiteouts for removed files, go to the upper layer.
+        self.upper.sync_path(path)
+    }
+
     fn read_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Option<usize> {
         if self.upper.exists(path) {
             self.upper.read_at(path, offset, buf)

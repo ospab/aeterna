@@ -50,6 +50,7 @@ impl SwitchFs {
 
 impl FileSystem for SwitchFs {
     fn name(&self) -> &str { self.t().name() }
+    fn sync_path(&self, path: &str) -> Option<Result<(), ()>> { self.t().sync_path(path) }
     fn read_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Option<usize> { self.t().read_at(path, offset, buf) }
     fn read_file(&self, path: &str) -> Option<Vec<u8>> { self.t().read_file(path) }
     fn write_at(&self, path: &str, offset: usize, data: &[u8]) -> bool { self.t().write_at(path, offset, data) }
@@ -114,7 +115,7 @@ fn import_tree(tree: &alloc::collections::BTreeMap<String, RamNode>, dst: &dyn F
 pub fn init(sw: &'static SwitchFs, ram: &'static RamFs) -> Report {
     let (disk, _, _) = match disk_sync::select_disk() {
         Some(d) => d,
-        None => return rep(Level::Info, String::from("no disk: changes stay in RAM")),
+        None => return rep(Level::Info, String::from("no unambiguous system disk: changes stay in RAM")),
     };
     let area = match disk_sync::area(disk) {
         Some(a) => a,

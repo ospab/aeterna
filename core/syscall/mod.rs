@@ -28,6 +28,7 @@ pub mod net;
 pub mod objects;
 pub mod http;
 pub mod process;
+pub(crate) mod record_locks;
 pub mod screen;
 pub mod sockfd;
 
@@ -307,6 +308,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (417, |a| files::truncate(a.arg1, a.arg2, a.arg3)),
     (418, |a| files::info(a.arg1, a.arg2, a.arg3)),
     (419, |a| files::set_times(a.arg1, a.arg2, a.arg3, a.arg4)),
+    (421, |a| files::sync(a.arg1, a.arg2)),
     // C library support (docs/en/dev/c-programs.md)
     (380, |a| libc::set_fs_base(a.arg1)),
     (381, |_| libc::clock_real_ns()),
@@ -958,6 +960,7 @@ fn syscall_close(fd: u64) -> i64 {
         return SyscallError::BadHandle as i64;
     };
     let socket = matches!(closed.ofd.kind, crate::core::fd::Kind::Socket(_));
+    record_locks::close(&closed);
     drop(closed);
     // Send the end of the connection now.
     if socket { net::reap_orphans(); }

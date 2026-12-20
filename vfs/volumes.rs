@@ -75,9 +75,9 @@ impl FatFs {
     }
 
     fn flush(&self, block: bool) -> bool {
-        if !self.dirty.load(Ordering::Acquire) { return true; }
         let mut g = if block { self.vol.lock() } else { match self.vol.try_lock() { Some(g) => g, None => return false } };
-        let Some(v) = g.as_mut() else { return true };
+        let Some(v) = g.as_mut() else { return false };
+        if !self.dirty.load(Ordering::Acquire) { return true; }
         let ok = v.flush().is_ok();
         if ok { self.dirty.store(false, Ordering::Release); }
         ok
@@ -89,6 +89,10 @@ fn entry(i: oos_fat::Info) -> DirEntry {
 }
 
 impl FileSystem for FatFs {
+    fn sync_path(&self, _path: &str) -> Option<Result<(), ()>> {
+        Some(self.flush(true).then_some(()).ok_or(()))
+    }
+
     fn name(&self) -> &str { "fat" }
     fn read_at(&self, path: &str, offset: usize, buf: &mut [u8]) -> Option<usize> {
         self.run(false, |v| v.read(path, offset as u64, buf))

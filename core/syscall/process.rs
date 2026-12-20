@@ -107,6 +107,9 @@ pub fn dup3(old: u64, new: u64, flags: u64) -> i64 {
     let r = with_current_fds(|t| t.dup_to(old as usize, new as usize, flags & CLOEXEC != 0));
     match r {
         Ok(replaced) => {
+            if let Some(entry) = &replaced {
+                super::record_locks::close(entry);
+            }
             drop(replaced); // closing the old object, outside the lock
             new as i64
         }
@@ -133,6 +136,8 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
     }
     let fd = fd as usize;
     match cmd {
+        super::record_locks::F_GETLK | super::record_locks::F_SETLK =>
+            super::record_locks::fcntl(fd, cmd, arg),
         F_DUPFD | F_DUPFD_CLOEXEC => {
             match with_current_fds(|t| t.dup_from(fd, arg as usize, cmd == F_DUPFD_CLOEXEC)) {
                 Ok(n) => n as i64,

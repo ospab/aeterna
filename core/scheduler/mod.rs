@@ -949,6 +949,7 @@ fn teardown(t: TaskControlBlock) {
     let Some(ProcessResources { pid, cr3, own_cr3, handles, state }) = Arc::into_inner(resources) else {
         return;
     };
+    crate::core::syscall::record_locks::release_process(pid);
     let ProcessState { fds, .. } = state.into_inner();
     // Close the descriptors first (pipe ends wake their peers), then tell the process table.
     // Never under SCHED: closing a pipe end takes it (this runs on the boot CPU, lock-free).
