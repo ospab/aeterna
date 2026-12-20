@@ -143,6 +143,17 @@ In the guest shell, type `echo ring3-seed-ok | cat` and check for `ring3-seed-ok
 output line. Save the serial log and a screenshot of the output for each run. Repeat the
 console check in VMware Workstation and record its result separately.
 
+## Console watchdog
+
+In the boot menu, edit the Live entry and append
+`shell=ring3 selftest=console-watchdog` to the kernel command line.
+The first `consoled` instance deliberately stops sending heartbeats.
+In the serial log, check that `seed` reports a watchdog timeout, reaps
+the old process, and starts `consoled` with a different PID.
+
+At the new prompt, run `echo WATCHDOG_RECOVERED`. The console should
+print `WATCHDOG_RECOVERED` on a separate line and display another prompt.
+
 ## The smoke test
 
 `scripts/smoke-test.ps1` (PowerShell 7) boots an ISO headless in QEMU and waits for
