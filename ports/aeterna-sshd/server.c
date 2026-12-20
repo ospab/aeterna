@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libssh/callbacks.h>
@@ -25,8 +26,10 @@ struct settings {
     char user[33];
     char home[64];
     char directory[96];
-    char host_key[128];
-    char authorized_key[128];
+    char host_key[256];
+    char authorized_key[256];
+    char address[INET_ADDRSTRLEN];
+    int port;
     ssh_key allowed;
 };
 
@@ -73,7 +76,116 @@ static int settings_init(struct settings *s)
     snprintf(s->directory, sizeof s->directory, "%s/.config/aeterna-sshd", s->home);
     snprintf(s->host_key, sizeof s->host_key, "%s/host_key", s->directory);
     snprintf(s->authorized_key, sizeof s->authorized_key, "%s/authorized_key", s->directory);
+    strcpy(s->address, "127.0.0.1");
+    s->port = 2222;
     return 0;
+}
+
+static int parse_address(struct settings *s, const char *value)
+{
+    struct in_addr address;
+    if (strlen(value) >= sizeof s->address || inet_pton(AF_INET, value, &address) != 1)
+        return -1;
+    strcpy(s->address, value);
+    return 0;
+}
+
+static int parse_port(struct settings *s, const char *value)
+{
+    if (*value == '\0' || value[strspn(value, "0123456789")] != '\0') return -1;
+    unsigned long port = strtoul(value, NULL, 10);
+    if (port == 0 || port > 65535) return -1;
+    s->port = (int)port;
+    return 0;
+}
+
+static int key_path(const struct settings *s, char *out, size_t size, const char *value)
+{
+    if (*value == '\0') return -1;
+    const char *base = s->directory;
+    if (strncmp(value, "~/", 2) == 0) {
+        base = s->home;
+        value += 2;
+    }
+    int written = *value == '/' ? snprintf(out, size, "%s", value)
+                               : snprintf(out, size, "%s/%s", base, value);
+    size_t home_length = strlen(s->home);
+    if (written <= 0 || (size_t)written >= size ||
+        strncmp(out, s->home, home_length) != 0 || out[home_length] != '/')
+        return -1;
+    for (const char *part = out + home_length + 1; ; ) {
+        size_t length = strcspn(part, "/");
+        if (length == 0 || (length == 1 && part[0] == '.') ||
+            (length == 2 && memcmp(part, "..", 2) == 0)) return -1;
+        if (part[length] == '\0') return 0;
+        part += length + 1;
+    }
+}
+
+static char *trim(char *value)
+{
+    while (isspace((unsigned char)*value)) ++value;
+    size_t length = strlen(value);
+    while (length > 0 && isspace((unsigned char)value[length - 1])) value[--length] = '\0';
+    return value;
+}
+
+static int load_config(struct settings *s)
+{
+    char path[128];
+    snprintf(path, sizeof path, "%s/config", s->directory);
+    FILE *file = fopen(path, "r");
+    if (file == NULL) {
+        if (errno == ENOENT) return 0;
+        perror(path);
+        return -1;
+    }
+    char line[512];
+    unsigned number = 0;
+    unsigned seen = 0;
+    int result = 0;
+    while (fgets(line, sizeof line, file) != NULL) {
+        ++number;
+        if (strlen(line) == sizeof line - 1 && line[sizeof line - 2] != '\n')
+            goto invalid;
+        char *name = trim(line);
+        char *value = strchr(name, '=');
+        int valid = -1;
+        unsigned setting = 0;
+        if (*name == '\0' || *name == '#') continue;
+        if (value != NULL) {
+            *value++ = '\0';
+            name = trim(name);
+            value = trim(value);
+            if (strcmp(name, "address") == 0) {
+                setting = 1;
+                valid = parse_address(s, value);
+            } else if (strcmp(name, "port") == 0) {
+                setting = 2;
+                valid = parse_port(s, value);
+            } else if (strcmp(name, "host_key") == 0) {
+                setting = 4;
+                valid = key_path(s, s->host_key, sizeof s->host_key, value);
+            } else if (strcmp(name, "authorized_key") == 0) {
+                setting = 8;
+                valid = key_path(s, s->authorized_key, sizeof s->authorized_key, value);
+            }
+        }
+        if (valid == 0 && (seen & setting) == 0) {
+            seen |= setting;
+            continue;
+        }
+invalid:
+        fprintf(stderr, "%s:%u: invalid, unknown or duplicate setting\n", path, number);
+        result = -1;
+        break;
+    }
+    if (ferror(file)) {
+        perror(path);
+        result = -1;
+    }
+    fclose(file);
+    return result;
 }
 
 static int print_fingerprint(ssh_key key)
@@ -422,7 +534,7 @@ disconnect:
     ssh_free(session);
 }
 
-static int listen_for_clients(struct settings *s, const char *address, int port)
+static int listen_for_clients(struct settings *s)
 {
     if (ssh_pki_import_pubkey_file(s->authorized_key, &s->allowed) != SSH_OK) {
         fprintf(stderr, "Cannot read an SSH public key from %s\n", s->authorized_key);
@@ -438,8 +550,8 @@ static int listen_for_clients(struct settings *s, const char *address, int port)
     int result = 1;
     if (listener == NULL || print_fingerprint(host) < 0 ||
         ssh_bind_options_set(listener, SSH_BIND_OPTIONS_PROCESS_CONFIG, &process_config) != SSH_OK ||
-        ssh_bind_options_set(listener, SSH_BIND_OPTIONS_BINDADDR, address) != SSH_OK ||
-        ssh_bind_options_set(listener, SSH_BIND_OPTIONS_BINDPORT, &port) != SSH_OK ||
+        ssh_bind_options_set(listener, SSH_BIND_OPTIONS_BINDADDR, s->address) != SSH_OK ||
+        ssh_bind_options_set(listener, SSH_BIND_OPTIONS_BINDPORT, &s->port) != SSH_OK ||
         ssh_bind_options_set(listener, SSH_BIND_OPTIONS_IMPORT_KEY, host) != SSH_OK) {
         fputs("Cannot configure the SSH listener.\n", stderr);
         goto done;
@@ -449,7 +561,7 @@ static int listen_for_clients(struct settings *s, const char *address, int port)
         fprintf(stderr, "Cannot listen: %s\n", ssh_get_error(listener));
         goto done;
     }
-    printf("Listening on %s:%d for %s\n", address, port, s->user);
+    printf("Listening on %s:%d for %s\n", s->address, s->port, s->user);
     fflush(stdout);
     for (;;) {
         ssh_session session = ssh_new();
@@ -470,25 +582,20 @@ done:
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-        puts("aeterna-sshd --keygen\naeterna-sshd IPv4-address [port (default 2222)]");
+        puts("aeterna-sshd --keygen\naeterna-sshd [IPv4-address [port]]\n"
+             "Configuration: ~/.config/aeterna-sshd/config");
         return 0;
     }
     bool keygen = argc == 2 && strcmp(argv[1], "--keygen") == 0;
-    struct in_addr address;
-    if (!keygen && (argc < 2 || argc > 3 || inet_pton(AF_INET, argv[1], &address) != 1)) {
-        fputs("Specify an IPv4 listen address. See aeterna-sshd --help.\n", stderr);
+    struct settings s = {0};
+    if (settings_init(&s) < 0 || load_config(&s) < 0) return 1;
+    if (!keygen && (argc > 3 || (argc > 1 && parse_address(&s, argv[1]) < 0) ||
+                    (argc > 2 && parse_port(&s, argv[2]) < 0))) {
+        fputs("Invalid address or port. See aeterna-sshd --help.\n", stderr);
         return 2;
     }
-    int port = 2222;
-    if (argc == 3) {
-        char *end;
-        unsigned long parsed = strtoul(argv[2], &end, 10);
-        if (*argv[2] == '\0' || *end != '\0' || parsed == 0 || parsed > 65535) return 2;
-        port = (int)parsed;
-    }
-    struct settings s = {0};
-    if (settings_init(&s) < 0 || ssh_init() != SSH_OK) return 1;
-    int result = keygen ? generate_host_key(&s) : listen_for_clients(&s, argv[1], port);
+    if (ssh_init() != SSH_OK) return 1;
+    int result = keygen ? generate_host_key(&s) : listen_for_clients(&s);
     ssh_key_free(s.allowed);
     ssh_finalize();
     return result;

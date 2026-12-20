@@ -9,8 +9,42 @@ client you trust with that account.
 
 Build the kernel and C SDK from the same checkout, then build
 `bash ports/port.sh build aeterna-sshd`. The host needs CMake. Install
-`aeterna-sshd-0.1.0.tmt` with Tomato on the guest running the new kernel.
+`aeterna-sshd-0.2.0.tmt` with Tomato on the guest running the new kernel.
 The guest needs RDRAND for key generation. For QEMU, use `-cpu max`.
+
+## Configuration and startup
+
+Save this file as `~/.config/aeterna-sshd/config` for the account that will
+host the server. Replace the example IPv4 address with the guest's address.
+
+```ini
+address = 192.168.56.101
+port = 2222
+host_key = host_key
+authorized_key = authorized_key
+```
+
+Omitted settings use these defaults, with `127.0.0.1` for the address.
+Relative key paths are relative to the config directory. Absolute paths and
+`~/` paths must also stay inside the account's home. Use one setting per line.
+Lines starting with `#` are comments. Invalid, unknown and duplicate settings
+prevent startup.
+
+Run `aeterna-sshd --keygen` once and put the client's public key at the
+configured `authorized_key` path. Create any custom key parent directories
+first. Run `aeterna-sshd` to test the settings. Positional address and port
+arguments can override the file for a manual run.
+
+To enable startup at boot, add this line to `/etc/seed.conf` as an administrator.
+Replace `alice` with the account that owns the config and keys.
+
+```text
+ssh restart@alice /usr/bin/aeterna-sshd
+```
+
+On reboot, `seed` starts the service before anyone logs in and restarts it
+if it exits. The SSH session uses the selected account's program permissions.
+Remove the line and reboot to disable startup.
 
 ## Test from VMware Workstation
 

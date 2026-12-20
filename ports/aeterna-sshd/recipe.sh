@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-VERSION=0.1.0
+VERSION=0.2.0
 DESCRIPTION="SSH server for a local AETERNA account"
 LICENSE='AGPL-3.0-only and LGPL-2.1-or-later'
 HOMEPAGE=https://www.libssh.org/

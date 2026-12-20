@@ -21,6 +21,7 @@
 //! a delay that doubles from 1 s up to 30 s (the delay starts over once a run lasted 15 s);
 //! `restart:N` gives up after N restarts. The arguments are split at white space (no quotes).
 //! `watchdog:N` restarts on exit or after N seconds without a heartbeat.
+//! Append `@user` to a policy to run an installed program under that account.
 //! The first heartbeat has at least 10 seconds from spawn.
 //! A watched service writes heartbeat bytes to the pipe in `SEED_WATCHDOG_FD`.
 //! A missing or empty file is fine: seed then only adopts orphans.
@@ -61,6 +62,7 @@ struct Service {
     name: String,
     path: String,
     args: Vec<String>,
+    user: Option<String>,
     restart: bool,
     /// Most restarts, None = no limit.
     max_restarts: Option<u32>,
@@ -93,6 +95,14 @@ fn parse_conf(text: &str, min_backoff: u64) -> Vec<Service> {
                 continue;
             }
         };
+        let (policy, user) = match policy.split_once('@') {
+            Some((_, "")) => {
+                println!("[seed] seed.conf line {}: missing account after @", n + 1);
+                continue;
+            }
+            Some((policy, user)) => (policy, Some(user.to_string())),
+            None => (policy, None),
+        };
         let watchdog_ticks = policy
             .strip_prefix("watchdog:")
             .and_then(|k| k.parse::<u32>().ok())
@@ -112,6 +122,7 @@ fn parse_conf(text: &str, min_backoff: u64) -> Vec<Service> {
             name: name.to_string(),
             path: path.to_string(),
             args: it.map(|s| s.to_string()).collect(),
+            user,
             restart,
             max_restarts,
             watchdog_ticks,
@@ -147,14 +158,18 @@ fn spawn_service(s: &mut Service, console_watchdog_test: bool) -> process::Resul
     } else {
         None
     };
-    let pid = process::spawn_with(&SpawnOptions {
+    let options = SpawnOptions {
         path: &s.path,
         args: &argv,
         env: &env,
         fd_map: &fd_map,
         inherit: false,
         caps: 0,
-    })?;
+    };
+    let pid = match &s.user {
+        Some(user) => process::spawn_as_user(&options, user)?,
+        None => process::spawn_with(&options)?,
+    };
     s.watchdog = pipe.map(|(read, _write)| Watchdog {
         pipe: read,
         last_beat: None,

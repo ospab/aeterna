@@ -288,7 +288,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (401, |a| process::dup(a.arg1)),
     (402, |a| process::dup3(a.arg1, a.arg2, a.arg3)),
     (403, |a| process::fcntl(a.arg1, a.arg2, a.arg3)),
-    (404, |a| process::spawn(a.arg1)),
+    (404, |a| process::spawn(a.arg1, a.arg2, a.arg3)),
     (405, |a| process::wait(a.arg1, a.arg2, a.arg3)),
     (406, |_| process::getppid()),
     // Terminals for the ring-3 console server, and the kernel command bridge

@@ -31,7 +31,7 @@ ports/port.sh build all
 | `tcc` | 0.9.27 | LGPL-2.1 |
 | `openssl` | 3.5.10 | Apache-2.0 |
 | `openssh` | 10.6p2 | OpenSSH |
-| `aeterna-sshd` | 0.1.0 | AGPL-3.0-only, libssh LGPL-2.1-or-later |
+| `aeterna-sshd` | 0.2.0 | AGPL-3.0-only, libssh LGPL-2.1-or-later |
 | `zlib` | 1.4 | Zlib |
 | `zstd` | 1.6.0 | BSD-3-Clause |
 | `libpng` | 1.6.59 | libpng-2.0 |

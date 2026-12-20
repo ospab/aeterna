@@ -1024,7 +1024,7 @@ fn safe_path(p: &str) -> Option<String> {
     }
     // Programs here act with the rights of whoever starts them, and /etc/rights holds what the
     // user decided (core/rights.rs): neither comes from a package.
-    const RESERVED: [&str; 5] = ["/bin", "/sbin", "/usr/sbin", "/usr/lib/sh", "/etc/rights"];
+    const RESERVED: [&str; 6] = ["/bin", "/sbin", "/usr/sbin", "/usr/lib/sh", "/etc/rights", "/etc/seed.conf"];
     if RESERVED.iter().any(|d| p.strip_prefix(d).map_or(false, |r| r.is_empty() || r.starts_with('/'))) {
         return None;
     }

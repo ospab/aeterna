@@ -288,6 +288,18 @@ fn find(name: &str) -> Option<Account> {
     })
 }
 
+pub(crate) fn service_user(name: &str) -> Option<rights::User> {
+    if !valid_name(name) { return None; }
+    let mode = crate::arch::x86_64::boot::cmdline_get("mode");
+    if matches!(mode, "installer" | "recovery") { return None; }
+    let account = if mode == "live" && name == LIVE_USER {
+        find(name)?
+    } else {
+        users().into_iter().find(|a| a.name == name)?
+    };
+    Some(rights::User { name: account.name, admin: account.admin })
+}
+
 // ─── What the login programs can do (syscall 411, the console) ───────────────
 
 /// The screen is locked: the next one at a console has to give the password.

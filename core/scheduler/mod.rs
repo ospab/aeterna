@@ -59,6 +59,8 @@ pub enum Capability {
     IoPort,
     /// Permission to revoke capabilities from child processes.
     Revoke,
+    /// Start a boot service under an existing local account.
+    ServiceLaunch,
 }
 
 pub type TaskId = u32;
