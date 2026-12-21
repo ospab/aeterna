@@ -251,7 +251,7 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
 			keep[op->fd] = !(op->oflag & O_CLOEXEC);
 			break;
 		}
-		default: /* addchdir, addfchdir: the kernel has no working directory */
+		default: /* changing only the child's directory is not supported */
 			err = ENOSYS;
 		}
 	}

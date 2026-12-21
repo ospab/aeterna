@@ -54,6 +54,7 @@ pub enum Control {
 
 pub struct PlumShell {
     pub env: BTreeMap<String, String>,
+    cwd_path: String,
     pub aliases: BTreeMap<String, String>,
     pub functions: BTreeMap<String, Rc<parse::Node>>,
     pub positional: Vec<String>,
@@ -80,6 +81,7 @@ pub fn shell() -> &'static mut PlumShell {
         if SHELL.is_none() {
             let mut sh = PlumShell {
                 env: BTreeMap::new(),
+                cwd_path: String::from("/"),
                 aliases: BTreeMap::new(),
                 functions: BTreeMap::new(),
                 positional: Vec::new(),
@@ -260,7 +262,14 @@ pub fn last_exit() -> i32 {
 
 /// Current working directory
 pub fn cwd() -> &'static str {
-    getenv("PWD").unwrap_or("/")
+    &shell().cwd_path
+}
+
+/// Update the shell state and its environment mirror after validating a change.
+fn set_cwd(path: &str) {
+    let shell = shell();
+    shell.cwd_path = String::from(path);
+    shell.env.insert(String::from("PWD"), String::from(path));
 }
 
 /// Resolve a user-supplied path to a normalized absolute path

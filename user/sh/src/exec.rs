@@ -170,6 +170,7 @@ fn run_inner(n: &Node) -> i32 {
         }
         Node::Group { body, subshell } => {
             if *subshell {
+                let saved_cwd = liboos::process::current_dir().ok();
                 let s = sh();
                 let saved_vars = s.vars.clone();
                 let saved_pos = s.positional.clone();
@@ -182,6 +183,7 @@ fn run_inner(n: &Node) -> i32 {
                 if let Control::Exit(_) = s.control {
                     s.control = Control::None;
                 }
+                if restore_cwd(saved_cwd.as_deref()).is_err() { return 1; }
                 st
             } else {
                 run_node(body)
@@ -708,6 +710,15 @@ fn run_pipeline(cmds: &[Node]) -> i32 {
 
 // ─── Command substitution ───────────────────────────────────────────────────
 
+fn restore_cwd(saved: Option<&str>) -> Result<(), ()> {
+    let Some(path) = saved else { return Ok(()); }; // legacy kernel
+    if liboos::process::current_dir().as_deref().ok() == Some(path) { return Ok(()); }
+    if liboos::process::set_current_dir(path).is_ok() { return Ok(()); }
+    var_set("PWD", &crate::working_dir());
+    err("Cannot restore working directory");
+    Err(())
+}
+
 pub fn command_subst(code: &str) -> Result<String, String> {
     if sh().subst_depth >= 8 {
         return Err(String::from("command substitution nested too deeply"));
@@ -722,6 +733,8 @@ pub fn command_subst(code: &str) -> Result<String, String> {
     let saved_io = sh().io;
     let saved_control = sh().control;
     let saved_bg = sh().background;
+    let saved_cwd = liboos::process::current_dir().ok();
+    let saved_dirs = ["PWD", "OLDPWD"].map(|name| (name, var_get(name), sh().exported.contains(name)));
     sh().background = false;
     sh().io.out = fd as i32;
     let st = run_node(&node);
@@ -732,6 +745,11 @@ pub fn command_subst(code: &str) -> Result<String, String> {
     liboos::close(fd as u64);
     let data = liboos::fs::read_file(&path).unwrap_or_default();
     liboos::fs::remove(&path);
+    for (name, value, exported) in saved_dirs {
+        if let Some(value) = value { var_set(name, &value); } else { sh().vars.remove(name); }
+        if exported { sh().exported.insert(String::from(name)); } else { sh().exported.remove(name); }
+    }
+    restore_cwd(saved_cwd.as_deref()).map_err(|()| String::from("cannot restore working directory"))?;
     sh().last_exit = st;
     let mut s = String::from_utf8_lossy(&data).into_owned();
     while s.ends_with('\n') {
@@ -845,7 +863,7 @@ fn run_builtin(name: &str, args: &[String]) -> Option<i32> {
             0
         }
         "pwd" => {
-            out(&format!("{}\n", var_get("PWD").unwrap_or_else(|| String::from("/"))));
+            out(&format!("{}\n", crate::working_dir()));
             0
         }
         "cd" => {
@@ -857,7 +875,14 @@ fn run_builtin(name: &str, args: &[String]) -> Option<i32> {
             let abs = abspath(&target);
             match liboos::fs::stat(&abs) {
                 Some(s) if s.is_dir => {
-                    let old = var_get("PWD").unwrap_or_else(|| String::from("/"));
+                    let old = crate::working_dir();
+                    match liboos::process::set_current_dir(&abs) {
+                        Ok(()) | Err(liboos::sys::err::INVALID_SYSCALL) => {}
+                        Err(_) => {
+                            err(&format!("cd: {}: Cannot change directory", target));
+                            return Some(1);
+                        }
+                    }
                     var_set("OLDPWD", &old);
                     var_set("PWD", &abs);
                     sh().exported.insert(String::from("PWD"));

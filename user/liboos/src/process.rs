@@ -30,6 +30,20 @@ fn check(r: i64) -> Result<i64> {
     if r < 0 { Err(r) } else { Ok(r) }
 }
 
+/// Absolute current directory shared by every thread of the process.
+pub fn current_dir() -> Result<String> {
+    let mut path = [0u8; 255];
+    let n = check(unsafe { sys::syscall3(nr::WORKING_DIR, 0, path.as_mut_ptr() as u64, path.len() as u64) })? as usize;
+    let bytes = path.get(..n).ok_or(err::IO_ERROR)?;
+    let cwd = core::str::from_utf8(bytes).map_err(|_| err::IO_ERROR)?;
+    Ok(String::from(cwd))
+}
+
+/// Replace the current directory with an existing absolute directory.
+pub fn set_current_dir(path: &str) -> Result<()> {
+    check(unsafe { sys::syscall3(nr::WORKING_DIR, 1, path.as_ptr() as u64, path.len() as u64) }).map(|_| ())
+}
+
 /// A file descriptor owned by this value: closed when dropped.
 pub struct Fd(i32);
 

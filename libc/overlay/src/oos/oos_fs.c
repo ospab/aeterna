@@ -36,7 +36,22 @@
 
 /* ---- working directory and paths ---- */
 
-static char cwd[OOS_PATH_MAX] = "/";
+/* Compatibility with kernels predating syscall 423. Those kernels cannot
+ * inherit this fallback across an ELF launch. */
+static char legacy_cwd[OOS_PATH_MAX] = "/";
+
+static long read_cwd(char *buf)
+{
+	long r = oos_syscall3(OOS_SYS_WORKING_DIR, 0, (long)buf, OOS_PATH_MAX - 1);
+	if (r == -OOS_E_INVALID_SYSCALL) {
+		strcpy(buf, legacy_cwd);
+		return (long)strlen(buf);
+	}
+	if (r < 0) return r == -OOS_E_PERMISSION ? -EACCES : -EIO;
+	if (r == 0 || r >= OOS_PATH_MAX) return -EIO;
+	buf[r] = '\0';
+	return r;
+}
 
 long __oos_resolve(const char *in, char *out)
 {
@@ -45,10 +60,9 @@ long __oos_resolve(const char *in, char *out)
 	if (!in) return -EFAULT;
 	if (in[0] == 0) return -ENOENT;
 	if (in[0] != '/') {
-		size_t c = strlen(cwd);
-		if (c >= OOS_PATH_MAX) return -ENAMETOOLONG;
-		memcpy(tmp, cwd, c);
-		n = c;
+		long c = read_cwd(tmp);
+		if (c < 0) return c;
+		n = (size_t)c;
 		if (n && tmp[n - 1] != '/') tmp[n++] = '/';
 	}
 	size_t l = strlen(in);
@@ -618,12 +632,14 @@ int renameat(int fd1, const char *from, int fd2, const char *to) { return ret(do
 char *getcwd(char *buf, size_t size)
 {
 	char tmp[OOS_PATH_MAX];
-	size_t l = strlen(cwd) + 1;
-	if (!buf) { buf = tmp; size = sizeof tmp; }
-	else if (!size) { errno = EINVAL; return 0; }
+	long n = read_cwd(tmp);
+	if (n < 0) { errno = -n; return 0; }
+	size_t l = (size_t)n + 1;
+	if (!buf) return strdup(tmp);
+	if (!size) { errno = EINVAL; return 0; }
 	if (size < l) { errno = ERANGE; return 0; }
-	memcpy(buf, cwd, l);
-	return buf == tmp ? strdup(buf) : buf;
+	memcpy(buf, tmp, l);
+	return buf;
 }
 
 int chdir(const char *path)
@@ -631,10 +647,15 @@ int chdir(const char *path)
 	char abs[OOS_PATH_MAX];
 	long r = __oos_resolve(path, abs);
 	if (r < 0) return ret(r);
+	r = oos_syscall3(OOS_SYS_WORKING_DIR, 1, (long)abs, strlen(abs));
+	if (r != -OOS_E_INVALID_SYSCALL) {
+		if (r == -OOS_E_WRONG_TYPE) { errno = ENOTDIR; return -1; }
+		return oos_ret(r, EIO);
+	}
 	int kind = __oos_kstat(abs, 0);
 	if (!kind) { errno = ENOENT; return -1; }
 	if (kind != K_STAT_DIR) { errno = ENOTDIR; return -1; }
-	strcpy(cwd, abs);
+	strcpy(legacy_cwd, abs);
 	return 0;
 }
 

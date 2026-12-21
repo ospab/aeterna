@@ -317,6 +317,35 @@ pub fn spawn(req_ptr: u64, user_ptr: u64, user_len: u64) -> i64 {
 
 const WNOHANG: u64 = 1;
 
+/// 423: operation 0 copies the effective absolute directory (without NUL);
+/// operation 1 validates and changes it. Applications still use access checks
+/// on every absolute path they resolve against the directory.
+pub fn working_directory(op: u64, ptr: u64, len: u64) -> i64 {
+    match op {
+        0 => {
+            let cwd = scheduler::current_cwd();
+            let path = cwd.as_deref().unwrap_or("/");
+            if len < path.len() as u64 { return E::InvalidArgument as i64; }
+            match usercopy::copy_to_user(ptr, path.as_bytes()) {
+                Ok(()) => path.len() as i64,
+                Err(e) => uerr(e),
+            }
+        }
+        1 => {
+            if !super::can_fs_read() { return E::PermissionDenied as i64; }
+            let path = match usercopy::read_user_str(ptr, len as usize, 255) {
+                Ok(path) => path,
+                Err(e) => return uerr(e),
+            };
+            match proc::directory_path(&path) {
+                Ok(cwd) => { scheduler::set_current_cwd(cwd); 0 }
+                Err(e) => e,
+            }
+        }
+        _ => E::InvalidArgument as i64,
+    }
+}
+
 // 405: wait(pid, status*, flags) -> pid of the child collected. pid -1 (or 0): any child.
 // flags: 1 = WNOHANG (0 if no child has finished). status* (0 = not wanted) gets an i32:
 // (exit code & 0xFF) << 8, or the signal number (9) if the kernel killed the child.

@@ -50,6 +50,7 @@ extern "C" {
 #define OOS_SYS_SPAWN         404
 #define OOS_SYS_WAIT          405
 #define OOS_SYS_GETPPID       406
+#define OOS_SYS_WORKING_DIR   423
 #define OOS_SYS_TTY_CTL       408
 #define OOS_SYS_ACCOUNT       411
 #define OOS_SYS_SOCKET        412

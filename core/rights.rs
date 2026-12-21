@@ -373,27 +373,26 @@ pub fn title(key: &str) -> String {
 // ─── Starting a program ──────────────────────────────────────────────────────
 
 /// Rights of the program at `path` started by the current process with these arguments.
-pub fn for_program(path: &str, argv: &[&str], envp: &[&str]) -> Arc<Rights> {
-    for_program_from(path, argv, envp, scheduler::current_rights())
+pub fn for_program(path: &str, argv: &[&str], envp: &[&str], cwd: &str) -> Arc<Rights> {
+    for_program_from(path, argv, envp, cwd, scheduler::current_rights())
 }
 
 /// Seed starts a program with the selected account's package and user grants.
-pub(crate) fn for_service(path: &str, argv: &[&str], envp: &[&str], user: User) -> Arc<Rights> {
+pub(crate) fn for_service(path: &str, argv: &[&str], envp: &[&str], cwd: &str, user: User) -> Arc<Rights> {
     LIMITED_USERS.store(true, Ordering::Relaxed);
     let parent = Arc::new(Rights { user: Some(Arc::new(user)), ..Rights::full() });
-    let mut rights = for_program_from(path, argv, envp, parent);
+    let mut rights = for_program_from(path, argv, envp, cwd, parent);
     Arc::make_mut(&mut rights).full = false;
     rights
 }
 
-fn for_program_from(path: &str, argv: &[&str], envp: &[&str], parent: Arc<Rights>) -> Arc<Rights> {
+fn for_program_from(path: &str, argv: &[&str], envp: &[&str], cwd: &str, parent: Arc<Rights>) -> Arc<Rights> {
     let path = clean(path);
     if under_any(&path, &SYSTEM_DIRS) {
         if !parent.ssh_password { return parent; }
         return Arc::new(Rights { ssh_password: false, ..(*parent).clone() });
     }
     let env = |k: &str| envp.iter().find_map(|e| e.strip_prefix(k)?.strip_prefix('='));
-    let cwd = env("PWD").unwrap_or("/");
     let name = path.rsplit('/').next().unwrap_or("");
 
     let mut r = Rights { prog: key_of(&path), user: parent.user.clone(), system: parent.system, ..Rights::default() };

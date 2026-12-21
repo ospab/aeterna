@@ -11,8 +11,8 @@
 //! Usage: `sh` (interactive on a terminal, or reads a script from stdin), `sh -c 'text'
 //! [name args]`, `sh file [args]`, `sh --login [user]` (a login first, then interactive).
 //!
-//! The working directory is the variable PWD (the kernel has none): `cd` changes it, every
-//! child gets it in its environment, and the tools resolve relative paths against it.
+//! The kernel tracks the working directory and passes it to children.
+//! PWD is an environment mirror, not the source of path resolution.
 #![no_std]
 #![no_main]
 
@@ -118,7 +118,16 @@ pub fn wr(fd: i32, s: &str) {
     }
 }
 
-/// Absolute, normalised form of `path` (relative paths start at $PWD, ~ at $HOME).
+/// Read the effective directory. Legacy kernels only have the shell's PWD.
+pub fn working_dir() -> String {
+    match liboos::process::current_dir() {
+        Ok(cwd) => cwd,
+        Err(liboos::sys::err::INVALID_SYSCALL) => var_get("PWD").unwrap_or_else(|| String::from("/")),
+        Err(_) => String::from("/"),
+    }
+}
+
+/// Absolute, normalised form of `path` (relative paths start at the cwd, ~ at $HOME).
 pub fn abspath(path: &str) -> String {
     let mut full = String::new();
     if path == "~" || path.starts_with("~/") {
@@ -127,7 +136,7 @@ pub fn abspath(path: &str) -> String {
     } else if path.starts_with('/') {
         full.push_str(path);
     } else {
-        full.push_str(&var_get("PWD").unwrap_or_else(|| String::from("/")));
+        full.push_str(&working_dir());
         full.push('/');
         full.push_str(path);
     }
@@ -184,6 +193,10 @@ fn init_shell(args: &liboos::Args) {
             vars.insert(String::from(&e[..i]), String::from(&e[i + 1..]));
             exported.insert(String::from(&e[..i]));
         }
+    }
+    if let Ok(cwd) = liboos::process::current_dir() {
+        vars.insert(String::from("PWD"), cwd);
+        exported.insert(String::from("PWD"));
     }
     for (k, v) in [
         ("PATH", "/bin:/usr/bin:/sbin"),

@@ -88,6 +88,7 @@ pub mod nr {
     pub const SPAWN: u64 = 404;
     pub const WAIT: u64 = 405;
     pub const GETPPID: u64 = 406;
+    pub const WORKING_DIR: u64 = 423;
     pub const TTY_CREATE: u64 = 407;
     pub const TTY_CTL: u64 = 408;
     pub const KCMD: u64 = 409;

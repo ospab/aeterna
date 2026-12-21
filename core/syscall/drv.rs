@@ -202,8 +202,8 @@ pub fn proc_spawn(req_ptr: u64) -> i64 {
     let caps = alloc::vec![Capability::Serial];
     let pid = match crate::core::elf::spawn_ex(crate::core::elf::SpawnOpts {
         name, image: &image, args: &args, envp: &[], caps,
-        rights: crate::core::rights::for_program(&path, &args, &[]),
-        handles: &objs, fds: None, ppid: None,
+        rights: crate::core::rights::for_program(&path, &args, &[], "/"),
+        handles: &objs, fds: None, ppid: None, cwd: None,
     }) {
         Ok(p) => p,
         Err(_) => return E::OutOfMemory as i64,

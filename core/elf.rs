@@ -304,7 +304,7 @@ pub fn spawn_with_handles(
     handles: &[(crate::core::object::ObjId, u32)],
 ) -> Result<u32, ElfError> {
     let rights = alloc::sync::Arc::new(crate::core::rights::Rights::full());
-    spawn_ex(SpawnOpts { name, image, args, envp: &[], caps: capabilities, rights, handles, fds: None, ppid: None })
+    spawn_ex(SpawnOpts { name, image, args, envp: &[], caps: capabilities, rights, handles, fds: None, ppid: None, cwd: None })
 }
 
 /// Everything `spawn_ex` can be told about the new process.
@@ -324,11 +324,13 @@ pub struct SpawnOpts<'a> {
     pub fds: Option<crate::core::fd::FdTable>,
     /// Parent process (recorded in core/proc.rs so it can `wait`); None: no parent.
     pub ppid: Option<u32>,
+    /// Validated starting directory, or the root when absent.
+    pub cwd: Option<alloc::sync::Arc<str>>,
 }
 
 /// Load `opts.image` into a new address space and spawn it as a ring-3 task.
 pub fn spawn_ex(opts: SpawnOpts) -> Result<u32, ElfError> {
-    let SpawnOpts { name, image, args, envp, caps: mut capabilities, rights, handles, fds, ppid } = opts;
+    let SpawnOpts { name, image, args, envp, caps: mut capabilities, rights, handles, fds, ppid, cwd } = opts;
     if !rights.changes_system() {
         use crate::core::scheduler::Capability;
         capabilities.retain(|c| !matches!(c, Capability::System | Capability::Device));
@@ -357,6 +359,7 @@ pub fn spawn_ex(opts: SpawnOpts) -> Result<u32, ElfError> {
                 capabilities,
                 rights,
                 fds,
+                cwd,
             )
             .ok_or(ElfError::SpawnFailed)?;
             task_owns_cr3.set(true);

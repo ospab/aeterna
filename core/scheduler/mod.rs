@@ -125,6 +125,8 @@ unsafe impl Sync for ProcessResources {}
 
 #[derive(Debug)]
 struct ProcessState {
+    /// Validated absolute VFS path; None is the root directory.
+    cwd: Option<Arc<str>>,
     capabilities: alloc::vec::Vec<Capability>,
     /// Which files, hosts and programs the capabilities may be used on (core/rights.rs).
     rights: alloc::sync::Arc<crate::core::rights::Rights>,
@@ -299,6 +301,7 @@ fn new_tcb(name: &str, priority: Priority) -> TaskControlBlock {
             cr3: 0,
             own_cr3: false,
             state: spin::Mutex::new(ProcessState {
+                cwd: None,
                 capabilities: alloc::vec::Vec::new(),
                 rights: Arc::new(crate::core::rights::Rights::full()),
                 mmap_next: 0,
@@ -520,7 +523,7 @@ pub fn spawn_user_task(
 ) -> Option<TaskId> {
     spawn_user_task_fds(name, priority, cr3, entry, user_stack, capabilities,
         alloc::sync::Arc::new(crate::core::rights::Rights::full()),
-        crate::core::fd::FdTable::with_console())
+        crate::core::fd::FdTable::with_console(), None)
 }
 
 /// Like [`spawn_user_task`], and the new task starts with the descriptor table `fds`
@@ -535,6 +538,7 @@ pub fn spawn_user_task_fds(
     capabilities: alloc::vec::Vec<Capability>,
     rights: alloc::sync::Arc<crate::core::rights::Rights>,
     fds: crate::core::fd::FdTable,
+    cwd: Option<Arc<str>>,
 ) -> Option<TaskId> {
     use crate::arch::x86_64::gdt_simple;
     if !is_initialized() {
@@ -567,6 +571,7 @@ pub fn spawn_user_task_fds(
     tcb.kstack_top = kstack_top;
     tcb.joinable = true;
     state.fds = fds;
+    state.cwd = cwd;
     // A caller that spawns with interrupts off is still setting the task up (handles): no other
     // CPU may start it yet. Pin it to this CPU until it is dispatched for the first time; this
     // CPU cannot run the scheduler before it enables interrupts again.
@@ -732,6 +737,19 @@ pub fn current_pid() -> TaskId {
 /// Identity of the process even if its original task has exited.
 pub fn current_process_id() -> TaskId {
     SCHED.lock().cur().map_or(0, |t| t.resources.pid)
+}
+
+/// Snapshot the process-wide CWD without allocation or VFS operations under SCHED.
+pub fn current_cwd() -> Option<Arc<str>> {
+    SCHED.lock().cur().and_then(|t| t.resources.state.lock().cwd.clone())
+}
+
+/// Install an already validated path. A replaced Arc is dropped after SCHED unlocks.
+pub fn set_current_cwd(cwd: Option<Arc<str>>) {
+    let old = SCHED.lock().cur().and_then(|t| {
+        core::mem::replace(&mut t.resources.state.lock().cwd, cwd)
+    });
+    drop(old);
 }
 
 /// Start a task in the caller's address space, with a private kernel stack and TLS base.

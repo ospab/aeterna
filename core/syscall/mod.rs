@@ -291,6 +291,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (404, |a| process::spawn(a.arg1, a.arg2, a.arg3)),
     (405, |a| process::wait(a.arg1, a.arg2, a.arg3)),
     (406, |_| process::getppid()),
+    (423, |a| process::working_directory(a.arg1, a.arg2, a.arg3)),
     // Terminals for the ring-3 console server, and the kernel command bridge
     (407, |a| crate::core::tty::tty_create(a.arg1)),
     (408, |a| crate::core::tty::tty_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),

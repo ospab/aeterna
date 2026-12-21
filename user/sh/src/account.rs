@@ -46,7 +46,13 @@ pub fn set_vars(go_home: bool) {
     var_set("USER", &me.name);
     var_set("LOGNAME", &me.name);
     var_set("HOME", &home);
-    if go_home { var_set("PWD", if liboos::fs::stat(&home).is_some() { &home } else { "/" }); }
+    if go_home {
+        let target = if liboos::fs::stat(&home).is_some_and(|s| s.is_dir) { &home } else { "/" };
+        match liboos::process::set_current_dir(target) {
+            Ok(()) | Err(liboos::sys::err::INVALID_SYSCALL) => var_set("PWD", target),
+            Err(_) => var_set("PWD", &crate::working_dir()),
+        }
+    }
 }
 
 /// `sh --login [name]`: become a user before the shell starts. With a name (`su`) there is one

@@ -243,6 +243,22 @@ pub struct SpawnSpec {
     pub service_user: Option<crate::core::rights::User>,
 }
 
+/// Canonical VFS directory path, without granting access to its contents.
+/// The metadata check has the same visibility as stat. The ordinary checks
+/// for rights to read, write and execute still apply to every resolved path.
+pub fn directory_path(path: &str) -> Result<Option<Arc<str>>, i64> {
+    if !path.starts_with('/') || path.len() > 255 || path.as_bytes().contains(&0) {
+        return Err(err::INVALID);
+    }
+    let path = crate::core::rights::clean(path);
+    if path == "/" { return Ok(None); }
+    match crate::fs::stat(&path) {
+        Some(entry) if entry.node_type == crate::fs::NodeType::Directory => Ok(Some(Arc::from(path))),
+        Some(_) => Err(crate::core::syscall::SyscallError::WrongType as i64),
+        None => Err(err::NOT_FOUND),
+    }
+}
+
 /// Start a program as a child of the calling task. Returns the pid.
 pub fn spawn(spec: SpawnSpec) -> Result<u32, i64> {
     if !has_room() {
@@ -280,9 +296,15 @@ pub fn spawn(spec: SpawnSpec) -> Result<u32, i64> {
     let argv: Vec<&str> = spec.argv.iter().map(|s| s.as_str()).collect();
     let envp: Vec<&str> = spec.envp.iter().map(|s| s.as_str()).collect();
     let me = scheduler::current_process_id();
+    // Impersonation must not inherit the launching account's directory.
+    let cwd = match spec.service_user.as_ref() {
+        Some(user) => directory_path(&alloc::format!("/home/{}", user.name)).ok().flatten(),
+        None => scheduler::current_cwd(),
+    };
+    let cwd_path = cwd.as_deref().unwrap_or("/");
     let rights = match spec.service_user {
-        Some(user) => crate::core::rights::for_service(&spec.path, &argv, &envp, user),
-        None => crate::core::rights::for_program(&spec.path, &argv, &envp),
+        Some(user) => crate::core::rights::for_service(&spec.path, &argv, &envp, cwd_path, user),
+        None => crate::core::rights::for_program(&spec.path, &argv, &envp, cwd_path),
     };
     elf::spawn_ex(SpawnOpts {
         name,
@@ -294,6 +316,7 @@ pub fn spawn(spec: SpawnSpec) -> Result<u32, i64> {
         handles: &[],
         fds: Some(fds),
         ppid: Some(me),
+        cwd,
     })
     .map_err(|e| match e {
         elf::ElfError::OutOfMemory | elf::ElfError::SpawnFailed => err::NO_MEMORY,

@@ -524,7 +524,7 @@ pub fn user_environment() {
     super::setenv("LOGNAME", &name);
     super::setenv("HOME", &home);
     super::setenv("PS1", "\\u@\\h:\\w$ ");
-    super::setenv("PWD", if crate::fs::exists(&home) { &home } else { "/" });
+    super::set_cwd(if crate::fs::stat(&home).is_some_and(|s| s.node_type == crate::fs::NodeType::Directory) { &home } else { "/" });
 }
 
 // ─── Console login ───────────────────────────────────────────────────────────

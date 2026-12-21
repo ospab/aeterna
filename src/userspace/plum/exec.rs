@@ -157,11 +157,13 @@ fn run_inner(n: &Node) -> i32 {
             if *subshell {
                 let sh = shell();
                 let saved_env = sh.env.clone();
+                let saved_cwd = sh.cwd_path.clone();
                 let saved_pos = sh.positional.clone();
                 let saved_funcs = sh.functions.clone();
                 let st = run_node(body);
                 let sh = shell();
                 sh.env = saved_env;
+                sh.cwd_path = saved_cwd;
                 sh.positional = saved_pos;
                 sh.functions = saved_funcs;
                 if let Control::Exit(_) = sh.control { sh.control = Control::None; }
@@ -625,16 +627,25 @@ fn run_elf(name: &str, path: &str, image: &[u8], args: &[String]) -> i32 {
         .map(|(k, v)| alloc::format!("{}={}", k, v))
         .collect();
     let envp: Vec<&str> = env_strings.iter().map(|s| s.as_str()).collect();
+    let cwd = match crate::core::proc::directory_path(super::cwd()) {
+        Ok(cwd) => cwd,
+        Err(_) => {
+            io::err("plum: current directory is no longer available\n");
+            return 126;
+        }
+    };
+    let cwd_path = cwd.as_deref().unwrap_or("/");
     let spawned = crate::core::elf::spawn_ex(crate::core::elf::SpawnOpts {
         name: prog,
         image,
         args: &argv,
         envp: &envp,
         caps,
-        rights: crate::core::rights::for_program(path, &argv, &envp),
+        rights: crate::core::rights::for_program(path, &argv, &envp, cwd_path),
         handles: &[],
         fds: None,
         ppid: None,
+        cwd,
     });
     let pid = match spawned {
         Ok(pid) => pid,
@@ -752,6 +763,8 @@ fn command_subst(code: &str) -> Result<String, String> {
         return Err(String::from("command substitution nested too deeply"));
     }
     sh.subst_depth += 1;
+    let saved_cwd = sh.cwd_path.clone();
+    let saved_dirs = ["PWD", "OLDPWD"].map(|name| (name, sh.env.get(name).cloned()));
     let node = parse::parse(code);
     let saved_control = shell().control;
     io::push(io::Sink::Capture, io::ErrSink::Inherit, io::Stdin::Inherit);
@@ -768,6 +781,10 @@ fn command_subst(code: &str) -> Result<String, String> {
     let sh = shell();
     sh.subst_depth -= 1;
     sh.control = saved_control;
+    sh.cwd_path = saved_cwd;
+    for (name, value) in saved_dirs {
+        if let Some(value) = value { sh.env.insert(String::from(name), value); } else { sh.env.remove(name); }
+    }
     super::set_exit_code(st);
     while out.ends_with('\n') {
         out.pop();

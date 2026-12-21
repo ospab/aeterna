@@ -547,7 +547,7 @@ fn glob_expand(pat: &str) -> Vec<String> {
     let mut cur: Vec<(String, String)> = if absolute {
         alloc::vec![(String::new(), String::new())]
     } else {
-        let cwd = var_get("PWD").unwrap_or_else(|| String::from("/"));
+        let cwd = crate::working_dir();
         alloc::vec![(String::new(), if cwd == "/" { String::new() } else { cwd })]
     };
     for (ci, comp) in comps.iter().enumerate() {

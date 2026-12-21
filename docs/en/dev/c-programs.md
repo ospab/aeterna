@@ -142,6 +142,20 @@ The exit status of `main` is the exit status of the process.
 | TLS | `__thread` variables work in the main thread (musl sets the FS base through system call 380) |
 | Signals | `signal` and `sigaction` accept handlers and never call them; `raise` and `kill` on oneself end the process with status 128 + signal |
 
+### Working directory
+
+The kernel stores the process's absolute working-directory path. `chdir`
+validates that the path names an existing directory. An ordinary child inherits
+this path at spawn; the `PWD` environment variable does not set it. Directory
+selection does not grant access to the directory or to files below it. A
+program must still have permission for each file operation.
+
+The implementation normalizes paths lexically. It does not keep a directory
+inode open across a rename, deletion, or mount replacement. Symlinks,
+`fchdir` and spawn actions that change only the child's working directory
+remain unsupported. Builds using older kernels keep the former process-local
+libc directory, which is not inherited.
+
 ## What is missing
 
 These return -1 with `errno` = `ENOSYS` (or do nothing, where noted):

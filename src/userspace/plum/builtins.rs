@@ -245,7 +245,7 @@ fn cd(args: &[String]) -> i32 {
         Some(st) if st.node_type == crate::fs::NodeType::Directory => {
             let old = String::from(super::cwd());
             super::setenv("OLDPWD", &old);
-            super::setenv("PWD", &abs);
+            super::set_cwd(&abs);
             0
         }
         Some(_) if abs != "/" => {
@@ -258,7 +258,7 @@ fn cd(args: &[String]) -> i32 {
             if abs == "/" {
                 let old = String::from(super::cwd());
                 super::setenv("OLDPWD", &old);
-                super::setenv("PWD", "/");
+                super::set_cwd("/");
                 return 0;
             }
             io::err("cd: ");
