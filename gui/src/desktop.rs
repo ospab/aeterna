@@ -60,6 +60,7 @@ const PANEL_MORE_WIDTH: i32 = 42;
 /// The keys the desk itself handles: what the Keys page of the settings shows.
 pub const KEYS: &[(&str, &str)] = &[
     ("Æ", "Open the prompt"),
+    ("Tab / Shift + Tab", "Next / previous prompt result"),
     ("Æ + arrow", "Go to the next window on that side"),
     ("Æ + Shift + arrow", "Move the window to that side"),
     ("Æ + Space", "See the whole desk, and back"),
@@ -914,7 +915,9 @@ impl Desktop {
             Key::Right => { p.at = None; p.side = Direction::Right; }
             Key::Up if mods.shift => { p.at = None; p.side = Direction::Up; }
             Key::Down if mods.shift => { p.at = None; p.side = Direction::Down; }
-            Key::Up if n > 0 => p.sel = if p.sel == 0 { n - 1 } else { p.sel - 1 },
+            Key::Up | Key::Tab if n > 0 && (key == Key::Up || mods.shift) => {
+                p.sel = if p.sel == 0 { n - 1 } else { p.sel - 1 };
+            }
             Key::Down | Key::Tab if n > 0 => p.sel = (p.sel + 1) % n,
             _ if p.question.is_some() => {}
             Key::Backspace => changed = p.text.pop().is_some(),
@@ -1842,6 +1845,28 @@ mod tests {
             assert_eq!(t.d.actions, [ShellAction::Open(100 + n as u32)]);
             assert!(!t.d.prompt_open());
         }
+    }
+
+    #[test]
+    fn prompt_reverse_tab_scrolls_back_and_opens_the_previous_entry() {
+        let mut t = Rig::new();
+        let shift = Modifiers { shift: true, ..Modifiers::NONE };
+        let count = PROMPT_ROWS + 2;
+        t.key(Key::Meta, Modifiers::NONE);
+        t.d.set_entries((0..count).map(|i| entry(100 + i as u32)).collect());
+        t.d.actions.clear();
+
+        t.key(Key::Tab, shift);
+        let p = t.d.prompt.as_ref().unwrap();
+        assert_eq!((p.sel, p.top), (count - 1, count - PROMPT_ROWS));
+        t.key(Key::Tab, Modifiers::NONE);
+        let p = t.d.prompt.as_ref().unwrap();
+        assert_eq!((p.sel, p.top), (0, 0));
+
+        t.key(Key::Down, Modifiers::NONE);
+        t.key(Key::Tab, shift);
+        t.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(t.d.actions, [ShellAction::Open(100)]);
     }
 
     #[test]

@@ -26,6 +26,7 @@ There is no task bar, no tray and no minimise. What replaces them:
 | Key | Action |
 |---|---|
 | `Æ` | open the prompt |
+| Tab / Shift + Tab in the prompt | next / previous result |
 | `Æ` + arrow | go to the next window on that side |
 | `Æ` + Shift + arrow | move the window to that side |
 | an arrow held while a window opens | the window opens on that side of the active one |

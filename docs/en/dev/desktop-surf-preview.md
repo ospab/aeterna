@@ -110,9 +110,10 @@ OVMF separately if needed. No live sites, TLS or JavaScript are exercised here.
   `bash ports/port.sh build surf-js` at the repository root, and install the
   resulting worker on a disposable VM. Launch Surf from Desktop and open
   `surf://js-fixture`. The two fixed embedded modules should render
-  **Module graph loaded: 32**, along with a **Script-created button**.
-  Click the button and check that the page now says
-  **Imported click handled: 32**. The fixture accepts
+  **Module graph loaded: 32**, along with a script-created
+  **Script count: 0** button. Two clicks should change it to
+  **Script count: 2**; reopening the fixture resets it to zero.
+  Surf tracks the count across isolated script invocations. The fixture accepts
   only its built-in dependency; it does not fetch arbitrary imports or
   execute website JavaScript. It is not a React compatibility test.
 - When given the HTML snapshot from `ospab.org` by an isolated test server,
