@@ -80,3 +80,11 @@ network unless the host has explicitly enabled routing.
 The server runs in the foreground. Stop it with Ctrl+C in the guest console.
 The package does not provide forwarding or file-transfer
 subsystems.
+
+The remote shell inherits the daemon's limited account permissions. It can
+read the running build with `uname -a` or `tomato system`. The latter shows
+the installed version and boot counter only when the process already has
+read access to the system package record. `tomato -Qi NAME` and
+`tomato -Ql NAME` likewise require access to that package's record.
+Other commands that use the privileged kernel bridge, including installing
+packages and upgrading the system, are not enabled by SSH login.

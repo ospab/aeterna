@@ -1288,32 +1288,9 @@ fn cmd_version() {
 
 fn cmd_uname(args: &str) {
     let a = args.trim();
-    let all = a.contains('a') && a.starts_with('-') || a == "--all";
-    let host = hostname();
-    if a.is_empty() || a == "-s" {
-        puts("AETERNA\n");
-    } else if all {
-        puts("AETERNA ");
-        puts(&host);
-        puts(" ");
-        puts(crate::version::VERSION_STR);
-        puts(" ");
-        puts(crate::version::KERNEL_BUILD);
-        puts(" ");
-        puts(crate::version::ARCH);
-        puts(" ospab.os\n");
-    } else if a == "-v" {
-        puts(crate::version::KERNEL_BUILD);
-        puts("\n");
-    } else if a == "-n" {
-        puts(&host);
-        puts("\n");
-    } else if a == "-r" {
-        puts(crate::version::VERSION_STR);
-        puts("\n");
-    } else if a == "-m" || a == "-p" {
-        puts(crate::version::ARCH);
-        puts("\n");
+    let field = if a.starts_with('-') && a.contains('a') { "-a" } else { a };
+    if let Some(text) = crate::version::uname_text(field) {
+        puts(&text);
     } else {
         err_print("uname: unknown option ");
         err_print(a);

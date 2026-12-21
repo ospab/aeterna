@@ -11,8 +11,8 @@ All events logged to kernel ring buffer (klog) and serial.
 extern crate alloc;
 
 mod terminal;
-mod version;
 mod installer;
+use ospab_os::version;
 
 use alloc::boxed::Box;
 use ospab_os::arch::x86_64::serial;

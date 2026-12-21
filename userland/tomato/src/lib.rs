@@ -640,22 +640,41 @@ fn info(name: &str, files_only: bool) {
         Some(r) => r,
         None => { io::err("tomato: package '"); io::err(name); io::err("' was not found\n"); return; }
     };
+    io::out(&record_text(name, &rec, files_only));
+}
+
+fn record_text(name: &str, rec: &str, files_only: bool) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
     if files_only {
         for l in rec.lines() {
-            if let Some(f) = l.strip_prefix("file=") { io::out(name); io::out(" "); io::out(f); io::out("\n"); }
+            if let Some(f) = l.strip_prefix("file=") { let _ = writeln!(out, "{} {}", name, f); }
         }
-        return;
+        return out;
     }
     let files = rec.lines().filter(|l| l.starts_with("file=")).count();
-    io::out(&alloc::format!("Name           : {}\n", name));
-    io::out(&alloc::format!("Version        : {}\n", record_field(&rec, "version").unwrap_or("?")));
-    io::out(&alloc::format!("Description    : {}\n", record_field(&rec, "description").unwrap_or("")));
-    if let Some(gui) = record_field(&rec, "gui") {
-        io::out(&alloc::format!("GUI            : {}\n", gui));
+    let _ = writeln!(out, "Name           : {}", name);
+    let _ = writeln!(out, "Version        : {}", record_field(rec, "version").unwrap_or("?"));
+    let _ = writeln!(out, "Description    : {}", record_field(rec, "description").unwrap_or(""));
+    if let Some(gui) = record_field(rec, "gui") {
+        let _ = writeln!(out, "GUI            : {}", gui);
     }
-    io::out(&alloc::format!("Depends on     : {}\n", record_field(&rec, "depends").filter(|d| !d.is_empty()).unwrap_or("None")));
-    io::out(&alloc::format!("Installed from : {}\n", record_field(&rec, "installed_from").unwrap_or("?")));
-    io::out(&alloc::format!("Files          : {}\n", files));
+    let _ = writeln!(out, "Depends on     : {}", record_field(rec, "depends").filter(|d| !d.is_empty()).unwrap_or("None"));
+    let _ = writeln!(out, "Installed from : {}", record_field(rec, "installed_from").unwrap_or("?"));
+    let _ = writeln!(out, "Files          : {}", files);
+    out
+}
+
+/// Read a fixed-format record only if the caller already has access to that
+/// exact path. This query cannot request or inherit a new approval.
+pub(crate) fn scoped_record(name: &str, files_only: bool) -> Option<(i32, String)> {
+    if name.len() > 63 || !valid_pkg_name(name) || !crate::core::rights::details(&record_path(name)) {
+        return None;
+    }
+    Some(match read_record(name) {
+        Some(rec) => (0, record_text(name, &rec, files_only)),
+        None => (1, alloc::format!("tomato: package '{}' was not found\n", name)),
+    })
 }
 
 fn remove(name: &str, skip_dep_check: bool) {
@@ -1322,19 +1341,35 @@ fn install_system(hdr: &TmtHeader, meta: &str, entries: &[(String, &[u8])], sour
 
 /// `tomato system`: running build, installed system package, state of the boot counter.
 fn system_status() {
-    io::out(&alloc::format!("running   : {}\n", crate::esp::running_version()));
-    match read_record(SYSTEM_PKG) {
-        Some(r) => io::out(&alloc::format!("installed : {} {}\n", SYSTEM_PKG, record_field(&r, "version").unwrap_or("?"))),
-        None => io::out(&alloc::format!("installed : {} is not installed (the system came with the ISO)\n", SYSTEM_PKG)),
+    io::out(&system_status_text(true));
+}
+
+pub(crate) fn scoped_system_status() -> String {
+    system_status_text(crate::core::rights::details(&record_path(SYSTEM_PKG)))
+}
+
+fn system_status_text(can_read_record: bool) -> String {
+    use core::fmt::Write as _;
+    let mut out = alloc::format!("running   : {}\n", crate::esp::running_version());
+    if can_read_record {
+        match read_record(SYSTEM_PKG) {
+            Some(r) => { let _ = writeln!(out, "installed : {} {}", SYSTEM_PKG, record_field(&r, "version").unwrap_or("?")); }
+            None => { let _ = writeln!(out, "installed : {} is not installed (the system came with the ISO)", SYSTEM_PKG); }
+        }
+    } else {
+        out.push_str("installed : package record not granted to this process\n");
+        out.push_str("boot state: unavailable without access to the system package record\n");
+        return out;
     }
     match crate::esp::read_state() {
-        None => io::out("boot state: no update pending\n"),
+        None => out.push_str("boot state: no update pending\n"),
         Some(s) => {
             let what = if s.failed { "FAILED, the loader boots the previous kernel" }
                 else if s.pending { "pending, waiting for a successful boot" } else { "confirmed" };
-            io::out(&alloc::format!("boot state: update {} {} (tries left {}), previous {}\n", s.version, what, s.tries, s.previous));
+            let _ = writeln!(out, "boot state: update {} {} (tries left {}), previous {}", s.version, what, s.tries, s.previous);
         }
     }
+    out
 }
 
 // ─── .tmt command integration ─────────────────────────────────────────────

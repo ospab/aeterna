@@ -36,3 +36,18 @@ pub const ARCH: &str = "x86_64";
 
 /// License of the kernel and everything in this repository.
 pub const LICENSE: &str = "AGPL-3.0-only";
+
+/// Read-only system identity, shared by local and restricted remote shells.
+pub fn uname_text(field: &str) -> Option<alloc::string::String> {
+    let text = match field {
+        "" | "-s" => alloc::format!("AETERNA\n"),
+        "-a" | "--all" => alloc::format!("AETERNA {} {} {} {} ospab.os\n",
+            crate::userspace::plum::hostname(), VERSION_STR, KERNEL_BUILD, ARCH),
+        "-v" => alloc::format!("{}\n", KERNEL_BUILD),
+        "-n" => alloc::format!("{}\n", crate::userspace::plum::hostname()),
+        "-r" => alloc::format!("{}\n", VERSION_STR),
+        "-m" | "-p" => alloc::format!("{}\n", ARCH),
+        _ => return None,
+    };
+    Some(text)
+}

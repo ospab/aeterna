@@ -60,6 +60,7 @@ pub mod config;
 pub mod update;
 pub mod esp;
 pub mod recovery;
+pub mod version;
 
 // DOOM engine (bare-metal port)
 pub mod doom;

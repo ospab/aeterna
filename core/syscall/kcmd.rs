@@ -28,10 +28,14 @@ use crate::userspace::plum::{self, io};
 
 use super::SyscallError as E;
 
+#[path = "kcmd_query.rs"]
+mod query;
+
 static BUSY: AtomicBool = AtomicBool::new(false);
 static mut CAPTURE: String = String::new();
 
 const MAX_REQ: usize = 64 * 1024;
+const MAX_QUERY_REQ: usize = 512;
 const HEADER: usize = 24;
 
 fn hook(text: &str, _color: u32) {
@@ -44,15 +48,14 @@ pub fn kcmd(req_ptr: u64, req_len: u64) -> i64 {
     if !scheduler::has_capability(Capability::Spawn) && !scheduler::has_capability(Capability::System) {
         return E::PermissionDenied as i64;
     }
-    // The commands run with the rights of the kernel: only for the shell and the desktop.
-    if !crate::core::rights::full() {
-        return E::PermissionDenied as i64;
-    }
+    // Executing the shared command handlers still requires full rights. A
+    // limited process can request only the separate, fixed read-only queries.
+    let full = crate::core::rights::full();
     let req_len = req_len as usize;
     if req_len < HEADER {
         return E::InvalidArgument as i64;
     }
-    let req = match usercopy::read_user_bytes(req_ptr, req_len, MAX_REQ) {
+    let req = match usercopy::read_user_bytes(req_ptr, req_len, if full { MAX_REQ } else { MAX_QUERY_REQ }) {
         Ok(r) => r,
         Err(e) => return E::from(e) as i64,
     };
@@ -61,6 +64,29 @@ pub fn kcmd(req_ptr: u64, req_len: u64) -> i64 {
     if !usercopy::range_ok(out_ptr, out_cap) {
         return E::BadAddress as i64;
     }
+    if !full {
+        let Some((_, argv)) = req[HEADER..].split_last().filter(|(last, _)| **last == 0) else {
+            return E::InvalidArgument as i64;
+        };
+        let Ok(argv) = core::str::from_utf8(argv) else {
+            return E::InvalidArgument as i64;
+        };
+        let args: Vec<&str> = argv.split('\0').skip(1).collect();
+        let result = match query::select(&args) {
+            Some(query::Query::Uname(field)) => crate::version::uname_text(field)
+                .map(|text| (0, text)).ok_or(E::InvalidArgument),
+            Some(query::Query::TomatoSystem) => Ok((0, crate::userspace::tomato::scoped_system_status())),
+            Some(query::Query::TomatoRecord { name, files_only }) =>
+                crate::userspace::tomato::scoped_record(name, files_only)
+                    .ok_or(E::PermissionDenied),
+            None => Err(E::PermissionDenied),
+        };
+        return match result {
+            Ok((status, text)) => copy_result(req_ptr, out_ptr, out_cap, status, &text),
+            Err(error) => error as i64,
+        };
+    }
+
     let mut strings: Vec<String> = req[HEADER..]
         .split(|&b| b == 0)
         .map(|s| String::from_utf8_lossy(s).into_owned())
@@ -80,6 +106,10 @@ pub fn kcmd(req_ptr: u64, req_len: u64) -> i64 {
     let (status, text) = crate::core::rights::command_scope(|| run_locked(&cwd, &strings));
     BUSY.store(false, Ordering::Release);
 
+    copy_result(req_ptr, out_ptr, out_cap, status, &text)
+}
+
+fn copy_result(req_ptr: u64, out_ptr: u64, out_cap: usize, status: i32, text: &str) -> i64 {
     let n = text.len().min(out_cap);
     if n > 0 {
         if let Err(e) = usercopy::copy_to_user(out_ptr, &text.as_bytes()[..n]) {
