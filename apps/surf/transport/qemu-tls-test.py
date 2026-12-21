@@ -25,6 +25,8 @@ BODY = b"Verified Surf test body\n"
 GUI_BODY = b"Verified native HTTPS page"
 GZIP_BODY = b"Verified gzip HTTPS page"
 ANCHOR_BODY = b"Server redirect destination"
+STYLE_BODY = b"p { color: #174ca0; }"
+LONG_CSP_TYPE = "text/html; charset=utf-8; ignored=" + "a" * (255 - len("text/html; charset=utf-8; ignored="))
 TCP = ["good", "wrong", "unknown", "plain"]
 TYPE = {
     " ": "spc", "-": "minus", "/": "slash", ".": "dot",
@@ -67,6 +69,13 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             kind = "text/html"
         elif self.path == "/over-budget":
             data = b"x" * (1024 * 1024 + 1)
+        elif self.path in ("/style.css", "/foreign.css", "/oversize.css"):
+            data = b"x" * (64 * 1024 + 1) if self.path == "/oversize.css" else STYLE_BODY
+            kind = "text/css"
+        elif self.path == "/wrong.css":
+            data = STYLE_BODY
+        elif self.path == "/long-csp":
+            data, kind = b"<!doctype html><p>Long MIME with CSP</p>", LONG_CSP_TYPE
         elif self.path == "/anchor-document":
             spacer = b"<p>Page spacer for anchor navigation</p>" * 40
             data = (b"<!doctype html><title>Anchor test</title><h1 id=client>Original destination</h1>"
@@ -78,6 +87,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             data, kind, encoding = gzip.compress(raw, mtime=0), "text/html", "gzip"
         self.send_response(200)
         self.send_header("Content-Type", kind)
+        if self.path == "/long-csp":
+            self.send_header("Content-Security-Policy", "default-src 'none'")
         if encoding:
             self.send_header("Content-Encoding", encoding)
         self.send_header("Content-Length", str(len(data)))
@@ -102,7 +113,8 @@ def serve(pki, name):
     return s
 
 
-def boot(qemu, firmware, iso, scratch, nic, cases, graphical, gzip_regression, anchor_regression):
+def boot(qemu, firmware, iso, scratch, nic, cases, graphical, gzip_regression, anchor_regression,
+         stylesheet_regression=False):
     serial = scratch / "fixture.serial"
     serial.unlink(missing_ok=True)
     args = [qemu, "-L", firmware, "-cpu", "max", "-m", "512", "-netdev", nic,
@@ -163,6 +175,21 @@ def boot(qemu, firmware, iso, scratch, nic, cases, graphical, gzip_regression, a
             assert data.count("the server certificate is not trusted for this address") >= 2
             assert "to an unsafe destination" in data
             assert "the response exceeded the browser's size limit" in data
+            if stylesheet_regression:
+                loc = "https://10.0.2.100:8443"
+                for name, flag, path, status in (
+                    ("style", "fetch-style", "/style-redirect", 0),
+                    ("style-port", "fetch-style", "/style-foreign", 1),
+                    ("style-mime", "fetch-style", "/wrong.css", 1),
+                    ("style-size", "fetch-style", "/oversize.css", 1),
+                    ("csp-long", "fetch", "/long-csp", 0),
+                ):
+                    type_keys(f"surf --{flag} {loc}{path}; echo surf-{name}-$?")
+                    data = wait(f"surf-{name}-{status}", 20)
+                    assert re.search(rf"^surf-{name}-{status}$", data, re.M), data[-3000:]
+                assert STYLE_BODY.decode() in data
+                assert LONG_CSP_TYPE + "; surf-no-external-style\t" in data
+                print("PASS: verified stylesheet redirect, bounded MIME/size, alternate port denied, long CSP MIME intact.")
             if graphical:
                 type_keys("desktop")
                 time.sleep(3)
@@ -196,6 +223,8 @@ def main():
     parser.add_argument("--desktop", type=Path, help="also drive and check the Desktop Surf UI (tesseract required)")
     parser.add_argument("--gzip-regression", action="store_true", help="check valid gzip and over-limit expansion in GUI")
     parser.add_argument("--anchor-regression", action="store_true", help="check explicit redirect anchor in GUI")
+    parser.add_argument("--stylesheet-regression", action="store_true",
+                        help="check the native HTTPS stylesheet command and a long MIME field with CSP")
     args = parser.parse_args()
     if (args.gzip_regression or args.anchor_regression) and not args.desktop:
         parser.error("GUI regressions require --desktop")
@@ -232,6 +261,9 @@ def main():
             loc = lambda port, scheme="https": f"{scheme}://10.0.2.100:{port}"
             good.redirects.update({"/redirect": "/page", "/down": loc(8446, "http") + "/leak",
                                    "/loop": "/loop", "/anchor-entry": "/anchor-document#server"})
+            if args.stylesheet_regression:
+                good.redirects.update({"/style-redirect": "/style.css",
+                                       "/style-foreign": loc(8447) + "/foreign.css"})
             plain.redirects["/upgrade"] = loc(8443) + "/page"
             cases = [("plain", loc(8446, "http") + "/page", 0),
                      ("trusted", loc(8443) + "/redirect", 0),
@@ -245,13 +277,19 @@ def main():
             nic = "user,id=nic,restrict=on"
             for port, server in enumerate((good, wrong, unknown, plain), start=8443):
                 nic += f",guestfwd=tcp:10.0.2.100:{port}-cmd:{sys.executable} {relay} {server.server_port}"
+            if args.stylesheet_regression:
+                # The alternate port is independently reachable with the same trusted certificate.
+                nic += f",guestfwd=tcp:10.0.2.100:8447-cmd:{sys.executable} {relay} {good.server_port}"
             try:
                 boot(os.environ["AETERNA_QEMU"], os.environ["AETERNA_QEMU_FIRMWARE"], iso, scratch, nic, cases,
-                     bool(args.desktop), args.gzip_regression, args.anchor_regression)
+                     bool(args.desktop), args.gzip_regression, args.anchor_regression, args.stylesheet_regression)
             finally:
                 for name, server in zip(TCP, (good, wrong, unknown, plain)):
                     print(f"{name} HTTP requests: {server.requests}", flush=True)
             expected = ["/redirect", "/page", "/down", "/page"] + ["/loop"] * 6 + ["/over-budget"]
+            if args.stylesheet_regression:
+                expected += ["/style-redirect", "/style.css", "/style-foreign",
+                             "/wrong.css", "/oversize.css", "/long-csp"]
             if args.desktop:
                 expected += ["/gui"]
             if args.gzip_regression:

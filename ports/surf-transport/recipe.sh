@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 VERSION=8.24.0
-REV=1
+REV=2
 DESCRIPTION="Surf's verified HTTP and HTTPS transfer worker"
 LICENSE='AGPL-3.0-only AND curl'
 HOMEPAGE=https://github.com/ospab/aeterna

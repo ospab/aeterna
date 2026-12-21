@@ -20,6 +20,7 @@ pub mod browser;
 pub mod charset;
 pub mod css;
 pub mod dom_edit;
+pub mod external_styles;
 pub mod html;
 pub mod module_discovery;
 pub mod module_resources;

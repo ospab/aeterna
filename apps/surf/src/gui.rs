@@ -11,6 +11,7 @@
 //! network either. "Stop" forgets the process and lets it end by itself: it must not be killed
 //! inside the kernel's HTTP call.
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -23,7 +24,8 @@ use oos_ui::text::TextEngine;
 use oos_ui::theme::{MONO, UI, UI_SEMIBOLD};
 use oos_ui::CursorShape;
 use surf_engine::browser::{about_page, data_uri, decode_image, doc_from_html, from_response, pending_images, reader_doc, source_doc};
-use surf_engine::css::Rgb;
+use surf_engine::css::{Rgb, Stylesheet};
+use surf_engine::external_styles::{self, Source as StyleSource};
 use surf_engine::layout::{find_text, Cfg, FieldKind, FontSpec, FragKind, Match, Measure, Page};
 use surf_engine::profile::{find_blocked_domain, Profile, Settings};
 use surf_engine::script_document::{Budget, ClickCallback, MutationError, Navigation, ScriptDocument, ScriptLayout, ScriptNode};
@@ -263,6 +265,16 @@ struct Loading {
     steps: i32,
 }
 
+/// Owned by one document in one tab. A new navigation discards the entire
+/// plan and forgets its outstanding job before it can apply any response.
+struct StyleLoad {
+    sources: VecDeque<StyleSource>,
+    sheet: Stylesheet,
+    remaining: usize,
+    accepted: bool,
+    pending: Option<(u32, Url)>,
+}
+
 struct ImageJob {
     job: u32,
     tab: u32,
@@ -301,12 +313,13 @@ struct Tab {
     private: bool,
     pix: Vec<(String, Rc<Vec<u32>>)>,
     img_queue: Vec<String>,
+    styles: Option<StyleLoad>,
     fixture: Option<Fixture>,
 }
 
 impl Tab {
     fn new(id: u32, private: bool) -> Tab {
-        Tab { id, loading: None, nav: Nav::new(), doc: None, view: None, page: None, title: String::new(), private, pix: Vec::new(), img_queue: Vec::new(), fixture: None }
+        Tab { id, loading: None, nav: Nav::new(), doc: None, view: None, page: None, title: String::new(), private, pix: Vec::new(), img_queue: Vec::new(), styles: None, fixture: None }
     }
     fn shown(&self) -> Option<&Doc> { self.view.as_ref().or(self.doc.as_ref()) }
 }
@@ -580,6 +593,7 @@ impl Surf {
 
     /// Nobody waits any more for what tab `i` was loading; the history is where it was before.
     fn leave(&mut self, cx: &mut Ctx, i: usize) {
+        self.cancel_styles(cx, i);
         let t = &mut self.tabs[i];
         if let Some((job, _, _)) = t.fixture.take().and_then(|f| f.job) { cx.platform().forget(job); }
         if let Some(l) = t.loading.take() {
@@ -675,8 +689,10 @@ impl Surf {
     /// Start loading `url` in tab `i`.
     fn load(&mut self, cx: &mut Ctx, i: usize, url: String, mode: Mode, steps: i32) {
         let Some(u) = Url::parse(&url) else { return };
+        self.cancel_styles(cx, i); // History can enter here without leave().
         if u.is_http() {
-            match cx.platform().run(&["surf", "--fetch", &u.without_fragment()]) {
+            // Do not mistake output from a PATH-selected app for verified transport.
+            match cx.platform().run(&["/usr/bin/surf", "--fetch", &u.without_fragment()]) {
                 Some(job) => {
                     self.tabs[i].loading = Some(Loading { job, url, mode, steps });
                     if i == self.cur {
@@ -701,6 +717,7 @@ impl Surf {
 
     /// A page is there, or it is certain that it will not come.
     fn finish(&mut self, cx: &mut Ctx, i: usize, url: String, mode: Mode, result: Result<Doc, String>) {
+        self.cancel_styles(cx, i);
         self.drop_images(cx, i);
         let (doc, good) = match result {
             Ok(d) => { let good = d.status < 400; (d, good) }
@@ -772,9 +789,26 @@ impl Surf {
             let Some(l) = &self.tabs[i].loading else { continue };
             let Some((status, out)) = cx.platform().poll_bytes(l.job) else { continue };
             let Some(l) = self.tabs[i].loading.take() else { continue };
+            let mut style_plan = None;
             let result = if status == 0 {
                 match (Url::parse(&l.url), Response::from_pipe(out)) {
-                    (Some(u), Some(r)) => from_response(&u, r),
+                    (Some(u), Some(r)) => {
+                        // Only the verified native fetch job reaches this path.
+                        // Preserve the actual final URL before decoding the body.
+                        let origin = external_styles::eligible_html(&r).then(|| r.final_url.clone());
+                        let doc = from_response(&u, r);
+                        if let (Ok(d), Some(origin)) = (&doc, origin) {
+                            style_plan = external_styles::plan(&d.text, &origin).filter(|plan| {
+                                // Only reconstruct a cascade whose inline sources exactly
+                                // match the old parser's semantics. No silently lost rules.
+                                plan.iter().filter_map(|source| match source {
+                                    StyleSource::Inline(css) => Some(css),
+                                    _ => None,
+                                }).eq(d.dom.styles.iter())
+                            });
+                        }
+                        doc
+                    }
                     _ => Err(String::from(self.t("no_fetch"))),
                 }
             } else {
@@ -782,9 +816,65 @@ impl Surf {
                 Err(String::from(if why.trim().is_empty() { self.t("no_fetch") } else { why.trim() }))
             };
             self.finish(cx, i, l.url, l.mode, result);
+            if let Some(sources) = style_plan {
+                self.tabs[i].styles = Some(StyleLoad { sources: sources.into(), sheet: Stylesheet::new(),
+                    remaining: external_styles::MAX_TOTAL, accepted: false, pending: None });
+            }
             return true;
         }
         false
+    }
+
+    fn cancel_styles(&mut self, cx: &mut Ctx, i: usize) {
+        if let Some((job, _)) = self.tabs[i].styles.take().and_then(|style| style.pending) {
+            cx.platform().forget(job);
+        }
+    }
+
+    /// Await at most one stylesheet transfer per browser, including after a
+    /// tab switch. As with other web jobs, a forgotten transfer may finish on
+    /// its own but cannot update the UI. Start requests on the active tab and
+    /// publish the combined cascade atomically.
+    fn collect_styles(&mut self, cx: &mut Ctx) {
+        for t in &mut self.tabs {
+            let Some(style) = t.styles.as_mut() else { continue };
+            let Some((job, _)) = style.pending.as_ref() else { continue };
+            let Some((status, bytes)) = cx.platform().poll_bytes(*job) else { return };
+            let (_, requested) = style.pending.take().unwrap();
+            if status == 0 {
+                if let Some(r) = Response::from_pipe(bytes).filter(|r|
+                    external_styles::accepted(r, &requested, style.remaining))
+                {
+                    if let Ok(css) = core::str::from_utf8(&r.body) {
+                        style.sheet.parse(css);
+                        style.remaining -= r.body.len();
+                        style.accepted = true;
+                    }
+                }
+            }
+        }
+
+        let Some(mut style) = self.tabs[self.cur].styles.take() else { return };
+        while let Some(source) = style.sources.pop_front() {
+            match source {
+                StyleSource::Inline(css) => style.sheet.parse(&css),
+                StyleSource::External(url) if style.remaining != 0 => {
+                    let address = url.without_fragment();
+                    if self.profile.should_block(&address) { continue; }
+                    if let Some(job) = cx.platform().run(&["/usr/bin/surf", "--fetch-style", &address]) {
+                        style.pending = Some((job, url));
+                        self.tabs[self.cur].styles = Some(style);
+                        return;
+                    }
+                }
+                StyleSource::External(_) | StyleSource::Skip => {}
+            }
+        }
+        let tab = &mut self.tabs[self.cur];
+        if style.accepted {
+            if let Some(doc) = tab.doc.as_mut() { doc.sheet = style.sheet; }
+            if tab.view.is_none() { self.layout_stale = true; }
+        }
     }
 
     /// Take over one image and ask for the next ones of the current tab.
@@ -1409,6 +1499,7 @@ impl Application for Surf {
             let w = cx.ui(self.win).map_or(0, |u| u.node(pn).bounds.w);
             if w > 50 && (w - self.layout_w).abs() > 2 { self.relayout(cx); return; }
         }
+        self.collect_styles(cx);
         self.collect_images(cx);
         if self.layout_stale && cx.platform().uptime_ms() >= self.layout_after { self.relayout(cx); }
         self.save_profile(cx);

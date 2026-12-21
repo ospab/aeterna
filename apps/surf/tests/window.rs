@@ -28,6 +28,9 @@ struct World {
     /// No answer comes while this is set.
     stuck: bool,
     asked: Vec<String>,
+    style_jobs: Vec<u32>,
+    styles_stuck: bool,
+    final_urls: BTreeMap<String, String>,
     forgotten: Vec<u32>,
     modules: Vec<String>,
     module_reply: Option<Vec<u8>>,
@@ -46,8 +49,14 @@ impl Platform for Fake {
     fn mkdir(&mut self, _: &str) -> bool { true }
     fn home(&mut self) -> String { "/home/me".into() }
     fn run(&mut self, argv: &[&str]) -> Option<u32> {
-        assert_eq!(argv[..2], ["surf", "--fetch"]);
-        world(|w| { w.asked.push(argv[2].into()); Some(w.asked.len() as u32) })
+        assert!(matches!(argv[..2],
+            ["surf" | "/usr/bin/surf", "--fetch"] | ["/usr/bin/surf", "--fetch-style"]));
+        world(|w| {
+            w.asked.push(argv[2].into());
+            let job = w.asked.len() as u32;
+            if argv[1] == "--fetch-style" { w.style_jobs.push(job); }
+            Some(job)
+        })
     }
     fn run_surf_fixture_module(&mut self, source: &[u8], vite: bool) -> Option<u32> {
         world(|w| {
@@ -60,7 +69,7 @@ impl Platform for Fake {
     fn poll_bytes(&mut self, job: u32) -> Option<(i32, Vec<u8>)> {
         world(|w| {
             assert!(!w.forgotten.contains(&job), "a forgotten job is asked for");
-            if w.stuck { return None; }
+            if w.stuck || (w.styles_stuck && w.style_jobs.contains(&job)) { return None; }
             if job > 1000 {
                 let source = &w.modules[job as usize - 1001];
                 if source.contains("from './view.js'") {
@@ -94,7 +103,8 @@ impl Platform for Fake {
             Some(match w.web.get(&url) {
                 Some((0, _, why)) => (1, why.clone()),
                 Some((status, kind, body)) => {
-                    let r = Response { status: *status, content_type: kind.to_string(), final_url: url, body: body.clone(), truncated: false };
+                    let final_url = w.final_urls.get(&url).cloned().unwrap_or(url);
+                    let r = Response { status: *status, content_type: kind.to_string(), final_url, body: body.clone(), truncated: false };
                     (0, [r.head_line().into_bytes(), r.body].concat())
                 }
                 None => (1, b"name not found".to_vec()),
@@ -231,6 +241,101 @@ impl Rig {
 }
 
 const FORM: &str = "<title>Form</title><h1>A form</h1><form action=/find><input name=a> <input name=b><input type=submit value=Go></form><img src=/pic.png>";
+
+#[test]
+fn explicit_verified_styles_apply_in_order_and_only_to_their_document() {
+    let markup = concat!(
+        "<title>Styles</title><style>p{color:#11aa11}</style>",
+        "<link rel=stylesheet href=/main.css>",
+        "<link rel=stylesheet href=/wrong.css>",
+        "<link rel=stylesheet href=/redirect.css>",
+        "<link rel=stylesheet href='https://a.test:8443/other.css'>",
+        "<template><link rel=stylesheet href=/hidden.css></template>",
+        "<style>p{color:#22bb22}</style>",
+        "<link rel=stylesheet href='/main.css#duplicate'>",
+        "<p>CSS proof paragraph</p>",
+    );
+    let mut r = Rig::new(&[
+        ("https://a.test/", 200, "text/html", markup),
+        ("https://a.test/main.css", 200, "text/css",
+            "@import url(/nested.css); p{background:url(/pixel); color:#174ca0}"),
+        ("https://a.test/wrong.css", 200, "text/plain", "p{display:none}"),
+        ("https://a.test/redirect.css", 200, "text/css", "p{display:none}"),
+        ("http://a.test/", 200, "text/html", markup),
+        ("https://a.test/csp", 200, "text/html; surf-no-external-style", markup),
+    ]);
+    world(|w| {
+        w.final_urls.insert("https://a.test/redirect.css".into(),
+            "https://a.test:8443/redirect.css".into());
+        w.styles_stuck = true;
+    });
+
+    r.go("https://a.test/");
+    assert_eq!(world(|w| w.asked.clone()), ["https://a.test/", "https://a.test/wrong.css"]);
+    world(|w| w.styles_stuck = false);
+    r.run(1000);
+    assert_eq!(world(|w| w.asked.clone()), ["https://a.test/", "https://a.test/wrong.css",
+        "https://a.test/redirect.css", "https://a.test/main.css"]);
+    let node = r.find(|w| matches!(w, Widget::Page { .. }));
+    let Widget::Page { content, .. } = &r.ui().node(node).widget else { panic!("missing page"); };
+    assert!(content.runs.iter().any(|run| run.text.contains("CSS proof") &&
+        (run.color.r(), run.color.g(), run.color.b()) == (0x17, 0x4c, 0xa0)));
+
+    r.go("http://a.test/");
+    r.go("https://a.test/csp");
+    assert_eq!(world(|w| w.style_jobs.len()), 3, "plain HTTP and CSP must not queue CSS");
+
+    world(|w| w.styles_stuck = true);
+    r.go("https://a.test/");
+    let job = world(|w| *w.style_jobs.last().unwrap());
+    r.go("surf://vite-fixture");
+    assert!(world(|w| w.forgotten.contains(&job)));
+    assert!(r.page().contains("Surf module ready"));
+    assert!(r.page().contains("Count: 0"));
+    r.click_text("Count: 0");
+    assert!(r.page().contains("Count: 1"));
+    assert_eq!(world(|w| w.style_jobs.last().copied()), Some(job));
+}
+
+#[test]
+fn rejected_styles_leave_the_original_inline_cascade_intact() {
+    let bad = concat!("<style>p{color:#224466}</style>",
+        "<link rel=stylesheet href=/bad.css><p>Inline proof</p>");
+    let unsupported = concat!("<style media='(orientation:landscape)'>p{color:#224466}</style>",
+        "<link rel=stylesheet href=/good.css><p>Inline proof</p>");
+    let mut r = Rig::new(&[
+        ("https://a.test/", 200, "text/html", bad),
+        ("https://a.test/bad.css", 200, "text/plain", "p{display:none}"),
+        ("https://a.test/unsupported", 200, "text/html", unsupported),
+        ("https://a.test/good.css", 200, "text/css", "p{display:none}"),
+    ]);
+    for page in ["https://a.test/", "https://a.test/unsupported"] {
+        r.go(page);
+        r.run(1000);
+        let node = r.find(|w| matches!(w, Widget::Page { .. }));
+        let Widget::Page { content, .. } = &r.ui().node(node).widget else { panic!("missing page"); };
+        assert!(content.runs.iter().any(|run| run.text.contains("Inline proof") &&
+            (run.color.r(), run.color.g(), run.color.b()) == (0x22, 0x44, 0x66)));
+    }
+    assert_eq!(world(|w| w.asked.clone()), ["https://a.test/", "https://a.test/bad.css",
+        "https://a.test/unsupported"], "unsupported inline cascade must not be reconstructed");
+}
+
+#[test]
+fn closing_the_style_tab_forgets_its_in_flight_job() {
+    let mut r = Rig::new(&[
+        ("https://a.test/", 200, "text/html",
+            "<link rel=stylesheet href=/main.css><p>Stay here</p>"),
+    ]);
+    world(|w| w.styles_stuck = true);
+    r.strip(StripPart::New, MouseButton::Left);
+    r.go("https://a.test/");
+    let job = world(|w| *w.style_jobs.last().unwrap());
+    r.strip(StripPart::Tab(0), MouseButton::Left);
+    r.strip(StripPart::Close(1), MouseButton::Left);
+    assert!(world(|w| w.forgotten.contains(&job)));
+    assert_eq!(r.tabs().len(), 1);
+}
 
 #[test]
 fn module_fixture_requires_address_submission_and_forgets_left_jobs() {

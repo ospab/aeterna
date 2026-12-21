@@ -39,7 +39,7 @@ kernel/loader variables set for the selected kernel, point at the
 ```sh
 python3 apps/surf/transport/qemu-tls-test.py \
   /absolute/scratch/surf-fixture scripts/mkiso.sh /absolute/path/to/tmt \
-  /absolute/packages/surf-0.4.2.tmt /absolute/packages/surf-transport-8.24.0-1.tmt
+  /absolute/packages/surf-0.4.2.tmt /absolute/packages/surf-transport-8.24.0-2.tmt
 ```
 
 Set `AETERNA_QEMU`, `AETERNA_QEMU_FIRMWARE` and `CFG` for the fixture.
@@ -48,6 +48,11 @@ graphical Surf path, using Tesseract to verify the guest screen.
 With a build that rejects undecodable compressed documents, also pass
 `--gzip-regression` to check rendered gzip HTML and the visible error for
 a body that expands beyond the 16-MiB decoded limit.
+With the revision-2 worker and a Surf binary that supports `--fetch-style`,
+add `--stylesheet-regression` to test same-origin HTTPS redirects, rejection
+of an alternate port with a valid certificate, wrong MIME and oversized CSS,
+and a long ordinary Content-Type carrying an enforcing CSP header. This flag
+tests the transport command; it does not exercise browser layout.
 The runner boots with no writable disk and can reach only its own
 loopback servers through restricted QEMU forwarding. It checks ordinary
 HTTP, HTTPS with the right trust and address, a wrong peer address, an

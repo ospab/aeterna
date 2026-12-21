@@ -12,6 +12,10 @@ liboos::entry!(main);
 fn main(args: liboos::Args) -> i32 {
     // For the desktop version: `surf --fetch URL`.
     let mut a = args.iter().skip(1);
-    if let (Some("--fetch"), Some(url)) = (a.next(), a.next()) { return surf::net::fetch_to_stdout(url); }
+    match (a.next(), a.next()) {
+        (Some("--fetch"), Some(url)) => return surf::net::fetch_to_stdout(url),
+        (Some("--fetch-style"), Some(url)) => return surf::net::fetch_style_to_stdout(url),
+        _ => {}
+    }
     surf::tui::run(args)
 }
