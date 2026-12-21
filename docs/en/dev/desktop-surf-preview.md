@@ -116,6 +116,11 @@ OVMF separately if needed. No live sites, TLS or JavaScript are exercised here.
   Surf tracks the count across isolated script invocations. The fixture accepts
   only its built-in dependency; it does not fetch arbitrary imports or
   execute website JavaScript. It is not a React compatibility test.
+  The separate `surf://vite-fixture` opens the checked-in Vite-style
+  example with its relative module, inline configuration and stylesheet.
+  Expect **Surf module ready** and a **Count: 0** button. Two clicks
+  should reach **Count: 2**; reopening the fixture resets it to zero.
+  This still runs only bundled test code and does not run React or load a site.
 - When given the HTML snapshot from `ospab.org` by an isolated test server,
   Surf displayed its script-required notice. That was not a direct HTTPS
   visit in Surf. The test address is local to the test VM.
