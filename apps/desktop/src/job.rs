@@ -48,14 +48,15 @@ impl Jobs {
         self.spawn(&path, argv, &env.iter().map(String::as_str).collect::<Vec<_>>(), &[], MAX_OUTPUT, None)
     }
 
-    pub fn run_surf_fixture_module(&mut self, source: &[u8]) -> Option<u32> {
+    pub fn run_surf_fixture_module(&mut self, source: &[u8], vite: bool) -> Option<u32> {
         const WORKER: &str = "/usr/bin/surf-js";
         if source.is_empty() || source.len() > 4096
             || self.list.iter().filter(|j| j.deadline_ns.is_some()).count() >= 4
         { return None; }
         // No PATH lookup, content-derived arguments, inherited fds, native
         // application environment, or extra requested capabilities.
-        self.spawn(WORKER, &[WORKER, "--fixture-graph"], &[], source, 16 * 1024,
+        let mode = if vite { "--vite-fixture" } else { "--fixture-graph" };
+        self.spawn(WORKER, &[WORKER, mode], &[], source, 16 * 1024,
             Some(liboos::screen::clock_ns().saturating_add(4_000_000_000)))
     }
 

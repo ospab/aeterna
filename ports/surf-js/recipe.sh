@@ -16,6 +16,12 @@ build() {
             -c "$unit.c" -o "$unit.o"
     done
     # Deliberately omit qjs, quickjs-libc, file/module loaders, and all host bindings.
+    # Embed the actual checked-in relative module byte-for-byte, with no guest
+    # file lookup or network access at runtime.
+    local fixture="$ROOT/apps/surf-engine/tests/fixtures/vite-entry/view.js"
+    [ -s "$fixture" ] || die "surf-js: missing Vite fixture module"
+    [ "$(wc -c < "$fixture")" -le 4096 ] || die "surf-js: Vite fixture module too big"
+    od -An -v -tu1 "$fixture" | awk '{for (i=1;i<=NF;i++) printf "%s,", $i; print ""}' > vite-view.inc
     # shellcheck disable=SC2086
     bash "$CC" $CFLAGS -I. "$PORT/surf-js.c" quickjs.o dtoa.o libregexp.o libunicode.o cutils.o -o surf-js
     put -x surf-js /usr/bin/surf-js

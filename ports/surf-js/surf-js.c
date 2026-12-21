@@ -13,6 +13,11 @@
 
 static const char fixture_entry[] = "surf-fixture.js";
 static const char fixture_counter[] = "surf-fixture-counter.js";
+static const char fixture_view[] = "surf-vite-view.js";
+static const char fixture_view_source[] = {
+#include "vite-view.inc"
+    0
+};
 static const char fixture_counter_source[] =
     "export function renderCount(event) {\n"
     "  const words = event === 'click' ? ['Imported', 'click', 'handled'] : ['Module', 'graph', 'loaded'];\n"
@@ -24,25 +29,30 @@ static const char fixture_counter_source[] =
 static char *fixture_normalize(JSContext *ctx, const char *from,
                                const char *specifier, void *opaque)
 {
-    (void)opaque;
-    if (strcmp(from, fixture_entry) != 0 || strcmp(specifier, "./counter.js") != 0) {
+    const int vite = opaque != NULL;
+    const char *allowed = vite ? "./view.js" : "./counter.js";
+    const char *name = vite ? fixture_view : fixture_counter;
+    if (strcmp(from, fixture_entry) != 0 || strcmp(specifier, allowed) != 0) {
         JS_ThrowReferenceError(ctx, "not a built-in fixture module");
         return NULL;
     }
-    char *canonical = js_malloc(ctx, sizeof fixture_counter);
-    if (canonical) memcpy(canonical, fixture_counter, sizeof fixture_counter);
+    size_t len = strlen(name) + 1u;
+    char *canonical = js_malloc(ctx, len);
+    if (canonical) memcpy(canonical, name, len);
     return canonical;
 }
 
 static JSModuleDef *fixture_load(JSContext *ctx, const char *name, void *opaque)
 {
-    (void)opaque;
-    if (strcmp(name, fixture_counter) != 0) {
+    const int vite = opaque != NULL;
+    const char *expected = vite ? fixture_view : fixture_counter;
+    if (strcmp(name, expected) != 0) {
         JS_ThrowReferenceError(ctx, "not a built-in fixture module");
         return NULL;
     }
-    JSValue compiled = JS_Eval(ctx, fixture_counter_source,
-                               sizeof fixture_counter_source - 1u, fixture_counter,
+    const char *source = vite ? fixture_view_source : fixture_counter_source;
+    size_t length = vite ? sizeof fixture_view_source - 1u : sizeof fixture_counter_source - 1u;
+    JSValue compiled = JS_Eval(ctx, source, length, expected,
                                JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
     if (JS_IsException(compiled)) return NULL;
     JSModuleDef *module = JS_VALUE_GET_PTR(compiled);
@@ -62,7 +72,8 @@ static int stopped(JSRuntime *rt, void *arg)
 
 int main(int argc, char **argv)
 {
-    int graph = argc == 2 && strcmp(argv[1], "--fixture-graph") == 0;
+    int vite = argc == 2 && strcmp(argv[1], "--vite-fixture") == 0;
+    int graph = vite || (argc == 2 && strcmp(argv[1], "--fixture-graph") == 0);
     int module = graph || (argc == 2 && strcmp(argv[1], "--module") == 0);
     if (argc != 1 && !module) return 3;
 
@@ -88,7 +99,7 @@ int main(int argc, char **argv)
     JS_SetMaxStackSize(rt, 128u * 1024u);
     JS_SetCanBlock(rt, 0);
     JS_SetInterruptHandler(rt, stopped, &deadline);
-    if (graph) JS_SetModuleLoaderFunc(rt, fixture_normalize, fixture_load, NULL);
+    if (graph) JS_SetModuleLoaderFunc(rt, fixture_normalize, fixture_load, vite ? &vite : NULL);
 
     JSContext *ctx = JS_NewContext(rt);
     int status = 1;

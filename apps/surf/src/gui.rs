@@ -41,6 +41,10 @@ const OLD_DIR: &str = "/home/surf";
 const MAX_IMAGES: usize = 12;
 
 const FIXTURE_URL: &str = "surf://js-fixture";
+const VITE_URL: &str = "surf://vite-fixture";
+const VITE_HTML: &str = include_str!("../../surf-engine/tests/fixtures/vite-entry/index.html");
+const VITE_ENTRY: &str = include_str!("../../surf-engine/tests/fixtures/vite-entry/entry.js");
+const VITE_CSS: &str = include_str!("../../surf-engine/tests/fixtures/vite-entry/app.css");
 const FIXTURE_CALLBACK: ClickCallback = ClickCallback(1);
 // Two literal replacements per click, plus the initial mount, fit the DOM budget.
 const FIXTURE_MAX_COUNT: u8 = 120;
@@ -83,12 +87,43 @@ const FIXTURE_MODULE: &str = r#"
     }
 "#;
 
+// Supplies only the interfaces used by the bundled fixture. Nodes and
+// callbacks are isolated JS values until the typed reply is validated in Surf.
+const VITE_BOOTSTRAP: &str = r#"
+    const root = { children: [], replaceChildren(...nodes) { this.children = nodes; } };
+    globalThis.window = globalThis;
+    globalThis.document = {
+        getElementById(id) { return id === "root" ? root : null; },
+        createElement(tag) {
+            return { tag, textContent: "", onclick: null,
+                addEventListener(type, fn) { if (type === "click") this.onclick = fn; } };
+        }
+    };
+"#;
+
+const VITE_RESULT: &str = r#"
+    const [heading, button] = root.children;
+    if (root.children.length !== 2 || heading.tag !== "h1" ||
+        button.tag !== "button" || typeof button.onclick !== "function") {
+        throw new Error("unexpected Vite fixture DOM");
+    }
+    if (click) {
+        // The checked-in view closes over its own count. Reconstruct only
+        // this deterministic, bounded local fixture; no worker heap survives.
+        for (let i = 0; i <= priorCount; i++) button.onclick();
+        globalThis.__surfResult = ["vite-click-v1", button.textContent].join("\n");
+    } else {
+        globalThis.__surfResult = ["vite-mount-v1", heading.textContent, button.textContent].join("\n");
+    }
+"#;
+
 struct Fixture {
     document: ScriptDocument,
     job: Option<(u32, Navigation, FixtureRequest)>,
     rendered: Option<ScriptLayout>,
     button: Option<ScriptNode>,
     count: u8,
+    vite: bool,
 }
 
 /// Only browser-owned state crosses the process boundary; a worker heap is
@@ -101,26 +136,39 @@ enum FixtureRequest {
 
 enum FixtureResult<'a> {
     Mount { label: &'a str, status: &'a str },
+    ViteMount { label: &'a str, title: &'a str },
     Click { count: u8, status: &'a str },
+    ViteClick { count: u8 },
 }
 
-fn fixture_result(out: &[u8], request: FixtureRequest) -> Option<FixtureResult<'_>> {
+fn fixture_result(out: &[u8], request: FixtureRequest, vite: bool) -> Option<FixtureResult<'_>> {
     if out.len() > 320 { return None; }
     let text = core::str::from_utf8(out).ok()?;
     let mut fields = text.split('\n');
     let literal = |s: &str| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control);
-    let result = match (fields.next()?, request) {
-        ("mount-v1", FixtureRequest::Mount) if fields.next()? == "button" => {
+    let result = match (fields.next()?, request, vite) {
+        ("mount-v1", FixtureRequest::Mount, false) if fields.next()? == "button" => {
             let label = fields.next()?;
             let status = fields.next()?;
             if !literal(label) || !literal(status) { return None; }
             FixtureResult::Mount { label, status }
         }
-        ("click-v2", FixtureRequest::Click { previous }) => {
+        ("click-v2", FixtureRequest::Click { previous }, false) => {
             let count = fields.next()?.parse::<u8>().ok()?;
             let status = fields.next()?;
             if count > FIXTURE_MAX_COUNT || Some(count) != previous.checked_add(1) || !literal(status) { return None; }
             FixtureResult::Click { count, status }
+        }
+        ("vite-mount-v1", FixtureRequest::Mount, true) => {
+            let title = fields.next()?;
+            let label = fields.next()?;
+            if !literal(title) || label != "Count: 0" { return None; }
+            FixtureResult::ViteMount { title, label }
+        }
+        ("vite-click-v1", FixtureRequest::Click { previous }, true) => {
+            let count = fields.next()?.strip_prefix("Count: ")?.parse::<u8>().ok()?;
+            if count > FIXTURE_MAX_COUNT || Some(count) != previous.checked_add(1) { return None; }
+            FixtureResult::ViteClick { count }
         }
         _ => return None,
     };
@@ -143,6 +191,22 @@ impl Fixture {
                 let button = self.button.ok_or(MutationError::NoSuchElement)?;
                 self.document.replace_text(button, &format!("Script count: {count}"))?;
                 self.document.set_text(nav, "result", status)?;
+                self.count = count;
+            }
+            (FixtureRequest::Mount, FixtureResult::ViteMount { label, title }) if self.button.is_none() => {
+                let root = self.document.element(nav, "root")?;
+                let stage = self.document.append_element(root, "div")?;
+                let heading = self.document.append_element(stage, "h1")?;
+                self.document.replace_text(heading, title)?;
+                let button = self.document.append_element(stage, "button")?;
+                self.document.replace_text(button, label)?;
+                self.document.replace_children(root, &[heading, button])?;
+                self.document.register_click_listener(button, FIXTURE_CALLBACK)?;
+                self.button = Some(button);
+            }
+            (FixtureRequest::Click { previous }, FixtureResult::ViteClick { count }) if self.count == previous => {
+                let button = self.button.ok_or(MutationError::NoSuchElement)?;
+                self.document.replace_text(button, &format!("Count: {count}"))?;
                 self.count = count;
             }
             _ => return Err(MutationError::InvalidInput),
@@ -528,14 +592,16 @@ impl Surf {
 
     /// Only a literal address submitted by the user opens this fixture. A
     /// fetched document, hyperlink, redirect or restored tab cannot start it.
-    fn open_fixture(&mut self, cx: &mut Ctx) {
+    fn open_fixture(&mut self, cx: &mut Ctx, vite: bool) {
         self.save_scroll(cx);
         let i = self.cur;
         self.leave(cx, i);
-        let doc = doc_from_html(FIXTURE_URL, FIXTURE_HTML);
+        let url = if vite { VITE_URL } else { FIXTURE_URL };
+        let mut doc = doc_from_html(url, if vite { VITE_HTML } else { FIXTURE_HTML });
+        if vite { doc.sheet.parse(VITE_CSS); }
         let fixture = Fixture { document: ScriptDocument::new(doc.dom.clone(), Budget::DEFAULT),
-            job: None, rendered: None, button: None, count: 0 };
-        self.finish(cx, i, String::from(FIXTURE_URL), Mode::New, Ok(doc));
+            job: None, rendered: None, button: None, count: 0, vite };
+        self.finish(cx, i, String::from(url), Mode::New, Ok(doc));
         self.tabs[i].fixture = Some(fixture);
         self.run_fixture(cx, false);
     }
@@ -549,8 +615,17 @@ impl Surf {
         } else {
             FixtureRequest::Mount
         };
-        let script = format!("const click = {click};\nconst priorCount = {};\n{}", fixture.count, FIXTURE_MODULE);
-        if let Some(job) = cx.platform().run_surf_fixture_module(script.as_bytes()) {
+        let script = if fixture.vite {
+            // These are compile-time built-in test assets. No parsing or
+            // loading of inline code from a navigated document is allowed.
+            let Some((config, _)) = VITE_HTML.split_once("<script>").and_then(|(_, s)| s.split_once("</script>")) else {
+                return self.set_status(cx, "Missing local Vite fixture configuration.");
+            };
+            format!("const click = {click};\nconst priorCount = {};\n{VITE_BOOTSTRAP}\n{config}\n{VITE_ENTRY}\n{VITE_RESULT}", fixture.count)
+        } else {
+            format!("const click = {click};\nconst priorCount = {};\n{}", fixture.count, FIXTURE_MODULE)
+        };
+        if let Some(job) = cx.platform().run_surf_fixture_module(script.as_bytes(), fixture.vite) {
             fixture.job = Some((job, fixture.document.navigation(), request));
         } else {
             self.set_status(cx, "Local JavaScript worker is unavailable.");
@@ -564,7 +639,7 @@ impl Surf {
             let tab = &mut self.tabs[i];
             let Some(fixture) = tab.fixture.as_mut() else { continue };
             fixture.job = None;
-            let result = if status == 0 { fixture_result(&bytes, request) } else { None };
+            let result = if status == 0 { fixture_result(&bytes, request, fixture.vite) } else { None };
             let applied = result.is_some_and(|reply| fixture.apply(nav, request, reply).is_ok());
             if applied {
                 if let Some(doc) = tab.doc.as_mut() { doc.dom = fixture.document.document().clone(); }
@@ -1302,7 +1377,11 @@ impl Application for Surf {
                 Action::Submitted(n) if n == self.addr => {
                     let p = self.page_node;
                     let t = cx.ui(self.win).map(|u| { u.set_focus(Some(p)); String::from(u.text(n)) }).unwrap_or_default();
-                    if t.trim() == FIXTURE_URL { self.open_fixture(cx); } else { self.go_to(cx, &t); }
+                    match t.trim() {
+                        FIXTURE_URL => self.open_fixture(cx, false),
+                        VITE_URL => self.open_fixture(cx, true),
+                        _ => self.go_to(cx, &t),
+                    }
                 }
                 Action::Submitted(n) if n == self.find_field => self.step_match(cx, 1),
                 Action::TextChanged(n) if n == self.find_field => self.do_find(cx),

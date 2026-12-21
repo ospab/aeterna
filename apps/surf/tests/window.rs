@@ -49,9 +49,11 @@ impl Platform for Fake {
         assert_eq!(argv[..2], ["surf", "--fetch"]);
         world(|w| { w.asked.push(argv[2].into()); Some(w.asked.len() as u32) })
     }
-    fn run_surf_fixture_module(&mut self, source: &[u8]) -> Option<u32> {
+    fn run_surf_fixture_module(&mut self, source: &[u8], vite: bool) -> Option<u32> {
         world(|w| {
-            w.modules.push(String::from_utf8(source.to_vec()).unwrap());
+            let source = String::from_utf8(source.to_vec()).unwrap();
+            assert_eq!(vite, source.contains("from './view.js'"));
+            w.modules.push(source);
             Some(1000 + w.modules.len() as u32)
         })
     }
@@ -61,6 +63,19 @@ impl Platform for Fake {
             if w.stuck { return None; }
             if job > 1000 {
                 let source = &w.modules[job as usize - 1001];
+                if source.contains("from './view.js'") {
+                    let config = source.find("window.OSPAB={title:'Surf module ready'};").unwrap();
+                    let call = source.find("mount(document.getElementById('root'), window.OSPAB.title)").unwrap();
+                    assert!(config < call, "inline config must run before module entry");
+                    let n = source.lines().nth(1).unwrap().strip_prefix("const priorCount = ").unwrap()
+                        .trim_end_matches(';').parse::<u8>().unwrap();
+                    let reply = if source.starts_with("const click = true;") {
+                        format!("vite-click-v1\nCount: {}", n + 1)
+                    } else {
+                        "vite-mount-v1\nSurf module ready\nCount: 0".into()
+                    };
+                    return Some((0, reply.into_bytes()));
+                }
                 assert!(source.contains("export function render("));
                 assert!(source.contains("import { renderCount } from \"./counter.js\";"));
                 assert!(source.contains("document.createElement(\"button\")"));
@@ -269,6 +284,28 @@ fn module_cannot_forge_the_next_counter() {
     assert!(!page.contains("Forged update"));
     r.click_text("Script count: 0");
     assert_eq!(world(|w| w.modules.len()), 2, "invalid response revokes further fixture dispatch");
+}
+
+#[test]
+fn local_vite_fixture_mounts_ordered_dom_and_styles_and_counts_native_widget_clicks() {
+    let remote = "<title>Remote</title><p>Remote HTML has enough real prose to display without scripts and allow us to test the link.</p><a href='surf://vite-fixture'>Open Vite fixture</a>";
+    let mut r = Rig::new(&[("https://a.test/", 200, "text/html", remote)]);
+    r.go("https://a.test/");
+    r.click_text("Open Vite fixture");
+    assert!(world(|w| w.modules.is_empty()));
+    r.go("surf://vite-fixture");
+    let page = r.page();
+    assert!(page.find("Surf module ready") < page.find("Count: 0"));
+    let node = r.find(|w| matches!(w, Widget::Page { .. }));
+    let Widget::Page { content, .. } = &r.ui().node(node).widget else { panic!("missing page"); };
+    assert!(content.runs.iter().any(|run| run.text.contains("Surf") && run.color.r() == 0x17
+        && run.color.g() == 0x4c && run.color.b() == 0xa0));
+    r.click_text("Count: 0");
+    r.click_text("Count: 1");
+    assert!(r.page().contains("Count: 2"));
+    r.go("surf://welcome");
+    r.go("surf://vite-fixture");
+    assert!(r.page().contains("Count: 0"));
 }
 
 #[test]

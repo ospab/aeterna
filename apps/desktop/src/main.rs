@@ -138,7 +138,7 @@ impl Platform for System {
     }
 
     fn run(&mut self, argv: &[&str]) -> Option<u32> { jobs().run(argv) }
-    fn run_surf_fixture_module(&mut self, source: &[u8]) -> Option<u32> { jobs().run_surf_fixture_module(source) }
+    fn run_surf_fixture_module(&mut self, source: &[u8], vite: bool) -> Option<u32> { jobs().run_surf_fixture_module(source, vite) }
     fn poll_bytes(&mut self, job: u32) -> Option<(i32, Vec<u8>)> { jobs().poll(job) }
     fn forget(&mut self, job: u32) { jobs().drop_job(job) }
     fn uptime_ms(&mut self) -> u64 { screen::clock_ns() / 1_000_000 }

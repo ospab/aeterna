@@ -15,6 +15,9 @@ the string `globalThis.__surfResult` after synchronous completion. A separate
 `--fixture-graph` mode allows exactly one statically built-in dependency:
 `./counter.js` from the fixture entry. It performs no file access, URL resolution,
 or network requests. There is no async module completion or browser DOM API.
+The separate `--vite-fixture` mode allows only the byte-for-byte bundled
+`./view.js` from the checked-in Vite-style test. Surf supplies the local HTML
+configuration and entry script; other pages and protocols cannot opt in.
 0 = success;
 1 = internal or I/O error; 2 = JS exception or execution interrupted; 3 = bad
 arguments, source/result limits, or result is not a string. The parent must

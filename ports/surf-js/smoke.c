@@ -76,6 +76,18 @@ int main(int argc, char **argv)
     fail |= run(worker, "fixture blocks traversal", "--fixture-graph", "import '../counter.js';", 2, "");
     fail |= run(worker, "fixture blocks dynamic await", "--fixture-graph",
                 "const dep=await import('./counter.js'); globalThis.__surfResult=dep.renderCount('click');", 2, "");
+    fail |= run(worker, "Vite exact view module", "--vite-fixture",
+                "import {mount} from './view.js';"
+                "globalThis.document={createElement(tag){return {tag,onclick:null,"
+                "addEventListener(type,f){if(type==='click')this.onclick=f}}}};"
+                "const root={replaceChildren(...args){this.children=args}};"
+                "mount(root,'Checked-in view');"
+                "const [h,b]=root.children;b.onclick();b.onclick();"
+                "globalThis.__surfResult=h.tag+':'+h.textContent+'/'+b.tag+':'+b.textContent;",
+                0, "h1:Checked-in view/button:Count: 2");
+    fail |= run(worker, "Vite denies other fixture graph", "--vite-fixture", "import './counter.js';", 2, "");
+    fail |= run(worker, "other fixture denies Vite graph", "--fixture-graph", "import './view.js';", 2, "");
+    fail |= run(worker, "Vite denies external module", "--vite-fixture", "import 'https://other.invalid/view.js';", 2, "");
     fail |= run(worker, "no async job pump", "--module", "await 0; globalThis.__surfResult='bad';", 2, "");
     fail |= run(worker, "no host bindings", NULL,
                 "[typeof std,typeof os,typeof fetch,typeof require,typeof Worker].join(',')",
