@@ -59,12 +59,20 @@ fn valid_absolute(s: &str) -> bool {
     })
 }
 
+// The shared URL resolver only removes literal dot segments. Reject encoded
+// equivalents before its normalization can erase evidence of the input alias.
+fn unambiguous_path(raw: &str) -> bool {
+    raw.split(['?', '#']).next().unwrap_or("").split('/').all(|segment| {
+        !["%2e", ".%2e", "%2e.", "%2e%2e"].iter().any(|dot| segment.eq_ignore_ascii_case(dot))
+    })
+}
+
 fn unambiguous(s: &str) -> bool {
-    !s.is_empty() && s.len() <= MAX_SOURCE_REF && !s.starts_with('#')
+    !s.is_empty() && s.len() <= MAX_SOURCE_REF && !s.starts_with('#') && unambiguous_path(s)
         && !s.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\')
 }
 
-fn resolve(base: &Url, raw: &str) -> Result<Url, Error> {
+pub(crate) fn resolve(base: &Url, raw: &str) -> Result<Url, Error> {
     let reference = raw.trim_matches(html_space);
     if !unambiguous(reference) { return Err(Error::InvalidSource); }
     let scheme_part = reference.split(['/', '?', '#']).next().unwrap_or("");
@@ -85,6 +93,11 @@ fn inert(tag: &str) -> bool {
     matches!(tag, "template" | "noscript" | "svg" | "math" | "iframe" | "xmp" | "noembed" | "noframes")
 }
 
+pub(crate) fn trusted_document_url(raw: &str) -> Result<Url, Error> {
+    if !unambiguous(raw) || !valid_absolute(raw) { return Err(Error::InvalidDocumentUrl); }
+    Url::parse(raw).ok_or(Error::InvalidDocumentUrl)
+}
+
 /// Return entries in HTML source order, not scheduling order. Inline source is
 /// raw text (no entity expansion). `src` overrides inline content even if empty,
 /// in which case discovery fails. Redirect, MIME, CORS, import graphs, async
@@ -92,10 +105,7 @@ fn inert(tag: &str) -> bool {
 /// fails closed instead of silently resolving from the wrong base.
 pub fn discover(html: &str, final_page_url: &str) -> Result<Vec<Entry>, Error> {
     if html.len() > MAX_DOCUMENT { return Err(Error::DocumentTooLarge); }
-    if !unambiguous(final_page_url) || !valid_absolute(final_page_url) {
-        return Err(Error::InvalidDocumentUrl);
-    }
-    let base = Url::parse(final_page_url).ok_or(Error::InvalidDocumentUrl)?;
+    let base = trusted_document_url(final_page_url)?;
     let tokens = tokenize(html);
     let mut tokens = tokens.into_iter();
     let mut inert_stack: Vec<String> = Vec::new();
