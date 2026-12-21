@@ -347,6 +347,10 @@ ssize_t recvfrom(int fd, void *restrict b, size_t n, int flags, struct sockaddr 
 
 ssize_t sendmsg(int fd, const struct msghdr *m, int flags)
 {
+	/* A local pair has no ancillary-data channel. Never claim that it
+	 * delivered an associated descriptor, or emit its payload alone. */
+	if (m->msg_controllen && __oos_fdkind(fd) == OOS_KIND_PAIR)
+		return fail(EOPNOTSUPP);
 	const struct sockaddr *a = m->msg_name;
 	ssize_t total = 0, r;
 	if (m->msg_iovlen == 1)
