@@ -29,7 +29,8 @@ Password sign-in is off by default. To enable it, first set a nonempty password
 for the daemon's local account with `passwd`, then set `password_authentication = yes`
 and restart the daemon. The SSH login must still match that account. The same
 account password is verified by the kernel without changing or unlocking the local
-session. Passwords are not stored in the SSH configuration. If an authorized
+session. Passwords must be valid UTF-8 and at most 256 bytes for SSH. They are
+not stored in the SSH configuration. If an authorized
 public-key file is present, key sign-in still works; an absent file is allowed
 only when password authentication is enabled. A client gets at most three
 password attempts on a connection. Prefer key sign-in for exposed listeners.

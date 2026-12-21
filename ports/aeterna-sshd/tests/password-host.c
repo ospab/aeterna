@@ -41,5 +41,10 @@ int main(void)
     assert(!c.authenticated && verifications == 1);
     assert(authenticate_password(NULL, s.user, "test-password", &c) == SSH_AUTH_SUCCESS);
     assert(c.authenticated && verifications == 2);
+
+    c = (struct connection){.settings = &s};
+    oversized[MAX_PASSWORD] = '\0';
+    assert(authenticate_password(NULL, s.user, oversized, &c) == SSH_AUTH_DENIED);
+    assert(!c.authenticated && verifications == 3); /* At the limit: reaches the verifier. */
     puts("SSH password callback checks passed");
 }
