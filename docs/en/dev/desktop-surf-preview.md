@@ -94,6 +94,59 @@ package verification, or a zero QEMU exit status alone is not a pass. A BIOS
 pass does not prove UEFI; repeat with the runner's `--uefi` option and configured
 OVMF separately if needed. No live sites, TLS or JavaScript are exercised here.
 
+## Replay the offline Vite fixture and isolated HTTPS checks
+
+These are **separate guests**. Run the existing ISO and HTTPS harnesses
+from the repository root in a clean checkout. Reuse the native boot
+files and the Desktop and Surf packages built above. Build `surf-js` and
+`surf-transport` with the native C SDK as documented below; the latter also
+builds the official `ca-certificates` package. Use explicitly selected files,
+not a glob that can pick up an unrelated or older package.
+
+For offline Vite, replace the two-file example's package selection with
+the following ordered list (substitute the exact recorded versions when
+they differ):
+
+```text
+ca-certificates-2026.12.3.tmt surf-transport-8.24.0-1.tmt desktop-0.4.6.tmt surf-0.4.2.tmt surf-js-2026.06.04.tmt
+```
+
+Record all five hashes at build time; verify them and run `tmt verify` on
+each package before composition. Pass this same ordered list to
+`ISO_PACKAGES` and `tmt bootset` in the checks above. Boot the verified ISO
+with **no NIC and no writable disk**. The serial log should report five
+installed boot packages. Select **ospab.os Desktop**, open Surf, and
+type `surf://vite-fixture`. Verify **Surf module ready**, then take one
+screenshot each at **Count: 0**, **Count: 1**, and **Count: 2** after two
+actual clicks. Move the pointer off the text before capturing. Navigate
+away, type the address again, and verify **Count: 0**. Keep the serial log
+and screenshot hashes with the source, package, and ISO hashes. This
+proves local bundled JavaScript, not React or public web browsing.
+
+For HTTPS, use a fresh, separate scratch directory. The existing loopback
+harness replaces the CA bundle with an ephemeral fixture CA and enables
+**restricted loopback forwarding only**. Build no second set of native
+boot files; export the same verified `KERNEL`, `LOADER`, `BIOS`, and `CFG`
+paths. Set `AETERNA_QEMU` to the emulator and `AETERNA_QEMU_FIRMWARE` to
+its BIOS ROM/data directory. This second run requires Python 3, OpenSSL,
+and Tesseract for guest screen checks.
+
+```sh
+python3 apps/surf/transport/qemu-tls-test.py \
+  /absolute/scratch/surf-https-only scripts/mkiso.sh /absolute/path/to/tmt \
+  /absolute/packages/surf-0.4.2.tmt /absolute/packages/surf-transport-8.24.0-1.tmt \
+  --desktop /absolute/packages/desktop-0.4.6.tmt \
+  --gzip-regression --anchor-regression
+```
+
+Use regular Python, without `-O` or `PYTHONOPTIMIZE`, so the harness's
+assertions run. Verify its PASS markers and preserve the serial log,
+`gui-trusted.ppm`, `gui-wrong.ppm`, and `gui-redirect-anchor.ppm`.
+The last screenshot must show the anchor selected by the final verified
+redirect, rather than the anchor entered by the user. Keep this test ISO
+and temporary CA out of any distribution and separate from the offline
+Vite guest. Neither run verifies public DNS or a live website.
+
 ## Replay the Desktop keyboard acceptance in UEFI
 
 This sequence passed on source revision `f43e10a2` in a disposable QEMU
