@@ -12,6 +12,8 @@ use crate::url::Url;
 const MAX_ID_BYTES: usize = 256;
 const MAX_TEXT_BYTES: usize = 4 * 1024;
 pub const MAX_CLICK_LISTENERS: usize = 32;
+pub const MAX_MOUNT_CHILDREN: usize = 32;
+const MAX_MOVED_NODES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Budget {
@@ -52,6 +54,7 @@ fn presentation_tag(tag: &str) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MutationError {
     StaleNavigation,
+    StaleLayout,
     InvalidInput,
     NoSuchElement,
     BudgetExhausted,
@@ -74,6 +77,7 @@ struct RegisteredClick {
 /// snapshot; caller routing still binds it to its original trusted tab.
 pub struct ScriptLayout {
     navigation: Navigation,
+    mount_revision: u64,
     page: Page,
 }
 
@@ -83,6 +87,7 @@ impl ScriptLayout {
 
 pub struct ScriptDocument {
     document: Dom,
+    mount_revision: u64,
     managed_start: NodeId,
     navigation: Navigation,
     limit: Budget,
@@ -93,7 +98,7 @@ pub struct ScriptDocument {
 impl ScriptDocument {
     pub fn new(document: Dom, limit: Budget) -> Self {
         let managed_start = document.nodes.len();
-        Self { document, managed_start, navigation: Navigation(0), limit, remaining: limit, clicks: Vec::new() }
+        Self { document, mount_revision: 0, managed_start, navigation: Navigation(0), limit, remaining: limit, clicks: Vec::new() }
     }
 
     pub fn document(&self) -> &Dom { &self.document }
@@ -108,6 +113,7 @@ impl ScriptDocument {
         self.managed_start = document.nodes.len();
         self.document = document;
         self.navigation = next;
+        self.mount_revision = 0;
         self.remaining = self.limit;
         self.clicks.clear();
         Some(next)
@@ -152,6 +158,71 @@ impl ScriptDocument {
         Ok(ScriptNode { navigation: parent.navigation, node })
     }
 
+    /// Atomically replace one presentation element's children. Only connected
+    /// nodes already managed by this fixture may move; source order is preserved.
+    /// Duplicate inputs, ancestor/self cycles, overlapping input subtrees,
+    /// unmanaged inputs and non-presentation contexts fail before mutation.
+    pub fn replace_children(&mut self, parent: ScriptNode, children: &[ScriptNode]) -> Result<(), MutationError> {
+        self.check_navigation(parent.navigation)?;
+        if children.len() > MAX_MOUNT_CHILDREN { return Err(MutationError::InvalidInput); }
+        let depth = self.presentation_depth(parent.node)?;
+        self.check_parent(parent.node, false)?;
+
+        let mut requested = Vec::with_capacity(children.len());
+        for child in children {
+            self.check_navigation(child.navigation)?;
+            if child.node < self.managed_start { return Err(MutationError::NoSuchElement); }
+            connected_depth(&self.document, child.node)?;
+            if requested.contains(&child.node) { return Err(MutationError::InvalidInput); }
+            requested.push(child.node);
+        }
+        if requested == self.document.nodes[parent.node].children { return Ok(()); }
+
+        let mut walked = 0usize;
+        let mut touches_button = false;
+        for &root in &requested {
+            let mut work = alloc::vec![(root, depth + 1)];
+            while let Some((index, new_depth)) = work.pop() {
+                if index == parent.node || (index != root && requested.contains(&index)) {
+                    return Err(MutationError::InvalidInput);
+                }
+                if index < self.managed_start { return Err(MutationError::NoSuchElement); }
+                if new_depth > MAX_DEPTH { return Err(MutationError::DepthExceeded); }
+                walked += 1;
+                let node = &self.document.nodes[index];
+                if walked + work.len() + node.children.len() > MAX_MOVED_NODES {
+                    return Err(MutationError::BudgetExhausted);
+                }
+                if matches!(&node.kind, crate::html::NodeKind::Element(el) if el.tag == "button") {
+                    touches_button = true;
+                }
+                work.extend(node.children.iter().rev().map(|&child| (child, new_depth + 1)));
+            }
+        }
+        self.check_parent(parent.node, touches_button)?;
+        let bytes = requested.len() * core::mem::size_of::<NodeId>();
+        self.check_budget(0, bytes)?;
+        let revision = self.mount_revision.checked_add(1).ok_or(MutationError::BudgetExhausted)?;
+
+        // Every input/path/limit was checked above; none of the moved nodes is
+        // inside another input, so removing each from its old list is independent.
+        for &index in &requested {
+            let source = self.document.nodes[index].parent.expect("validated connected node");
+            self.document.nodes[source].children.retain(|&child| child != index);
+        }
+        let old = core::mem::replace(&mut self.document.nodes[parent.node].children, requested);
+        for detached in old { self.document.nodes[detached].parent = None; }
+        for i in 0..self.document.nodes[parent.node].children.len() {
+            let index = self.document.nodes[parent.node].children[i];
+            self.document.nodes[index].parent = Some(parent.node);
+        }
+
+        self.prune_clicks();
+        self.mount_revision = revision;
+        self.charge(0, bytes);
+        Ok(())
+    }
+
     /// Lay out the exact controlled document together with its navigation
     /// provenance. Ordinary browser layouts do not create this click capability.
     #[allow(clippy::too_many_arguments)]
@@ -160,13 +231,14 @@ impl ScriptDocument {
         width: i32, visited: &dyn Fn(&str) -> bool, images: &[ImgInfo],
     ) -> ScriptLayout {
         let page = layout::layout_ex(&self.document, sheet, cfg, measure, base, width, visited, images);
-        ScriptLayout { navigation: self.navigation, page }
+        ScriptLayout { navigation: self.navigation, mount_revision: self.mount_revision, page }
     }
 
     /// Convert a trusted hit-test result on this exact snapshot into a live DOM
     /// target. Callers must never accept a hit-test result from a script message.
     pub fn click_rendered(&self, snapshot: &ScriptLayout, hit: FragKind) -> Result<ScriptNode, MutationError> {
         self.check_navigation(snapshot.navigation)?;
+        if snapshot.mount_revision != self.mount_revision { return Err(MutationError::StaleLayout); }
         let FragKind::Button(field_index) = hit else { return Err(MutationError::NoSuchElement); };
         let field = snapshot.page.fields.get(field_index as usize).ok_or(MutationError::NoSuchElement)?;
         if field.kind != FieldKind::Hidden { return Err(MutationError::NoSuchElement); }
@@ -293,11 +365,16 @@ impl ScriptDocument {
         if !set_text_content(&mut self.document, element, text) {
             return Err(MutationError::NoSuchElement);
         }
-        let document = &self.document;
-        self.clicks.retain(|entry| connected_depth(document, entry.node).is_ok());
+        self.prune_clicks();
         self.charge(nodes, text.len());
         Ok(())
     }
+
+    fn prune_clicks(&mut self) {
+        let document = &self.document;
+        self.clicks.retain(|entry| connected_depth(document, entry.node).is_ok());
+    }
+
 }
 
 fn connected_depth(document: &Dom, mut current: NodeId) -> Result<usize, MutationError> {
@@ -630,6 +707,117 @@ mod tests {
         assert_eq!(doc.remaining(), remaining);
         doc.replace_document(sample()).unwrap();
         assert_eq!(doc.replace_text(span, "stale"), Err(MutationError::StaleNavigation));
+    }
+
+
+    #[test]
+    fn replace_children_mounts_fixture_subset_atomically_and_invalidates_old_layout() {
+        let dom = parse("<main id=root><p>Old</p></main><div id=staging></div>");
+        let mut doc = ScriptDocument::new(dom, Budget::DEFAULT);
+        let root = doc.element(doc.navigation(), "root").unwrap();
+        let staging = doc.element(doc.navigation(), "staging").unwrap();
+        let prior = doc.append_element(root, "button").unwrap();
+        doc.replace_text(prior, "Previous").unwrap();
+        doc.register_click_listener(prior, ClickCallback(1)).unwrap();
+        let heading = doc.append_element(staging, "h1").unwrap();
+        let button = doc.append_element(staging, "button").unwrap();
+        doc.replace_text(heading, "Surf module ready").unwrap();
+        doc.replace_text(button, "Count: 0").unwrap();
+        doc.register_click_listener(button, ClickCallback(2)).unwrap();
+
+        let old = render(&doc);
+        let old_button_hit = named_hit(&old, "Count: 0");
+        let before = doc.remaining();
+        doc.replace_children(root, &[heading, button]).unwrap();
+        assert_eq!(doc.remaining(), Budget { operations: before.operations - 1, nodes: before.nodes,
+            bytes: before.bytes - 2 * core::mem::size_of::<NodeId>() });
+        assert_eq!(doc.document().nodes[root.render_index()].children, alloc::vec![heading.render_index(), button.render_index()]);
+        assert!(doc.document().nodes[staging.render_index()].children.is_empty());
+        assert_eq!(doc.document().nodes[prior.render_index()].parent, None);
+        assert!(doc.clicks.iter().all(|entry| entry.node != prior.render_index()));
+        assert_eq!(doc.replace_text(prior, "late"), Err(MutationError::NoSuchElement));
+        assert_eq!(doc.click_listeners(&old, old_button_hit), Err(MutationError::StaleLayout));
+        let current = render(&doc);
+        let hit = named_hit(&current, "Count: 0");
+        assert_eq!(doc.click_listeners(&current, hit), Ok(alloc::vec![ClickCallback(2)]));
+        assert_eq!(doc.click_rendered(&current, hit), Ok(button));
+        assert_eq!(doc.replace_children(root, &[heading, button]), Ok(()), "identical children are a no-op");
+        assert_eq!(doc.click_rendered(&current, hit), Ok(button), "no-op does not invalidate current layout");
+        doc.replace_children(root, &[button, heading]).unwrap();
+        assert_eq!(doc.document().nodes[root.render_index()].children, alloc::vec![button.render_index(), heading.render_index()]);
+        assert_eq!(doc.click_rendered(&current, hit), Err(MutationError::StaleLayout));
+    }
+
+    #[test]
+    fn invalid_mount_is_non_mutating_even_after_valid_first_input() {
+        let markup = "<div id=root></div><div id=elsewhere></div>";
+        let mut doc = ScriptDocument::new(parse(markup), Budget::DEFAULT);
+        let nav = doc.navigation();
+        let root = doc.element(nav, "root").unwrap();
+        let elsewhere = doc.element(nav, "elsewhere").unwrap();
+        let a = doc.append_element(root, "div").unwrap();
+        let b = doc.append_element(a, "span").unwrap();
+        let c = doc.append_element(elsewhere, "button").unwrap();
+        doc.replace_text(c, "Move").unwrap();
+        let before = doc.remaining();
+        let snapshot = render(&doc);
+        let hit = named_hit(&snapshot, "Move");
+        assert_eq!(doc.replace_children(b, &[c, a]), Err(MutationError::InvalidInput), "ancestor cycle");
+        assert_eq!(doc.replace_children(a, &[a]), Err(MutationError::InvalidInput), "self cycle");
+        assert_eq!(doc.replace_children(root, &[a, b]), Err(MutationError::InvalidInput), "overlapping inputs");
+        assert_eq!(doc.replace_children(root, &[c, c]), Err(MutationError::InvalidInput), "duplicate input");
+        assert_eq!(doc.replace_children(root, &[c, elsewhere]), Err(MutationError::NoSuchElement), "unmanaged node");
+        assert_eq!(doc.replace_children(root, &[c; MAX_MOUNT_CHILDREN + 1]), Err(MutationError::InvalidInput), "entry limit");
+        assert_eq!(doc.document().nodes[root.render_index()].children, alloc::vec![a.render_index()]);
+        assert_eq!(doc.document().nodes[elsewhere.render_index()].children, alloc::vec![c.render_index()]);
+        assert_eq!(doc.remaining(), before);
+        assert_eq!(doc.click_rendered(&snapshot, hit), Ok(c), "failure does not invalidate current layout");
+
+        let next = doc.replace_document(parse(markup)).unwrap();
+        let new_root = doc.element(next, "root").unwrap();
+        assert_eq!(doc.replace_children(new_root, &[c]), Err(MutationError::StaleNavigation));
+        assert_eq!(doc.replace_children(root, &[]), Err(MutationError::StaleNavigation));
+    }
+
+    #[test]
+    fn mount_depth_interactive_context_and_byte_budget_are_checked_before_moving() {
+        let dom = parse("<div id=root></div><div id=stage></div>");
+        let mut doc = ScriptDocument::new(dom, Budget { bytes: 4 + core::mem::size_of::<NodeId>() - 1, ..Budget::DEFAULT });
+        let root = doc.element(doc.navigation(), "root").unwrap();
+        let stage = doc.element(doc.navigation(), "stage").unwrap();
+        let child = doc.append_element(stage, "span").unwrap();
+        assert_eq!(doc.replace_children(root, &[child]), Err(MutationError::BudgetExhausted));
+        assert_eq!(doc.document().nodes[child.render_index()].parent, Some(stage.render_index()));
+
+        // The small byte budget above is deliberately insufficient for buttons.
+        let mut doc = ScriptDocument::new(parse("<div id=root></div><div id=stage></div>"), Budget::DEFAULT);
+        let root = doc.element(doc.navigation(), "root").unwrap();
+        let stage = doc.element(doc.navigation(), "stage").unwrap();
+        let outer = doc.append_element(root, "button").unwrap();
+        let wrapper = doc.append_element(stage, "span").unwrap();
+        let button = doc.append_element(wrapper, "button").unwrap();
+        assert_eq!(doc.replace_children(outer, &[wrapper]), Err(MutationError::InvalidInput));
+        let mut deep = root;
+        for _ in 1..MAX_DEPTH - 1 { deep = doc.append_element(deep, "div").unwrap(); }
+        assert_eq!(doc.replace_children(deep, &[wrapper]), Err(MutationError::DepthExceeded));
+        assert_eq!(doc.document().nodes[wrapper.render_index()].parent, Some(stage.render_index()));
+        assert_eq!(doc.document().nodes[button.render_index()].parent, Some(wrapper.render_index()));
+    }
+
+
+    #[test]
+    fn mount_subtree_scan_is_bounded_even_with_larger_document_budget() {
+        let dom = parse("<div id=root></div><div id=stage></div>");
+        let mut doc = ScriptDocument::new(dom, Budget { operations: 1024, nodes: 1024, bytes: 4096 });
+        let root = doc.element(doc.navigation(), "root").unwrap();
+        let stage = doc.element(doc.navigation(), "stage").unwrap();
+        let wrapper = doc.append_element(stage, "div").unwrap();
+        for _ in 0..MAX_MOVED_NODES { doc.append_text(wrapper, "").unwrap(); }
+        let before = doc.remaining();
+        assert_eq!(doc.replace_children(root, &[wrapper]), Err(MutationError::BudgetExhausted));
+        assert_eq!(doc.remaining(), before);
+        assert_eq!(doc.document().nodes[wrapper.render_index()].parent, Some(stage.render_index()));
+        assert!(doc.document().nodes[root.render_index()].children.is_empty());
     }
 
 }
