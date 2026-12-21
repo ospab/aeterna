@@ -94,6 +94,38 @@ package verification, or a zero QEMU exit status alone is not a pass. A BIOS
 pass does not prove UEFI; repeat with the runner's `--uefi` option and configured
 OVMF separately if needed. No live sites, TLS or JavaScript are exercised here.
 
+## Replay the Desktop keyboard acceptance in UEFI
+
+This sequence passed on source revision `f43e10a2` in a disposable QEMU
+guest. Verify the ISO hash as above and boot it with `--uefi`, OVMF,
+`--nic none`, and `--disk none`. Attach no writable firmware variable
+store. Select **ospab.os Desktop** and wait for the desktop to finish
+loading. Record the source revision, ISO SHA-256, and serial output
+showing a UEFI boot and the expected package count. The tested combined
+image carried five packages; the minimal example above carries two.
+
+Use the keyboard only:
+
+1. Press **Æ** (the Meta key) to open the launcher. Press **Down** and
+   check that the selection moves. Press **Shift+Tab** and check that it
+   returns to the original row. Press **Enter** to open Terminal, then
+   run `echo 31415926`. Check the shell output below the command.
+2. Press **Æ+F** to open Files. Press **Ctrl+L**, enter `/etc`, and check
+   that `hostname` appears. Use **Alt+Tab** to return to Terminal and
+   run `echo 27182818` to confirm it has focus.
+3. Press **Æ** to open the launcher over Terminal. Press and release
+   **Alt+F4** once. Only the launcher should close. Run `echo 16180339`
+   and confirm the same Terminal still shows its earlier output.
+4. Press and release **Alt+F4** again. Terminal should close, leaving
+   Files focused at `/etc`. Without clicking, press **Ctrl+L**, enter
+   `/`, and check for entries such as `dev`, `tmp`, and `usr`.
+
+Save screenshots of the restored launcher selection, the retained
+Terminal, and the final Files view with the serial log. A screenshot
+showing only a window or a boot menu does not verify keyboard focus.
+The test does not exercise browser networking, installed-system
+persistence, or other firmware.
+
 ## What this preview includes
 
 - Desktop 0.4.6 adds a real running-window panel, improved pointer ownership,
