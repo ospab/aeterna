@@ -9,6 +9,8 @@ mod firmware;
 #[path = "../firmware_vfs.rs"]
 mod firmware_vfs;
 
+use vfs as fs;
+
 mod core {
     pub mod fd {
         pub struct VfsFile {

@@ -4,7 +4,7 @@ use super::firmware::{
     ax210_ty_gf_candidate_lengths, ax210_ty_gf_candidate_matches, stage_ax210_pair,
     Ax210StageError, VerifiedAx210Images,
 };
-use crate::{core::{fd::Kind, rights}, vfs};
+use crate::{core::{fd::Kind, rights}, fs as vfs};
 
 const UCODE: &str = "/usr/lib/firmware/intel/iwlwifi/iwlwifi-ty-a0-gf-a0-89.ucode";
 const PNVM: &str = "/usr/lib/firmware/intel/iwlwifi/iwlwifi-ty-a0-gf-a0.pnvm";
