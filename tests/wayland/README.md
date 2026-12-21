@@ -93,6 +93,46 @@ instead of `cc`, name the binary `wllaunch`, and boot it from an offline
 QEMU disposable read-only test disk. Expect three PASS lines: granted launch
 channel, missing endpoint rejected, closed connection rejected.
 
+## Client-only wire oracle (partial, not M1 sign-off)
+
+`m1-client-roundtrip.c` uses genuine libwayland-client in an independently
+started child. The parent is a small test oracle, **not** libwayland-server.
+It accepts exactly a `wl_display.sync` request, answers with
+`wl_callback.done` and `wl_display.delete_id`, and separately tests that
+closing the stream after the request leaves the client without a callback.
+It supplies no identities, listens nowhere, and implements no globals, file
+descriptor transfer or window operations.
+
+Run the host control with libwayland-client built from the pinned source:
+
+```sh
+cc -std=c17 -O2 -Wall -Wextra -Werror \
+  -I/path/to/wayland-1.24.0/src -I/path/to/host-build/src \
+  tests/wayland/m1-client-roundtrip.c \
+  -L/path/to/host-build/src -Wl,-rpath,/path/to/host-build/src \
+  -lwayland-client -o /tmp/wl-client-sync
+timeout 12s /tmp/wl-client-sync
+```
+
+To build the oracle for AETERNA, use the matching native C SDK, the
+upstream 1.24.0 tarball and a host `wayland-scanner` built from that release.
+The libffi recipe's `scan` mode stages the pinned native static archive
+without packing or installing anything:
+
+```sh
+OOS_WORK=/tmp/wayland-m1-ports bash ports/port.sh scan libffi
+bash tests/wayland/build-m1-client.sh /path/to/wayland-1.24.0.tar.xz \
+  /path/to/host-build/src/wayland-scanner \
+  /tmp/wayland-m1-ports/libffi/dest/usr /tmp/wlclim1
+```
+
+The target link uses the upstream client units, generated protocol code,
+native libffi and process-local pthread support. It does not link the
+server event loop, fake any identities or install a Wayland service.
+Run `/mnt/probe/wlclim1` from matching offline AETERNA in QEMU using
+disposable read-only test media. A native pass covers client marshalling
+and dispatch over an inherited stream only.
+
 ## POSIX shared mapping gate (separate from M1)
 
 `m2-posix-shared-map.c` tests the shared-storage semantics required by
@@ -152,7 +192,7 @@ interior address unmap; the distinct write-to-read-only process checks the
 actual hardware page permission. This exercises the real implementation,
 not a new mock or a userspace backing file.
 
-**Smallest future bridge, not yet implemented:** make a distinct anonymous
+**Original bridge design (the limited implementation is below):** make a distinct anonymous
 shared-memory FD backed by a ref-counted MemoryRegion of an immutable size,
 rather than treating a pathname-backed file or a copied map as a shared
 object. A dedicated open-file kind could hold an object reference and an
