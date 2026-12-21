@@ -43,6 +43,8 @@ python3 apps/surf/transport/qemu-tls-test.py \
 ```
 
 Set `AETERNA_QEMU`, `AETERNA_QEMU_FIRMWARE` and `CFG` for the fixture.
+Add `--desktop /absolute/packages/desktop-0.4.6.tmt` to check the real
+graphical Surf path, using Tesseract to verify the guest screen.
 The runner boots with no writable disk and can reach only its own
 loopback servers through restricted QEMU forwarding. It checks ordinary
 HTTP, HTTPS with the right trust and address, a wrong peer address, an

@@ -21,6 +21,7 @@ import time
 
 
 BODY = b"Verified Surf test body\n"
+GUI_BODY = b"Verified native HTTPS page"
 TCP = ["good", "wrong", "unknown", "plain"]
 TYPE = {
     " ": "spc", "-": "minus", "/": "slash", ".": "dot",
@@ -57,11 +58,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        data, kind = BODY, "text/plain"
+        if self.path == "/gui":
+            data = b"<!doctype html><title>" + GUI_BODY + b"</title><h1>" + GUI_BODY + b"</h1>"
+            kind = "text/html"
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.send_header("Content-Length", str(len(BODY)))
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(BODY)
+        self.wfile.write(data)
 
 
 class LoopbackServer(http.server.ThreadingHTTPServer):
@@ -81,7 +86,7 @@ def serve(pki, name):
     return s
 
 
-def boot(qemu, firmware, iso, scratch, nic, cases):
+def boot(qemu, firmware, iso, scratch, nic, cases, graphical):
     serial = scratch / "fixture.serial"
     serial.unlink(missing_ok=True)
     args = [qemu, "-L", firmware, "-cpu", "max", "-m", "512", "-netdev", nic,
@@ -110,6 +115,18 @@ def boot(qemu, firmware, iso, scratch, nic, cases):
                 monitor(f"sendkey {TYPE.get(c, c)} 40")
                 time.sleep(.07)
 
+        def verify_screen(name, expected):
+            image = scratch / f"gui-{name}.ppm"
+            for _ in range(12):
+                time.sleep(.6)
+                monitor(f"screendump {image}")
+                time.sleep(.25)
+                ocr = subprocess.run(["tesseract", image, "stdout", "--psm", "6"],
+                                     capture_output=True, text=True, check=True).stdout
+                if expected.casefold() in ocr.casefold():
+                    return
+            raise RuntimeError(f"GUI marker {expected!r} absent from {image}: {ocr[-1200:]}")
+
         try:
             wait("prompt drawn")
             time.sleep(2)
@@ -124,6 +141,18 @@ def boot(qemu, firmware, iso, scratch, nic, cases):
             assert data.count(BODY.decode().strip()) >= 3
             assert data.count("the server certificate is not trusted for this address") >= 2
             assert "to an unsafe destination" in data
+            if graphical:
+                type_keys("desktop")
+                time.sleep(3)
+                monitor("sendkey meta_l-w")
+                time.sleep(1)
+                monitor("sendkey ctrl-l")
+                type_keys("https://10.0.2.100:8443/gui")
+                verify_screen("trusted", GUI_BODY.decode())
+                monitor("sendkey ctrl-l")
+                type_keys("https://10.0.2.100:8444/gui")
+                verify_screen("wrong", "certificate is not trusted")
+                print("PASS: Desktop Surf rendered the verified page and displayed certificate rejection.")
         finally:
             if q.poll() is None:
                 monitor("quit")
@@ -134,6 +163,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("scratch", "mkiso", "tmt", "surf", "worker"):
         parser.add_argument(key, type=Path)
+    parser.add_argument("--desktop", type=Path, help="also drive and check the Desktop Surf UI (tesseract required)")
     args = parser.parse_args()
     scratch = args.scratch.resolve()
     scratch.mkdir(parents=True, exist_ok=True)
@@ -141,6 +171,8 @@ def main():
     pkg.mkdir(exist_ok=True)
     for path in (args.surf, args.worker):
         shutil.copyfile(path, pkg / path.name)
+    if args.desktop:
+        shutil.copyfile(args.desktop, pkg / args.desktop.name)
     with tempfile.TemporaryDirectory(prefix="ephemeral-test-pki-", dir=scratch) as temp:
         pki = Path(temp)
         for ca in ("trusted", "untrusted"):
@@ -156,7 +188,8 @@ def main():
         iso = scratch / "surf-fixture-only.iso"
         cfg = scratch / "fixture.cfg"
         shutil.copyfile(os.environ["CFG"], cfg)
-        env = dict(os.environ, ISO_PACKAGES="ca-certificates surf-transport surf",
+        names = "ca-certificates surf-transport surf" + (" desktop" if args.desktop else "")
+        env = dict(os.environ, ISO_PACKAGES=names,
                    ISO_ROOT=str(scratch / "fixture-iso-stage"), PKG_DIR=str(pkg),
                    CFG=str(cfg), TMT_BIN=str(args.tmt.resolve()))
         subprocess.run(["bash", args.mkiso.resolve(), iso], env=env, check=True)
@@ -175,8 +208,13 @@ def main():
             nic = "user,id=nic,restrict=on"
             for port, server in enumerate((good, wrong, unknown, plain), start=8443):
                 nic += f",guestfwd=tcp:10.0.2.100:{port}-cmd:{sys.executable} {relay} {server.server_port}"
-            boot(os.environ["AETERNA_QEMU"], os.environ["AETERNA_QEMU_FIRMWARE"], iso, scratch, nic, cases)
-            assert good.requests == ["/redirect", "/page", "/down", "/page"]
+            try:
+                boot(os.environ["AETERNA_QEMU"], os.environ["AETERNA_QEMU_FIRMWARE"], iso, scratch, nic, cases,
+                     bool(args.desktop))
+            finally:
+                for name, server in zip(TCP, (good, wrong, unknown, plain)):
+                    print(f"{name} HTTP requests: {server.requests}", flush=True)
+            assert good.requests == ["/redirect", "/page", "/down", "/page"] + (["/gui"] if args.desktop else [])
             assert not wrong.requests and not unknown.requests
             assert plain.requests == ["/page", "/upgrade"], plain.requests
             print("PASS: native plain HTTP, verified HTTPS, safe redirects, hostname and CA rejection,"
