@@ -108,7 +108,7 @@ the following ordered list (substitute the exact recorded versions when
 they differ):
 
 ```text
-ca-certificates-2026.12.3.tmt surf-transport-8.24.0-1.tmt desktop-0.4.6.tmt surf-0.4.2.tmt surf-js-2026.06.04.tmt
+ca-certificates-2026.12.3.tmt surf-transport-8.24.0-2.tmt desktop-0.4.6.tmt surf-0.4.2.tmt surf-js-2026.06.04.tmt
 ```
 
 Record all five hashes at build time; verify them and run `tmt verify` on
@@ -134,9 +134,9 @@ and Tesseract for guest screen checks.
 ```sh
 python3 apps/surf/transport/qemu-tls-test.py \
   /absolute/scratch/surf-https-only scripts/mkiso.sh /absolute/path/to/tmt \
-  /absolute/packages/surf-0.4.2.tmt /absolute/packages/surf-transport-8.24.0-1.tmt \
+  /absolute/packages/surf-0.4.2.tmt /absolute/packages/surf-transport-8.24.0-2.tmt \
   --desktop /absolute/packages/desktop-0.4.6.tmt \
-  --gzip-regression --anchor-regression
+  --gzip-regression --anchor-regression --stylesheet-regression
 ```
 
 Use regular Python, without `-O` or `PYTHONOPTIMIZE`, so the harness's
@@ -189,6 +189,10 @@ persistence, or other firmware.
   tested against an isolated server; public HTTPS browsing and website
   JavaScript are not confirmed. Do not use this preview to enter credentials
   or handle private browsing data.
+- For authenticated HTTPS documents, Surf can load bounded external
+  stylesheets from the same origin. It checks every redirect before
+  connecting, rejects invalid media types and disables external styles
+  when the document specifies a content security policy.
 - `ports/surf-js` is a separately built and tested worker for controlled
   scripts; installing it alone does not enable JavaScript in the browser.
   To exercise the one built-in demo, build the native C SDK, run
@@ -205,7 +209,9 @@ persistence, or other firmware.
   example with its relative module, inline configuration and stylesheet.
   Expect **Surf module ready** and a **Count: 0** button. Two clicks
   should reach **Count: 2**; reopening the fixture resets it to zero.
-  This still runs only bundled test code and does not run React or load a site.
+  Both bundled fixture modes request only the kernel's Serial capability;
+  that restriction is not a general JavaScript sandbox. They do not run
+  React or load a site.
 - When given the HTML snapshot from `ospab.org` by an isolated test server,
   Surf displayed its script-required notice. That was not a direct HTTPS
   visit in Surf. The test address is local to the test VM.

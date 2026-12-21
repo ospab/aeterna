@@ -45,7 +45,7 @@ impl Jobs {
             crate::shell::PROGRAM_DIRS.iter().map(|d| alloc::format!("{}/{}", d, name)).find(|p| liboos::fs::stat(p).is_some_and(|s| !s.is_dir))?
         };
         let env = crate::user::env();
-        self.spawn(&path, argv, &env.iter().map(String::as_str).collect::<Vec<_>>(), &[], MAX_OUTPUT, None)
+        self.spawn(&path, argv, &env.iter().map(String::as_str).collect::<Vec<_>>(), &[], MAX_OUTPUT, None, 0)
     }
 
     pub fn run_surf_fixture_module(&mut self, source: &[u8], vite: bool) -> Option<u32> {
@@ -54,13 +54,14 @@ impl Jobs {
             || self.list.iter().filter(|j| j.deadline_ns.is_some()).count() >= 4
         { return None; }
         // No PATH lookup, content-derived arguments, inherited fds, native
-        // application environment, or extra requested capabilities.
+        // application environment, or ambient Desktop capabilities. Spawn
+        // mask 0 inherits; select the kernel's existing Serial-only floor.
         let mode = if vite { "--vite-fixture" } else { "--fixture-graph" };
         self.spawn(WORKER, &[WORKER, mode], &[], source, 16 * 1024,
-            Some(liboos::screen::clock_ns().saturating_add(4_000_000_000)))
+            Some(liboos::screen::clock_ns().saturating_add(4_000_000_000)), process::cap::SERIAL)
     }
 
-    fn spawn(&mut self, path: &str, argv: &[&str], env: &[&str], source: &[u8], max_output: usize, deadline_ns: Option<u64>) -> Option<u32> {
+    fn spawn(&mut self, path: &str, argv: &[&str], env: &[&str], source: &[u8], max_output: usize, deadline_ns: Option<u64>, caps: u64) -> Option<u32> {
         let next = self.next.checked_add(1)?;
         let (input, writer) = process::pipe().ok()?;
         // The entire fixture fits in the 16 KiB native pipe before spawn.
@@ -78,7 +79,7 @@ impl Jobs {
             env,
             fd_map: &[(0, input.as_raw()), (1, w.as_raw()), (2, w.as_raw())],
             inherit: false,
-            caps: 0,
+            caps,
         }).ok()?;
         self.next = next;
         self.list.push(Job { id: next, pid, out, text: Vec::new(), done: None, dropped: false, max_output, overflow: false, deadline_ns });
