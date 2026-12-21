@@ -67,7 +67,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Æ + Enter", "Fill the view, or the old size"),
     ("Æ + Tab", "Go to the window used before"),
     ("Æ + Home", "Go to the middle of the desk"),
-    ("Æ + Q, Alt + F4", "Close the window"),
+    ("Æ + Q, Alt + F4", "Dismiss the prompt or close the window"),
     ("Æ + L", "Lock the screen"),
     ("Wheel on the desk", "Zoom (with Æ: anywhere)"),
     ("Drag the desk", "Look around (middle button: anywhere)"),
@@ -264,6 +264,7 @@ pub struct Desktop {
     last_tick: u64,
 
     prompt: Option<Prompt>,
+    dismissed_close_key: Option<Key>,
     gate: Option<Gate>,
     next_place: Option<Place>,
     held_dir: Option<Direction>,
@@ -294,7 +295,7 @@ impl Desktop {
             mods: Modifiers::NONE, status: ShellStatus::default(), actions: Vec::new(),
             grab: None, capture: None, hover_win: None, damage: Damage::new(),
             cx: 0.0, cy: 0.0, inv: 1.0, to_cx: 0.0, to_cy: 0.0, to_inv: 1.0, last_tick: 0,
-            prompt: None, gate: None, next_place: None, held_dir: None, aet_down: false, aet_combo: false, cycle: None, last_click: None,
+            prompt: None, dismissed_close_key: None, gate: None, next_place: None, held_dir: None, aet_down: false, aet_combo: false, cycle: None, last_click: None,
             markers: Vec::new(), cells: Vec::new(), cell_hint: None, hover_marker: None, hover_cell: None, notice: None,
             style: style::DEFAULT, backdrop: None, backdrop_old: true,
         };
@@ -714,6 +715,7 @@ impl Desktop {
     /// Close the desk behind a form that asks for the password of one of `users`.
     pub fn open_gate(&mut self, title: &str, users: Vec<String>, buttons: &[&str], bus: &mut Bus) {
         self.close_prompt();
+        self.dismissed_close_key = None;
         if let Some(id) = self.hover_win.take() { bus.to_client.push_back(ToClient::Input { id, ev: Event::PointerLeave }); }
         (self.grab, self.capture, self.cycle, self.hover_marker, self.hover_cell) = (None, None, None, None, None);
         (self.held_dir, self.aet_down) = (None, false);
@@ -1033,7 +1035,7 @@ impl Desktop {
         }
         if self.aet_down { self.aet_combo = true; }
 
-        if key == Key::F(4) && mods.alt { return self.close_focused(bus); }
+        if key == Key::F(4) && mods.alt { return self.close_front(key, bus); }
         if key == Key::Tab && (mods.alt || mods.meta) {
             self.close_prompt();
             return self.cycle(mods.shift, bus);
@@ -1047,7 +1049,7 @@ impl Desktop {
                 Key::Char(' ') => { self.close_prompt(); self.toggle_overview(); }
                 Key::Enter => if let Some(f) = self.focused() { let f = self.owner(f); self.toggle_fill(f, bus); },
                 Key::Home => self.fly(0.0, 0.0, 1.0),
-                Key::Char('q') | Key::Char('Q') => self.close_focused(bus),
+                Key::Char('q') | Key::Char('Q') => self.close_front(Key::Char('q'), bus),
                 Key::Char(c) => { self.close_prompt(); self.actions.push(ShellAction::Key(c.to_ascii_lowercase())); }
                 _ => {}
             }
@@ -1065,6 +1067,11 @@ impl Desktop {
     }
 
     fn key_up(&mut self, key: Key, mods: Modifiers, bus: &mut Bus) {
+        let close_key = if key == Key::Char('Q') { Key::Char('q') } else { key };
+        if self.dismissed_close_key == Some(close_key) {
+            self.dismissed_close_key = None;
+            return;
+        }
         if Direction::of(key).is_some() && Direction::of(key) == self.held_dir { self.held_dir = None; }
         if matches!(key, Key::Meta | Key::Alt) && !mods.meta && !mods.alt { self.cycle = None; }
         if key == Key::Meta {
@@ -1085,8 +1092,15 @@ impl Desktop {
         if let Some(id) = self.focused() { bus.to_client.push_back(ToClient::Input { id, ev }); }
     }
 
-    fn close_focused(&mut self, bus: &mut Bus) {
-        if let Some(id) = self.focused() { bus.to_client.push_back(ToClient::CloseRequested { id }); }
+    fn close_front(&mut self, key: Key, bus: &mut Bus) {
+        if self.dismissed_close_key == Some(key) { return; }
+        if self.prompt_open() {
+            self.close_prompt();
+            // Repeat events from this press must not close the window behind it.
+            self.dismissed_close_key = Some(key);
+        } else if let Some(id) = self.focused() {
+            bus.to_client.push_back(ToClient::CloseRequested { id });
+        }
     }
 
     fn pointer_move(&mut self, bus: &mut Bus) {
@@ -1867,6 +1881,43 @@ mod tests {
         t.key(Key::Tab, shift);
         t.key(Key::Enter, Modifiers::NONE);
         assert_eq!(t.d.actions, [ShellAction::Open(100)]);
+    }
+
+    #[test]
+    fn close_shortcut_dismisses_the_prompt_before_closing_a_window() {
+        let alt = Modifiers { alt: true, ..Modifiers::NONE };
+        for (key, mods) in [(Key::F(4), alt), (Key::Char('q'), Modifiers::AET)] {
+            let mut t = Rig::new();
+            let earlier = t.open(660, 440, None);
+            let active = t.open(660, 440, None);
+            t.key(Key::Meta, Modifiers::NONE);
+            assert!(t.d.prompt_open());
+            t.bus.to_client.clear();
+            t.d.actions.clear();
+
+            let down = Event::KeyDown { key, mods, text: None };
+            t.d.handle(&down, &mut t.bus, &mut t.text, &DAY);
+            t.d.handle(&down, &mut t.bus, &mut t.text, &DAY);
+            assert!(!t.d.prompt_open());
+            assert_eq!(t.d.focused(), Some(active));
+            assert_eq!(t.d.placed().count(), 2);
+            assert!(!t.bus.to_client.iter().any(|m| matches!(m, ToClient::CloseRequested { .. })));
+            assert!(t.d.actions.is_empty());
+
+            let release = if key == Key::Char('q') { Key::Char('Q') } else { key };
+            t.release(release, mods);
+            t.bus.to_client.clear();
+            t.key(key, mods);
+            let requested: Vec<_> = t.bus.to_client.iter().filter_map(|m| match m {
+                ToClient::CloseRequested { id } => Some(*id),
+                _ => None,
+            }).collect();
+            assert_eq!(requested, [active]);
+            t.bus.to_server.push_back(ToServer::Destroy { id: active });
+            t.d.apply(&mut t.bus, &DAY);
+            assert_eq!(t.d.focused(), Some(earlier));
+            assert_eq!(t.d.placed().count(), 1);
+        }
     }
 
     #[test]

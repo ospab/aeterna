@@ -34,7 +34,7 @@ There is no task bar, no tray and no minimise. What replaces them:
 | `Æ` + Enter | fill the screen above the bottom bar, or the old size |
 | `Æ` + Tab | the window used before |
 | `Æ` + Home | the middle of the desk |
-| `Æ` + Q, Alt + F4 | close the window |
+| `Æ` + Q, Alt + F4 | dismiss the prompt, or close the focused window if the prompt is closed |
 | `Æ` + L | lock the screen |
 | `Æ` + T, F, E, W, P, M, S | Terminal, Files, Text Editor, Surf, Packages, System Monitor, Settings |
 | wheel on the desk | zoom (with `Æ`: anywhere) |
