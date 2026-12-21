@@ -61,6 +61,7 @@ impl Platform for Fake {
             if job > 1000 {
                 let source = &w.modules[job as usize - 1001];
                 assert!(source.contains("export function render("));
+                assert!(source.contains("import { renderCount } from \"./counter.js\";"));
                 let text = if source.starts_with("const click = true;") { "Test click output" } else { "Test entry output" };
                 return Some((0, text.as_bytes().into()));
             }

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
-/* Single-script Surf worker. Does not install browser or OS host bindings. */
+/* Isolated Surf worker. Does not install browser or OS host bindings. */
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +10,45 @@
 
 #define INPUT_MAX (64u * 1024u)
 #define OUTPUT_MAX (16u * 1024u)
+
+static const char fixture_entry[] = "surf-fixture.js";
+static const char fixture_counter[] = "surf-fixture-counter.js";
+static const char fixture_counter_source[] =
+    "export function renderCount(event) {\n"
+    "  const words = event === 'click' ? ['Imported', 'click', 'handled'] : ['Module', 'graph', 'loaded'];\n"
+    "  return words.join(' ') + ': ' + Math.pow(2, 5);\n"
+    "}\n";
+
+/* The only edge in this immutable graph. Never derive an identifier from
+ * untrusted paths or authorize aliases, traversal, or another origin. */
+static char *fixture_normalize(JSContext *ctx, const char *from,
+                               const char *specifier, void *opaque)
+{
+    (void)opaque;
+    if (strcmp(from, fixture_entry) != 0 || strcmp(specifier, "./counter.js") != 0) {
+        JS_ThrowReferenceError(ctx, "not a built-in fixture module");
+        return NULL;
+    }
+    char *canonical = js_malloc(ctx, sizeof fixture_counter);
+    if (canonical) memcpy(canonical, fixture_counter, sizeof fixture_counter);
+    return canonical;
+}
+
+static JSModuleDef *fixture_load(JSContext *ctx, const char *name, void *opaque)
+{
+    (void)opaque;
+    if (strcmp(name, fixture_counter) != 0) {
+        JS_ThrowReferenceError(ctx, "not a built-in fixture module");
+        return NULL;
+    }
+    JSValue compiled = JS_Eval(ctx, fixture_counter_source,
+                               sizeof fixture_counter_source - 1u, fixture_counter,
+                               JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(compiled)) return NULL;
+    JSModuleDef *module = JS_VALUE_GET_PTR(compiled);
+    JS_FreeValue(ctx, compiled); /* The module registry retains it. */
+    return module;
+}
 
 static int stopped(JSRuntime *rt, void *arg)
 {
@@ -23,7 +62,8 @@ static int stopped(JSRuntime *rt, void *arg)
 
 int main(int argc, char **argv)
 {
-    int module = argc == 2 && strcmp(argv[1], "--module") == 0;
+    int graph = argc == 2 && strcmp(argv[1], "--fixture-graph") == 0;
+    int module = graph || (argc == 2 && strcmp(argv[1], "--module") == 0);
     if (argc != 1 && !module) return 3;
 
     char *source = malloc(INPUT_MAX + 1u);
@@ -48,16 +88,17 @@ int main(int argc, char **argv)
     JS_SetMaxStackSize(rt, 128u * 1024u);
     JS_SetCanBlock(rt, 0);
     JS_SetInterruptHandler(rt, stopped, &deadline);
+    if (graph) JS_SetModuleLoaderFunc(rt, fixture_normalize, fixture_load, NULL);
 
     JSContext *ctx = JS_NewContext(rt);
     int status = 1;
     if (ctx) {
-        JSValue result = JS_Eval(ctx, source, n, "surf-fixture.js",
+        JSValue result = JS_Eval(ctx, source, n, fixture_entry,
                                  module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL);
         if (module && !JS_IsException(result)) {
             int complete = JS_PromiseState(ctx, result) == JS_PROMISE_FULFILLED;
             JS_FreeValue(ctx, result);
-            // No host loader and no pending job pump. Async modules are not supported.
+            // No pending job pump. Async modules are not supported.
             if (complete) {
                 JSValue global = JS_GetGlobalObject(ctx);
                 result = JS_GetPropertyStr(ctx, global, "__surfResult");

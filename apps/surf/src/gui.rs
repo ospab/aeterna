@@ -49,13 +49,13 @@ const FIXTURE_HTML: &str = concat!(
     "<p><a href='surf://js-fixture/#activate'>Run module click</a></p>",
 );
 const FIXTURE_MODULE: &str = r#"
+    import { renderCount } from "./counter.js";
     const listeners = new Map();
     const result = { textContent: "" };
     const button = { addEventListener(type, handler) { listeners.set(type, handler); } };
     const document = { getElementById(id) { return id === "result" ? result : button; } };
     export function render(event) {
-        const words = event === "click" ? ["Click", "handled"] : ["Module", "loaded"];
-        document.getElementById("result").textContent = words.join(" ") + ": " + Math.pow(2, 5);
+        document.getElementById("result").textContent = renderCount(event);
     }
     document.getElementById("run").addEventListener("click", () => render("click"));
     if (click) listeners.get("click")(); else render("load");

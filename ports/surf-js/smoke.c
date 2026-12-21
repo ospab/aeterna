@@ -66,6 +66,16 @@ int main(int argc, char **argv)
     fail |= run(worker, "classic", NULL, "Array.from({length:4},(_,i)=>i*i).join(',')", 0, "0,1,4,9");
     fail |= run(worker, "module", "--module", "export const x=6; globalThis.__surfResult=String(x*7);", 0, "42");
     fail |= run(worker, "no module loader", "--module", "import 'os'; globalThis.__surfResult='bad';", 2, "");
+    fail |= run(worker, "fixture static dependency", "--fixture-graph",
+                "import {renderCount} from './counter.js'; globalThis.__surfResult=renderCount('click');",
+                0, "Imported click handled: 32");
+    fail |= run(worker, "fixture blocks URL", "--fixture-graph",
+                "import 'https://other.invalid/counter.js';", 2, "");
+    fail |= run(worker, "fixture blocks alias", "--fixture-graph", "import './sub/../counter.js';", 2, "");
+    fail |= run(worker, "fixture blocks OS module", "--fixture-graph", "import 'os';", 2, "");
+    fail |= run(worker, "fixture blocks traversal", "--fixture-graph", "import '../counter.js';", 2, "");
+    fail |= run(worker, "fixture blocks dynamic await", "--fixture-graph",
+                "const dep=await import('./counter.js'); globalThis.__surfResult=dep.renderCount('click');", 2, "");
     fail |= run(worker, "no async job pump", "--module", "await 0; globalThis.__surfResult='bad';", 2, "");
     fail |= run(worker, "no host bindings", NULL,
                 "[typeof std,typeof os,typeof fetch,typeof require,typeof Worker].join(',')",

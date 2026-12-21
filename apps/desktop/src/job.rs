@@ -55,7 +55,7 @@ impl Jobs {
         { return None; }
         // No PATH lookup, content-derived arguments, inherited fds, native
         // application environment, or extra requested capabilities.
-        self.spawn(WORKER, &[WORKER, "--module"], &[], source, 16 * 1024,
+        self.spawn(WORKER, &[WORKER, "--fixture-graph"], &[], source, 16 * 1024,
             Some(liboos::screen::clock_ns().saturating_add(4_000_000_000)))
     }
 
