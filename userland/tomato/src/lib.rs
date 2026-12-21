@@ -1185,7 +1185,12 @@ fn install_blob(data: &[u8], source: &str, trusted: bool) -> bool {
     }
 
     // Conflicts: existing files not owned by an installed version of this package.
+    let record = record_path(&hdr.name);
     let old = read_record(&hdr.name);
+    if old.is_none() && crate::fs::exists(&record) {
+        io::err("tomato: cannot read existing package inventory; nothing installed\n");
+        return false;
+    }
     for (p, _) in &entries {
         let owned = old.as_ref()
             .map(|r| r.lines().any(|l| l.strip_prefix("file=") == Some(p.as_str())))
@@ -1224,36 +1229,42 @@ fn install_blob(data: &[u8], source: &str, trusted: bool) -> bool {
         }
     }
     let total = entries.len();
+    let steps = total + 1; // The inventory is part of the install, even for an empty payload.
     io::out(&alloc::format!(":: Installing {} {} ({} file(s))...\n", hdr.name, hdr.pkg_version, total));
-    render_progress_bar(&hdr.name, 0, total, "preparing");
+    render_progress_bar(&hdr.name, 0, steps, "preparing");
     let mut n = 0;
     for (p, d) in &entries {
-        render_progress_bar(&hdr.name, n, total, p);
+        render_progress_bar(&hdr.name, n, steps, p);
         if let Some(slash) = p.rfind('/') {
             // Every missing parent, outermost first (driver packages go to /usr/lib/drivers/<name>/).
             let mut at = 0;
             while at < slash {
                 at = p[at + 1..slash].find('/').map_or(slash, |i| at + 1 + i);
-                if at > 0 && !crate::fs::exists(&p[..at]) {
-                    crate::fs::mkdir(&p[..at]);
+                if at > 0 && !crate::fs::exists(&p[..at]) && !crate::fs::mkdir(&p[..at]) {
+                    io::err("\ntomato: failed to create package parent directory; install incomplete\n");
+                    return false;
                 }
             }
         }
         if !crate::fs::write_file(p, d) {
             io::err("\ntomato: failed to write ");
             io::err(p);
-            io::err("\n");
-            continue;
+            io::err("; install incomplete\n");
+            return false;
         }
         rec.push_str("file=");
         rec.push_str(p);
         rec.push('\n');
         n += 1;
-        render_progress_bar(&hdr.name, n, total, p);
+        render_progress_bar(&hdr.name, n, steps, p);
     }
-    render_progress_bar(&hdr.name, total, total, "completed");
+    render_progress_bar(&hdr.name, n, steps, "recording inventory");
+    if !crate::fs::write_file(&record, rec.as_bytes()) {
+        io::err("\ntomato: failed to write package inventory; install incomplete\n");
+        return false;
+    }
+    render_progress_bar(&hdr.name, steps, steps, "completed");
     io::out("\n");
-    crate::fs::write_file(&record_path(&hdr.name), rec.as_bytes());
     io::out_c(&alloc::format!("installed {} {} ({} file(s))\n", hdr.name, hdr.pkg_version, n), io::FG_OK);
     true
 }
