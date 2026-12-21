@@ -5,7 +5,7 @@ REV=0
 DESCRIPTION="zlib static compression library and headers"
 LICENSE=Zlib
 HOMEPAGE=https://zlib.net/
-URL=https://zlib.net/zlib-1.4.tar.gz
+URL=https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz
 SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
 
 build() {

@@ -55,6 +55,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld llvm xorriso dosfstools mtools nasm cmake pkg-config meson ninja-build qemu-system-x86
           rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Fetch and verify port sources
+        run: printf '%s\n' $RELEASE_PORTS make | xargs -P 4 -n 1 bash ports/port.sh fetch
       - name: Build native packages
         env:
           MUSL_URL: https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.5.orig.tar.gz
