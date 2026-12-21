@@ -101,12 +101,17 @@ pub fn data_uri(u: &str) -> Option<(String, Vec<u8>)> {
     Some((mt, out))
 }
 
-/// Gunzip / inflate a body that is compressed (the kernel does not ask for it, but servers
-/// and proxies sometimes send it anyway). Other bodies are returned as they are.
-pub fn unpack(body: Vec<u8>) -> Vec<u8> {
-    const LIMIT: usize = 16 * 1024 * 1024;
-    if inflate::is_gzip(&body) { if let Some(b) = inflate::gunzip(&body, LIMIT) { return b; } }
-    body
+const DECOMPRESSED_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Some servers send gzip even when it is not requested. An invalid or
+/// over-budget compressed body is never used as if it were the decoded page.
+fn unpack(body: Vec<u8>, limit: usize) -> Result<Vec<u8>, &'static str> {
+    if body.starts_with(&[0x1f, 0x8b]) {
+        inflate::gunzip(&body, limit)
+            .ok_or("compressed response is invalid or exceeds the decompression limit")
+    } else {
+        Ok(body)
+    }
 }
 
 /// Absolute URLs of the images of `doc` that are not loaded yet (at most `max`, in page order).
@@ -135,7 +140,7 @@ pub fn fetch_image(url: &str, f: &mut dyn Fetcher) -> Option<Image> {
 }
 
 /// PNG only.
-pub fn decode_image(body: Vec<u8>) -> Option<Image> { png::decode(&unpack(body)) }
+pub fn decode_image(body: Vec<u8>) -> Option<Image> { png::decode(&unpack(body, DECOMPRESSED_LIMIT).ok()?) }
 
 fn media_type(ct: &str) -> String {
     ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
@@ -168,7 +173,7 @@ pub fn load(url: &str, f: &mut dyn Fetcher) -> Result<Doc, String> {
 /// The document in a response to a request for `u`.
 pub fn from_response(u: &Url, mut r: Response) -> Result<Doc, String> {
     let u = u.clone();
-    r.body = unpack(core::mem::take(&mut r.body));
+    r.body = unpack(core::mem::take(&mut r.body), DECOMPRESSED_LIMIT).map_err(String::from)?;
     let final_url = Url::parse(&r.final_url).map(|mut x| { x.fragment = u.fragment.clone(); x }).unwrap_or(u);
     let mt = media_type(&r.content_type);
     let is_html = mt == "text/html" || mt == "application/xhtml+xml" || (mt.is_empty() && looks_like_html(&r.body));
@@ -365,6 +370,26 @@ mod tests {
         assert_eq!(data_uri("data:text/plain,a%20b").unwrap().1, b"a b");
         let r = reader_doc(&doc_from_html("http://a.org/", "<title>T</title><nav>menu</nav><article><p>body</p></article>"));
         assert!(r.dom.text_of(Dom::ROOT).contains("body") && !r.dom.text_of(Dom::ROOT).contains("menu"));
+    }
+
+    #[test]
+    fn gzip_recognized_body_must_decode_within_budget() {
+        let body = b"<p>gzip</p>";
+        let mut gzip = alloc::vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+        let n = body.len() as u16;
+        gzip.push(1); // final stored DEFLATE block
+        gzip.extend_from_slice(&n.to_le_bytes());
+        gzip.extend_from_slice(&(!n).to_le_bytes());
+        gzip.extend_from_slice(body);
+        gzip.extend_from_slice(&[0; 8]); // this decoder does not check the trailer
+        assert_eq!(unpack(gzip.clone(), body.len()).unwrap(), body);
+        assert!(unpack(gzip, body.len() - 1).is_err());
+        assert_eq!(unpack(body.to_vec(), 0).unwrap(), body); // wire cap belongs to the fetcher
+        assert!(unpack(alloc::vec![0x1f, 0x8b, 8], body.len()).is_err());
+        let mut malformed = Fake(resp("text/html", &[0x1f, 0x8b, 8]));
+        assert_eq!(load("https://a.org/", &mut malformed).err().as_deref(),
+                   Some("compressed response is invalid or exceeds the decompression limit"));
+        assert!(decode_image(alloc::vec![0x1f, 0x8b, 8]).is_none());
     }
 
     #[test]
