@@ -42,21 +42,6 @@ const ABOUT: usize = 5;
 /// The kernel's HTTP client and the programs on it use the proxy of this file.
 const PROXY_CONF: &str = "/etc/proxy.conf";
 
-/// Names that /etc/timezone accepts (`ZONES` in src/time.rs), west to east.
-const ZONES: &[(&str, &str)] = &[
-    ("Pacific/Honolulu", "−10"), ("America/Anchorage", "−9"), ("America/Los_Angeles", "−8"), ("America/Denver", "−7"),
-    ("America/Chicago", "−6"), ("America/Mexico_City", "−6"), ("America/New_York", "−5"), ("America/Toronto", "−5"),
- ("America/Sao_Paulo", "−3"), ("America/Buenos_Aires", "−3"), ("UTC", "0"),
-    ("Europe/London", "0"), ("Europe/Dublin", "0"), ("Europe/Lisbon", "0"), ("Europe/Berlin", "+1"), ("Europe/Paris", "+1"),
-    ("Europe/Madrid", "+1"), ("Europe/Rome", "+1"), ("Europe/Warsaw", "+1"), ("Europe/Prague", "+1"), ("Europe/Stockholm", "+1"),
-    ("Africa/Lagos", "+1"), ("Europe/Athens", "+2"), ("Europe/Helsinki", "+2"), ("Europe/Kyiv", "+2"), ("Europe/Kaliningrad", "+2"),
-    ("Africa/Cairo", "+2"), ("Africa/Johannesburg", "+2"), ("Europe/Istanbul", "+3"), ("Europe/Moscow", "+3"), ("Europe/Minsk", "+3"),
-    ("Europe/Samara", "+4"), ("Asia/Dubai", "+4"), ("Asia/Yekaterinburg", "+5"), ("Asia/Tashkent", "+5"), ("Asia/Karachi", "+5"),
-    ("Asia/Kolkata", "+5:30"), ("Asia/Omsk", "+6"), ("Asia/Dhaka", "+6"), ("Asia/Novosibirsk", "+7"), ("Asia/Krasnoyarsk", "+7"),
-    ("Asia/Bangkok", "+7"), ("Asia/Irkutsk", "+8"), ("Asia/Shanghai", "+8"), ("Asia/Singapore", "+8"), ("Asia/Yakutsk", "+9"),
-    ("Asia/Tokyo", "+9"), ("Asia/Seoul", "+9"), ("Asia/Vladivostok", "+10"), ("Australia/Sydney", "+10"), ("Asia/Magadan", "+11"),
-    ("Pacific/Auckland", "+12"), ("Asia/Kamchatka", "+12"),
-];
 const ZONE_FILE: &str = "/etc/timezone";
 
 static mut GO_TO: Option<String> = None;
@@ -110,7 +95,6 @@ pub struct Settings {
     source: NodeId,
     sync: NodeId,
     sync_note: NodeId,
-    zones: NodeId,
     zone: NodeId,
 
     system: NodeId,
@@ -170,7 +154,13 @@ impl Settings {
                 self.show_proxy(cx);
             }
             SOUND => self.ask(cx, Ask::Volume, &["vol"]),
-            TIME => self.ask(cx, Ask::Date, &["date"]),
+            TIME => {
+                self.ask(cx, Ask::Date, &["date"]);
+                let raw = cx.platform().read_file(ZONE_FILE);
+                let value = raw.as_deref().and_then(|b| core::str::from_utf8(b).ok())
+                    .map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Not available");
+                if let Some(ui) = cx.ui(self.win) { ui.set_text(self.zone, value); }
+            }
             ABOUT => {
                 self.ask(cx, Ask::Uname, &["uname", "-a"]);
                 self.answer(cx, Ask::Memory, 0, "");
@@ -263,10 +253,13 @@ impl Settings {
     }
 
     fn show(&mut self, cx: &mut Ctx, page: usize) {
+        let switched = self.page != page;
         self.page = page;
         if let Some(ui) = cx.ui(self.win) {
             for (i, &p) in self.pages.iter().enumerate() { ui.set_visible(p, i == page); }
             ui.set_selected(self.side, Some(page));
+            // A launcher shortcut can hide the control that currently has focus.
+            if switched || ui.focused().is_none() { ui.set_focus(Some(self.side)); }
         }
         self.refresh(cx);
     }
@@ -295,7 +288,6 @@ impl Application for Settings {
 
     fn start(&mut self, cx: &mut Ctx, arg: Option<&str>) {
         let t = *cx.theme();
-        let zone = cx.platform().read_file(ZONE_FILE).map(|d| String::from(String::from_utf8_lossy(&d).trim())).filter(|z| !z.is_empty()).unwrap_or_else(|| "UTC".into());
         let mut ui = Ui::new(Axis::Row, t.color.bg1);
         let root = ui.root();
         let side = ui.container(root, Axis::Column, BoxStyle { bg: Some(t.color.surface), border: None, radius: 0 });
@@ -387,14 +379,7 @@ impl Application for Settings {
         ui.width(self.sync_note, Length::Fill(1));
         gap(&mut ui, p, 8);
         self.zone = value(&mut ui, p, "Time zone");
-        ui.set_text(self.zone, &zone);
-        let items = ZONES.iter().map(|z| ListItem::new(&[z.0, z.1])).collect();
-        let frame = ui.container(p, Axis::Column, BoxStyle { bg: Some(t.color.field), border: Some(t.color.hairline_strong), radius: 0 });
-        ui.size(frame, Length::Fill(1), Length::Fill(1));
-        ui.padding(frame, Insets::all(1));
-        self.zones = ui.list(frame, alloc::vec![Column::new("", Length::Fill(1)), Column::new("", Length::Px(60)).right()], false, items, 24);
-        let at = ZONES.iter().position(|z| z.0 == zone);
-        ui.set_selected(self.zones, at);
+        ui.label(p, "System time zone is read-only in Desktop Settings.", TextRole::Secondary);
         self.pages.push(p);
 
         // Keys
@@ -427,16 +412,6 @@ impl Application for Settings {
             AppEvent::Action(Action::Selected(n, i)) if n == self.theme => change(cx, "theme", ["day", "night"][i.min(1)]),
             AppEvent::Action(Action::Selected(n, i)) if n == self.background => change(cx, "background", Background::ALL[i].id()),
             AppEvent::Action(Action::Selected(n, i)) if n == self.place => change(cx, "place", ["yes", "no"][i.min(1)]),
-            AppEvent::Action(Action::Selected(n, i) | Action::Activated(n, i)) if n == self.zones => {
-                let z = ZONES[i].0;
-                if cx.platform().write_file(ZONE_FILE, format!("{}\n", z).as_bytes()) {
-                    if let Some(ui) = cx.ui(win) { ui.set_text(self.zone, z); }
-                    self.ask(cx, Ask::Date, &["date"]);
-                    cx.platform().launch(DESK, Some("clock"));
-                } else {
-                    cx.alert(win, "Not changed", "The time zone could not be written to /etc/timezone.");
-                }
-            }
             AppEvent::Action(Action::ValueChanged(n, v)) if n == self.volume => {
                 self.volume_to = Some((v + 5) / 10);
                 if let Some(ui) = cx.ui(win) { ui.set_text(self.volume_note, "Setting volume…"); }

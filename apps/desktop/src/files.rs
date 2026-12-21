@@ -19,6 +19,23 @@ enum Pending {
     NewFolder,
 }
 
+#[derive(Clone, Copy)]
+enum Sort {
+    Name,
+    Kind,
+    Size,
+}
+
+impl Sort {
+    fn next(self) -> Self {
+        match self { Self::Name => Self::Kind, Self::Kind => Self::Size, Self::Size => Self::Name }
+    }
+
+    fn label(self) -> &'static str {
+        match self { Self::Name => "Sort: Name", Self::Kind => "Sort: Kind", Self::Size => "Sort: Size" }
+    }
+}
+
 pub struct Files {
     dir: String,
     back: Vec<String>,
@@ -27,7 +44,10 @@ pub struct Files {
     pending: Option<(DialogId, Pending)>,
     /// The entry to select after the next refresh.
     keep: Option<String>,
+    sort: Sort,
     // widgets
+    b_sort: NodeId,
+    b_refresh: NodeId,
     b_rename: NodeId,
     b_delete: NodeId,
     win: WinId,
@@ -43,8 +63,8 @@ pub struct Files {
 impl Files {
     pub fn new(start: &str) -> Files {
         Files {
-            dir: start.into(), back: Vec::new(), forward: Vec::new(), items: Vec::new(), pending: None, keep: None,
-            win: 0, b_rename: 0, b_delete: 0, b_back: 0, b_fwd: 0, b_up: 0, b_new: 0, path: 0, list: 0, status: 0,
+            dir: start.into(), back: Vec::new(), forward: Vec::new(), items: Vec::new(), pending: None, keep: None, sort: Sort::Name,
+            b_sort: 0, b_refresh: 0, win: 0, b_rename: 0, b_delete: 0, b_back: 0, b_fwd: 0, b_up: 0, b_new: 0, path: 0, list: 0, status: 0,
         }
     }
 
@@ -59,8 +79,19 @@ impl Files {
 
     /// Read the directory and refill the list.
     fn refresh(&mut self, cx: &mut Ctx) {
-        let mut v = cx.platform().list_dir(&self.dir).unwrap_or_default();
-        v.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        let reading = cx.platform().list_dir(&self.dir);
+        let readable = reading.is_some();
+        let mut v = reading.unwrap_or_default();
+        v.sort_by(|a, b| {
+            b.is_dir.cmp(&a.is_dir)
+                .then_with(|| match self.sort {
+                    Sort::Kind if !a.is_dir => kind_of(&a.name).cmp(kind_of(&b.name)),
+                    Sort::Size if !a.is_dir => a.size.cmp(&b.size),
+                    _ => core::cmp::Ordering::Equal,
+                })
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         let accent = cx.theme().color.accent_text;
         let rows: Vec<ListItem> = v.iter().map(|e| {
             let size = if e.is_dir { String::from("—") } else { fmt_size(e.size) };
@@ -83,7 +114,14 @@ impl Files {
             ui.set_selected(list, if n == 0 { None } else { Some(sel) });
             ui.set_focus(Some(list));
             ui.set_text(path, &dir);
-            ui.set_text(status, &alloc::format!("{} item{}", n, if n == 1 { "" } else { "s" }));
+            let summary = if readable {
+                alloc::format!("{} item{}", n, if n == 1 { "" } else { "s" })
+            } else {
+                String::from("Cannot read this folder")
+            };
+            ui.set_text(status, &summary);
+            ui.set_text(self.b_sort, self.sort.label());
+            ui.set_enabled(self.b_new, readable);
             ui.set_enabled(b_back, can_back);
             ui.set_enabled(b_fwd, can_fwd);
             ui.set_enabled(b_up, !at_root);
@@ -125,6 +163,11 @@ impl Files {
             self.back.push(core::mem::replace(&mut self.dir, p));
             self.refresh(cx);
         }
+    }
+
+    fn cycle_sort(&mut self, cx: &mut Ctx) {
+        self.sort = self.sort.next();
+        self.refresh(cx);
     }
 
     fn focus_path(&self, cx: &mut Ctx, win: WinId) {
@@ -225,10 +268,14 @@ impl Application for Files {
         ], true, Vec::new(), 28);
         ui.separator(root);
         let foot = ui.row(root);
-        ui.size(foot, Length::Fill(1), Length::Px(30));
-        ui.padding(foot, Insets::xy(14, 6));
+        ui.size(foot, Length::Fill(1), Length::Px(38));
+        ui.padding(foot, Insets::xy(14, 4));
+        ui.gap(foot, 8);
         ui.align(foot, Align::Start, Align::Center);
         self.status = ui.label(foot, "", TextRole::Caption);
+        ui.width(self.status, Length::Fill(1));
+        self.b_sort = ui.button(foot, self.sort.label(), ButtonKind::Secondary);
+        self.b_refresh = ui.button(foot, "Refresh", ButtonKind::Secondary);
         ui.set_focus(Some(self.list));
         self.win = cx.open_window(WindowSpec::new("Files", 720, 480).min_size(420, 280), ui);
         self.refresh(cx);
@@ -246,6 +293,10 @@ impl Application for Files {
                 } else if n == self.b_up {
                     let p = self.parent();
                     if p != self.dir { self.go(cx, &p, true); }
+                } else if n == self.b_sort {
+                    self.cycle_sort(cx);
+                } else if n == self.b_refresh {
+                    self.refresh(cx);
                 } else if n == self.b_new {
                     let mut name = String::from("New folder");
                     let mut i = 1;
@@ -263,21 +314,27 @@ impl Application for Files {
                 if !p.is_empty() { self.go(cx, &p, true); }
                 if let Some(ui) = cx.ui(win) { ui.set_focus(Some(self.list)); }
             }
-            AppEvent::Key(Event::KeyDown { key, mods, .. }) => match key {
-                Key::Char(c) if *mods == Modifiers::CTRL && c.eq_ignore_ascii_case(&'l') => self.focus_path(cx, win),
-                Key::Escape if *mods == Modifiers::NONE => self.cancel_path(cx, win),
-                Key::Left if mods.alt && !mods.shift && !mods.ctrl && !mods.meta => self.back(cx),
-                Key::Right if mods.alt && !mods.shift && !mods.ctrl && !mods.meta => self.forward(cx),
-                Key::Backspace => { let p = self.parent(); if p != self.dir { self.go(cx, &p, true); } }
-                Key::Enter => {
-                    let sel = cx.ui(win).and_then(|u| u.selected(self.list));
-                    if let Some(i) = sel { self.open_selected(cx, i); }
+            AppEvent::Key(Event::KeyDown { key, mods, .. }) => {
+                let on_list = cx.ui(win).and_then(|u| u.focused()) == Some(self.list);
+                match key {
+                    Key::Char(c) if *mods == Modifiers::CTRL && c.eq_ignore_ascii_case(&'l') => self.focus_path(cx, win),
+                    Key::Escape if *mods == Modifiers::NONE => self.cancel_path(cx, win),
+                    Key::Left if mods.alt && !mods.shift && !mods.ctrl && !mods.meta => self.back(cx),
+                    Key::Right if mods.alt && !mods.shift && !mods.ctrl && !mods.meta => self.forward(cx),
+                    Key::Backspace => { let p = self.parent(); if p != self.dir { self.go(cx, &p, true); } }
+                    Key::Enter => {
+                        let sel = cx.ui(win).and_then(|u| u.selected(self.list));
+                        if let Some(i) = sel { self.open_selected(cx, i); }
+                    }
+                    Key::Char(c) if on_list && mods.ctrl && mods.shift && !mods.alt && !mods.meta
+                        && c.eq_ignore_ascii_case(&'s') => self.cycle_sort(cx),
+                    Key::Char(c) if on_list && *mods == Modifiers::CTRL
+                        && c.eq_ignore_ascii_case(&'r') => self.refresh(cx),
+                    Key::F(5) if on_list && *mods == Modifiers::NONE => self.refresh(cx),
+                    Key::F(2) => self.rename(cx),
+                    Key::Delete => self.delete(cx),
+                    _ => {}
                 }
-                Key::Char('r') if mods.ctrl => self.refresh(cx),
-                Key::F(5) => self.refresh(cx),
-                Key::F(2) => self.rename(cx),
-                Key::Delete => self.delete(cx),
-                _ => {}
             },
             AppEvent::Dialog(id, res) => {
                 let Some((_, what)) = self.pending.take_if(|p| p.0 == *id) else { return };

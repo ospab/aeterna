@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
-/* Offline fixture worker. Does not install browser or OS host bindings. */
+/* Single-script Surf worker. Does not install browser or OS host bindings. */
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include "quickjs.h"
@@ -20,8 +21,11 @@ static int stopped(JSRuntime *rt, void *arg)
         (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int module = argc == 2 && strcmp(argv[1], "--module") == 0;
+    if (argc != 1 && !module) return 3;
+
     char *source = malloc(INPUT_MAX + 1u);
     if (!source) return 1;
     size_t n = 0;
@@ -42,12 +46,26 @@ int main(void)
     if (!rt) { free(source); return 1; }
     JS_SetMemoryLimit(rt, 8u * 1024u * 1024u);
     JS_SetMaxStackSize(rt, 128u * 1024u);
+    JS_SetCanBlock(rt, 0);
     JS_SetInterruptHandler(rt, stopped, &deadline);
 
     JSContext *ctx = JS_NewContext(rt);
     int status = 1;
     if (ctx) {
-        JSValue result = JS_Eval(ctx, source, n, "surf-fixture.js", JS_EVAL_TYPE_GLOBAL);
+        JSValue result = JS_Eval(ctx, source, n, "surf-fixture.js",
+                                 module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL);
+        if (module && !JS_IsException(result)) {
+            int complete = JS_PromiseState(ctx, result) == JS_PROMISE_FULFILLED;
+            JS_FreeValue(ctx, result);
+            // No host loader and no pending job pump. Async modules are not supported.
+            if (complete) {
+                JSValue global = JS_GetGlobalObject(ctx);
+                result = JS_GetPropertyStr(ctx, global, "__surfResult");
+                JS_FreeValue(ctx, global);
+            } else {
+                result = JS_ThrowTypeError(ctx, "module did not complete synchronously");
+            }
+        }
         if (JS_IsException(result)) {
             JSValue exception = JS_GetException(ctx);
             JS_FreeValue(ctx, exception);

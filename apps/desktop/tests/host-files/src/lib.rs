@@ -19,11 +19,24 @@ mod shell {
     }
 }
 
-struct DirectoryFixture;
+use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+
+struct DirectoryFixture(Arc<AtomicU8>);
+
+fn item(name: &str, size: u64) -> DirItem {
+    DirItem { name: name.into(), is_dir: false, size }
+}
 impl Platform for DirectoryFixture {
     fn list_dir(&mut self, path: &str) -> Option<Vec<DirItem>> {
         match path {
-            "/work" => Some(vec![DirItem { name: "sub".into(), is_dir: true, size: 0 }]),
+            "/work" => {
+                let state = self.0.load(Ordering::Relaxed);
+                if state == 2 { return None; }
+                let mut rows = vec![item("z.png", 5), item("a.txt", 30), item("c.rs", 10),
+                    DirItem { name: "sub".into(), is_dir: true, size: 0 }];
+                if state == 1 { rows.push(item("new.zip", 1)); }
+                Some(rows)
+            },
             "/work/sub" => Some(Vec::new()),
             _ => None,
         }
@@ -38,7 +51,8 @@ fn key(host: &mut AppHost, cx: &mut Cx, id: WinId, key: Key, mods: Modifiers, te
 
 #[test]
 fn files_address_editing_and_history_work_through_window_input() {
-    set_platform(Box::new(DirectoryFixture));
+    let state = Arc::new(AtomicU8::new(0));
+    set_platform(Box::new(DirectoryFixture(state.clone())));
     let mut host = AppHost::new(Box::new(files::Files::new("/work")), None);
     let mut text = default_text_engine();
     let mut out = VecDeque::new();
@@ -81,4 +95,32 @@ fn files_address_editing_and_history_work_through_window_input() {
     key(&mut host, &mut cx, id, Key::Left, alt, None);
     assert_eq!(host.window_mut(id).unwrap().ui.focused(), Some(path));
     assert_eq!(host.window_mut(id).unwrap().ui.text(path), "/work/sub", "editing arrows do not navigate");
+
+    key(&mut host, &mut cx, id, Key::Escape, Modifiers::NONE, None);
+    key(&mut host, &mut cx, id, Key::Left, alt, None);
+    let selected = |host: &mut AppHost| host.window_mut(id).unwrap().ui.selected(list);
+    key(&mut host, &mut cx, id, Key::Home, Modifiers::NONE, None);
+    key(&mut host, &mut cx, id, Key::Down, Modifiers::NONE, None);
+    assert_eq!(selected(&mut host), Some(1), "select a.txt in name order");
+    let sort = Modifiers { shift: true, ..Modifiers::CTRL };
+    key(&mut host, &mut cx, id, Key::Char('S'), sort, None);
+    assert_eq!(selected(&mut host), Some(3), "selected a.txt moves after Image and Source");
+    key(&mut host, &mut cx, id, Key::Char('S'), sort, None);
+    assert_eq!(selected(&mut host), Some(3), "selected a.txt moves to last by size");
+    state.store(1, Ordering::Relaxed);
+    key(&mut host, &mut cx, id, Key::F(5), Modifiers::NONE, None);
+    assert_eq!(selected(&mut host), Some(4), "new file inserted ahead of selection");
+    key(&mut host, &mut cx, id, Key::Char('l'), Modifiers::CTRL, None);
+    key(&mut host, &mut cx, id, Key::Char('x'), Modifiers::NONE, Some('x'));
+    key(&mut host, &mut cx, id, Key::F(5), Modifiers::NONE, None);
+    assert_eq!(host.window_mut(id).unwrap().ui.text(path), "x", "refresh does not discard an address draft");
+    key(&mut host, &mut cx, id, Key::Escape, Modifiers::NONE, None);
+    state.store(2, Ordering::Relaxed);
+    key(&mut host, &mut cx, id, Key::F(5), Modifiers::NONE, None);
+    assert_eq!(selected(&mut host), None, "refresh failure clears stale entries/selection");
+    state.store(0, Ordering::Relaxed);
+    key(&mut host, &mut cx, id, Key::Char('R'), Modifiers::CTRL, None);
+    key(&mut host, &mut cx, id, Key::End, Modifiers::NONE, None);
+    assert_eq!(selected(&mut host), Some(3), "retry restores the real directory list");
+
 }

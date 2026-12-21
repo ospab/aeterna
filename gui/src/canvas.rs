@@ -107,7 +107,12 @@ impl<'a> Canvas<'a> {
 
     /// Crisp rectangle outline, `width` px inside `r`.
     pub fn stroke_rect(&mut self, r: Rect, width: i32, color: Color) {
+        if r.is_empty() { return; }
         let w = width.max(1);
+        let side = r.w.min(r.h);
+        // If no interior remains, shade the whole shape once. Painting
+        // overlapping edge bands would overblend translucent borders.
+        if w >= side - w { return self.fill_rect(r, color); }
         self.fill_rect(Rect::new(r.x, r.y, r.w, w), color);
         self.fill_rect(Rect::new(r.x, r.bottom() - w, r.w, w), color);
         self.fill_rect(Rect::new(r.x, r.y + w, w, r.h - 2 * w), color);
@@ -397,6 +402,35 @@ fn lerp_px(a: u32, b: u32, t: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::surface::Surface;
+
+    #[test]
+    fn rectangular_stroke_obeys_bounds_and_blends_each_pixel_once() {
+        let color = Color::WHITE.fade(128);
+        for size in [(6, 1), (1, 6), (2, 3), (6, 5), (0, 4), (4, 0)] {
+            let r = Rect::new(1, 2, size.0, size.1);
+            let clip = Rect::new(0, 1, 5, 6);
+            for width in [1, 2, 3, 6, i32::MAX] {
+                for round in [false, true] {
+                    let mut s = Surface::new(8, 8);
+                    let mut c = Canvas::new(s.view_mut());
+                    c.set_clip(clip);
+                    c.translate(-1, 0);
+                    if round { c.stroke_round_rect(r, 0, width, color); }
+                    else { c.stroke_rect(r, width, color); }
+                    let device = r.offset(-1, 0);
+                    for y in 0..8 {
+                        for x in 0..8 {
+                            let in_stroke = device.contains(x, y) && clip.contains(x, y)
+                                && (x - device.x < width || device.right() - 1 - x < width
+                                    || y - device.y < width || device.bottom() - 1 - y < width);
+                            assert_eq!(s.pixel(x, y), if in_stroke { color.premul() } else { 0 },
+                                "{r:?} width={width}, pixel ({x},{y}), round={round}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn hairline_is_crisp() {

@@ -53,6 +53,9 @@ Use **Ctrl+L** to select the current path, type a folder and press **Enter**.
 **Esc** cancels an unsubmitted path and returns to the file list. From the list,
 **Alt+Left** and **Alt+Right** go back and forward through visited folders.
 The arrow keys still move the caret while editing an address.
+In the file list, **F5** or **Ctrl+R** rereads the folder; **Ctrl+Shift+S**
+cycles Name, Kind, and Size, keeping folders first and preserving the selected
+entry when it still exists. The footer has the same Sort and Refresh controls.
 
 ## Style
 
