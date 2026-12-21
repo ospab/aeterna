@@ -21,6 +21,7 @@ pub mod charset;
 pub mod css;
 pub mod dom_edit;
 pub mod html;
+pub mod module_discovery;
 pub mod i18n;
 pub mod inflate;
 pub mod png;

@@ -201,11 +201,16 @@ fn is_rawtext(tag: &str) -> bool { matches!(tag, "script" | "style") }
 /// Escapable raw text: content is text with entities.
 fn is_rcdata(tag: &str) -> bool { matches!(tag, "textarea" | "title") }
 
-fn find_ci(hay: &str, needle: &str, from: usize) -> Option<usize> {
-    let h = hay.as_bytes();
-    let n = needle.as_bytes();
-    if h.len() < n.len() { return None; }
-    (from..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+fn raw_text_end(src: &str, tag: &str, from: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let needle = tag.as_bytes();
+    let last = bytes.len().checked_sub(2 + needle.len())?;
+    let start = (from..=last).find(|&i| {
+        let end = i + 2 + needle.len();
+        bytes[i..].starts_with(b"</") && bytes[i + 2..end].eq_ignore_ascii_case(needle)
+            && bytes.get(end).is_some_and(|&after| matches!(after, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+    })?;
+    bytes[start + 2 + needle.len()..].contains(&b'>').then_some(start)
 }
 
 pub fn tokenize(src: &str) -> Vec<Token> {
@@ -305,13 +310,13 @@ pub fn tokenize(src: &str) -> Vec<Token> {
             if !name.is_empty() && !attrs.iter().any(|(k, _)| *k == name) { attrs.push((name, value)); }
         }
         if !closed { i = b.len(); text_start = i; break; } // unterminated tag at EOF: dropped
-        let raw = !self_closing && (is_rawtext(&tag) || is_rcdata(&tag));
+        // These non-void HTML tags do not close themselves with a trailing slash.
+        let raw = is_rawtext(&tag) || is_rcdata(&tag);
         toks.push(Token::Start { tag: tag.clone(), attrs, self_closing });
         i = j;
         text_start = i;
         if raw {
-            let close = alloc::format!("</{}", tag);
-            let end = find_ci(src, &close, i).unwrap_or(b.len());
+            let end = raw_text_end(src, &tag, i).unwrap_or(b.len());
             let body = &src[i..end];
             if !body.is_empty() {
                 let t = if is_rcdata(&tag) { decode_entities(body) } else { String::from(body) };
