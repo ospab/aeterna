@@ -180,6 +180,8 @@ pub enum FieldKind {
 
 #[derive(Clone, Debug)]
 pub struct Field {
+    /// DOM provenance used only by the generation-bound ScriptLayout click route.
+    pub(crate) source_node: NodeId,
     pub kind: FieldKind,
     pub name: String,
     pub value: String,
@@ -780,7 +782,7 @@ impl<'a> Ctx<'a> {
         let rows = if tag == "textarea" { attr_n("rows").unwrap_or(2).min(12) } else { 1 };
         let placeholder = String::from(el.attr("placeholder").unwrap_or(""));
         let form = self.cur_form;
-        let mk = |kind: FieldKind, value: String, checked: bool| Field { kind, name: name.clone(), value, checked, options: Vec::new(), selected: 0, form, chars, placeholder: placeholder.clone(), rows };
+        let mk = |kind: FieldKind, value: String, checked: bool| Field { source_node: id, kind, name: name.clone(), value, checked, options: Vec::new(), selected: 0, form, chars, placeholder: placeholder.clone(), rows };
         let spec = spec_of(s);
         let idx = self.fields.len() as u32;
         // CSS width of the field (pixel layouts only).

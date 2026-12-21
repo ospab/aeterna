@@ -2,7 +2,10 @@
 //! Browser-owned presentation mutation controller. Does not execute scripts or fetch resources.
 
 use crate::dom_edit::{element_by_id, set_text_content};
+use crate::css::Stylesheet;
 use crate::html::{Dom, NodeId, MAX_DEPTH};
+use crate::layout::{self, Cfg, FieldKind, FragKind, ImgInfo, Measure, Page};
+use crate::url::Url;
 
 const MAX_ID_BYTES: usize = 256;
 const MAX_TEXT_BYTES: usize = 4 * 1024;
@@ -50,6 +53,17 @@ pub enum MutationError {
     NoSuchElement,
     BudgetExhausted,
     DepthExceeded,
+}
+
+/// Page and DOM provenance minted together by one controller. The layout is a
+/// snapshot; caller routing still binds it to its original trusted tab.
+pub struct ScriptLayout {
+    navigation: Navigation,
+    page: Page,
+}
+
+impl ScriptLayout {
+    pub fn page(&self) -> &Page { &self.page }
 }
 
 pub struct ScriptDocument {
@@ -121,9 +135,30 @@ impl ScriptDocument {
         Ok(ScriptNode { navigation: parent.navigation, node })
     }
 
+    /// Lay out the exact controlled document together with its navigation
+    /// provenance. Ordinary browser layouts do not create this click capability.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_for_script(
+        &self, sheet: &Stylesheet, cfg: &Cfg, measure: &mut dyn Measure, base: &Url,
+        width: i32, visited: &dyn Fn(&str) -> bool, images: &[ImgInfo],
+    ) -> ScriptLayout {
+        let page = layout::layout_ex(&self.document, sheet, cfg, measure, base, width, visited, images);
+        ScriptLayout { navigation: self.navigation, page }
+    }
+
+    /// Convert a trusted hit-test result on this exact snapshot into a live DOM
+    /// target. Callers must never accept a hit-test result from a script message.
+    pub fn click_rendered(&self, snapshot: &ScriptLayout, hit: FragKind) -> Result<ScriptNode, MutationError> {
+        self.check_navigation(snapshot.navigation)?;
+        let FragKind::Button(field_index) = hit else { return Err(MutationError::NoSuchElement); };
+        let field = snapshot.page.fields.get(field_index as usize).ok_or(MutationError::NoSuchElement)?;
+        if field.kind != FieldKind::Hidden { return Err(MutationError::NoSuchElement); }
+        self.click_target(snapshot.navigation, field.source_node)
+    }
+
     /// Accept a native rendered click only on a connected button created by this
     /// controller in the same document. Does not itself dispatch a JS listener.
-    pub fn click_target(&self, navigation: Navigation, index: NodeId) -> Result<ScriptNode, MutationError> {
+    fn click_target(&self, navigation: Navigation, index: NodeId) -> Result<ScriptNode, MutationError> {
         self.check_navigation(navigation)?;
         let element = self.document.nodes.get(index).and_then(|_| self.document.element(index));
         if index < self.managed_start || !element.is_some_and(|e| e.tag == "button" && e.attr("type") == Some("button")) {
@@ -264,18 +299,20 @@ mod tests {
         assert_eq!(text(&doc), "initial");
     }
 
+    struct PixelMeasure;
+    impl Measure for PixelMeasure {
+        fn width(&mut self, txt: &str, _: crate::layout::FontSpec) -> i32 { txt.chars().count() as i32 * 8 }
+        fn line_height(&mut self, _: crate::layout::FontSpec) -> i32 { 16 }
+        fn field_width(&mut self, chars: usize) -> i32 { chars as i32 * 8 }
+    }
+
+    fn render(doc: &ScriptDocument) -> ScriptLayout {
+        doc.layout_for_script(&Stylesheet::new(), &Cfg::pixels(), &mut PixelMeasure,
+                              &Url::parse("https://example.test/").unwrap(), 640, &|_| false, &[])
+    }
+
     #[test]
     fn presentation_nodes_layout_as_literal_text_and_non_submitting_button() {
-        use crate::css::Stylesheet;
-        use crate::layout::{layout, Cfg, FieldKind, FontSpec, FragKind, Measure};
-        use crate::url::Url;
-
-        struct PixelMeasure;
-        impl Measure for PixelMeasure {
-            fn width(&mut self, txt: &str, _: FontSpec) -> i32 { txt.chars().count() as i32 * 8 }
-            fn line_height(&mut self, _: FontSpec) -> i32 { 16 }
-            fn field_width(&mut self, chars: usize) -> i32 { chars as i32 * 8 }
-        }
         let mut doc = ScriptDocument::new(parse("<form action=/submit><div id=root></div><button id=original>Classic</button></form>"),
                                           Budget::DEFAULT);
         let nav = doc.navigation();
@@ -287,8 +324,8 @@ mod tests {
         let button = doc.append_element(block, "button").unwrap();
         doc.append_text(button, "Clicks: 0").unwrap();
 
-        let view = layout(doc.document(), &Stylesheet::new(), &Cfg::pixels(), &mut PixelMeasure,
-                          &Url::parse("https://example.test/").unwrap(), 640, &|_| false);
+        let snapshot = render(&doc);
+        let view = snapshot.page();
         let frags: alloc::vec::Vec<_> = view.lines.iter().flat_map(|line| &line.frags).collect();
         let output = frags.iter().map(|f| f.text.as_str()).collect::<alloc::vec::Vec<_>>().join(" ");
         assert!(output.contains("<img src=outside> Vite"));
@@ -296,10 +333,11 @@ mod tests {
         let FragKind::Button(field) = click.kind else { panic!("button did not render"); };
         assert_eq!(view.fields[field as usize].kind, FieldKind::Hidden, "not a submit control");
         assert!(view.links.is_empty());
-        assert_eq!(doc.click_target(nav, button.render_index()), Ok(button));
-        assert_eq!(doc.click_target(nav, first.render_index()), Err(MutationError::NoSuchElement));
-        let original = element_by_id(doc.document(), "original").unwrap();
-        assert_eq!(doc.click_target(nav, original), Err(MutationError::NoSuchElement));
+        assert_eq!(doc.click_rendered(&snapshot, click.kind), Ok(button));
+        assert_eq!(doc.click_rendered(&snapshot, FragKind::Text), Err(MutationError::NoSuchElement));
+        assert_eq!(doc.click_rendered(&snapshot, FragKind::Button(u32::MAX)), Err(MutationError::NoSuchElement));
+        let classic = frags.iter().find(|f| f.text == "Classic").unwrap();
+        assert_eq!(doc.click_rendered(&snapshot, classic.kind), Err(MutationError::NoSuchElement));
     }
 
     #[test]
@@ -348,6 +386,40 @@ mod tests {
         assert_eq!(doc.append_text(click, "x"), Err(MutationError::InvalidInput));
         assert_eq!(doc.append_element(nested, "button"), Err(MutationError::InvalidInput));
         assert_eq!(doc.remaining(), Budget::DEFAULT);
+    }
+
+
+    #[test]
+    fn rendered_field_mapping_rejects_detach_and_reused_index_after_navigation() {
+        let markup = "<div id=root></div><input type=hidden><button type=button>Static</button>";
+        let mut doc = ScriptDocument::new(parse(markup), Budget::DEFAULT);
+        let old = doc.navigation();
+        let root = doc.element(old, "root").unwrap();
+        let button = doc.append_element(root, "button").unwrap();
+        doc.append_text(button, "Live").unwrap();
+
+        let snapshot = render(&doc);
+        let live_hit = snapshot.page().lines.iter().flat_map(|line| &line.frags)
+            .find(|frag| frag.text == "Live").unwrap().kind;
+        let static_hit = snapshot.page().lines.iter().flat_map(|line| &line.frags)
+            .find(|frag| frag.text == "Static").unwrap().kind;
+        assert_eq!(doc.click_rendered(&snapshot, live_hit), Ok(button));
+        assert_eq!(doc.click_rendered(&snapshot, static_hit), Err(MutationError::NoSuchElement));
+
+        doc.set_text(old, "root", "").unwrap();
+        assert_eq!(doc.click_rendered(&snapshot, live_hit), Err(MutationError::NoSuchElement));
+
+        let new = doc.replace_document(parse(markup)).unwrap();
+        let root = doc.element(new, "root").unwrap();
+        let new_button = doc.append_element(root, "button").unwrap();
+        doc.append_text(new_button, "Next").unwrap();
+        assert_eq!(button.render_index(), new_button.render_index(), "arena index is reused");
+        assert_eq!(doc.click_rendered(&snapshot, live_hit), Err(MutationError::StaleNavigation));
+        let next = render(&doc);
+        let next_hit = next.page().lines.iter().flat_map(|line| &line.frags)
+            .find(|frag| frag.text == "Next").unwrap().kind;
+        assert_eq!(next_hit, live_hit, "layout field index is also reused");
+        assert_eq!(doc.click_rendered(&next, next_hit), Ok(new_button));
     }
 
 }
