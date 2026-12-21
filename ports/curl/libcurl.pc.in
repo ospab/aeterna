@@ -1,0 +1,10 @@
+prefix=/usr
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: libcurl
+Description: AETERNA native static libcurl
+Version: @VERSION@
+Requires.private: openssl
+Libs: -L${libdir} -lcurl
+Cflags: -I${includedir} -DCURL_STATICLIB

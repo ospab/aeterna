@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Native static curl. The shared CA package provides the configured CA file.
+# Native static curl and libcurl SDK. The shared CA package supplies trust.
 VERSION=8.24.0
-REV=1
-DESCRIPTION="curl command-line transfer tool"
+REV=2
+DESCRIPTION="curl command-line transfer tool and static development SDK"
 LICENSE=curl
 HOMEPAGE=https://curl.se/
 URL=https://curl.se/download/curl-8.24.0.tar.xz
@@ -31,7 +31,15 @@ build() {
         --with-openssl="$ssl" --with-ca-bundle="$ca"
     oos_make
     put -x src/curl /usr/bin/curl
+    # Use upstream's public-header install list, not internal/generated headers.
+    oos_make -C include/curl DESTDIR="$DEST" install-data
+    put lib/.libs/libcurl.a /usr/lib/libcurl.a
+    # configure was pointed at our private OpenSSL stage. Keep those build
+    # paths out of the SDK metadata; consumers supply both native packages.
+    put "$PORT/libcurl.pc.in" /usr/lib/pkgconfig/libcurl.pc
+    sed -i "s/@VERSION@/$VERSION/g" "$DEST/usr/lib/pkgconfig/libcurl.pc"
     put COPYING /usr/share/licenses/curl/COPYING
     put "$license" /usr/share/licenses/curl/OpenSSL-LICENSE.txt
     put "$musl_notice" /usr/share/licenses/curl/musl-COPYRIGHT
+    put "$PORT/PORT-NOTES.md" /usr/share/doc/curl/PORT-NOTES.md
 }
