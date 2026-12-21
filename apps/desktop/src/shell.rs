@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 ospab
-//! What the prompt can open: one table of applications and the search over it, the programs in
-//! /usr/bin, the settings pages, the files and the session actions.
+//! What the prompt can open: one table of applications and the search over it, installed
+//! programs, the settings pages, the files and the session actions.
 //!
 //! Every entry on the screen carries its [`Target`]. There is no second list to keep in step.
 //! No system calls here: the module runs on the host too (gui/examples/mockups.rs).
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -44,8 +45,8 @@ pub const APPS: &[AppRow] = &[
     AppRow { app: App::Files, id: "org.ospab.files", name: "Files", icon: Icon::Folder, key: 'f', program: "", words: "folder disk explorer" },
     AppRow { app: App::Editor, id: "org.ospab.editor", name: "Text Editor", icon: Icon::FileCode, key: 'e', program: "", words: "write note document" },
     AppRow { app: App::Surf, id: "org.ospab.surf", name: "Surf", icon: Icon::Network, key: 'w', program: "/usr/bin/surf", words: "web browser internet" },
-    AppRow { app: App::Store, id: "org.ospab.tomato-store", name: "Packages", icon: Icon::Store, key: 'p', program: "/usr/bin/tomato-gui", words: "tomato store install software" },
-    AppRow { app: App::Sysmon, id: "org.ospab.sysmon", name: "System Monitor", icon: Icon::Activity, key: 'm', program: "/usr/bin/sysmon", words: "cpu memory process task" },
+    AppRow { app: App::Store, id: "org.ospab.tomato-store", name: "Packages", icon: Icon::Store, key: 'p', program: "/usr/bin/tomato-gui", words: "tomato tomato-gui store install software" },
+    AppRow { app: App::Sysmon, id: "org.ospab.sysmon", name: "System Monitor", icon: Icon::Activity, key: 'm', program: "/usr/bin/sysmon", words: "sysmon cpu memory process task" },
     AppRow { app: App::Settings, id: "org.ospab.settings", name: "Settings", icon: Icon::Settings, key: 's', program: "", words: "preferences options" },
 ];
 
@@ -60,6 +61,7 @@ pub fn is_program(path: &str) -> bool { path.rsplit_once('/').is_some_and(|(dir,
 const FULL_SCREEN: &[&str] = &["drift", "beeb", "gfxtest"];
 /// Not useful from the prompt: the desktop itself and a test of the toolkit.
 const HIDDEN: &[&str] = &["desktop", "hello-gui"];
+const MAX_PROGRAM_RESULTS: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -152,17 +154,8 @@ impl Shell {
         all.push(("Log out".into(), String::new(),Icon::ChevronLeft, Target::Do(Act::LogOut), "exit quit leave"));
         all.push(("Restart".into(), String::new(), Icon::Power, Target::Do(Act::Restart), "reboot"));
         all.push(("Power off".into(), String::new(), Icon::Power, Target::Do(Act::PowerOff), "shutdown halt turn"));
-        let mut programs: Vec<String> = fs.list_dir("/usr/bin").unwrap_or_default().into_iter()
-            .filter(|e| !e.is_dir && !HIDDEN.contains(&e.name.as_str()) && !APPS.iter().any(|a| a.program.rsplit('/').next() == Some(&e.name)))
-            .map(|e| e.name).collect();
-        programs.sort();
-        for p in programs {
-            let target = program(&format!("/usr/bin/{}", p));
-            let hint = if matches!(target, Target::FullScreen(_)) { "Full screen" } else { "In a terminal" };
-            all.push((p, hint.into(), Icon::File, target, ""));
-        }
-
         let want = t.to_lowercase();
+        all.extend(installed_programs(&want, fs).into_iter().map(|(label, hint, icon, target)| (label, hint, icon, target, "")));
         let mut found: Vec<(usize, _)> = all.into_iter().filter_map(|e| rank(&e.0, e.4, &want).map(|r| (r, e))).collect();
         found.sort_by_key(|f| f.0); // stable: the order of the table within a rank
         let mut list: Vec<_> = found.into_iter().map(|(_, (a, b, c, d, _))| (a, b, c, d)).collect();
@@ -171,6 +164,55 @@ impl Shell {
         }
         self.show(list)
     }
+}
+
+/// Bare command names can become a terminal line without quoting. Other file
+/// names do not belong in automatic command discovery.
+fn command_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= 255
+        && bytes.next().is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && bytes.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'+'))
+}
+
+fn installed_programs(want: &str, fs: &mut dyn Platform) -> Vec<(String, String, Icon, Target)> {
+    // Keep the unfiltered launcher an app menu. Search system commands on
+    // demand; leave whole command lines to the explicit Run row.
+    let dirs = if want.is_empty() {
+        &PROGRAM_DIRS[..1]
+    } else if command_name(want) {
+        PROGRAM_DIRS
+    } else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut found = Vec::new();
+    for &dir in dirs {
+        let Some(items) = fs.list_dir(dir) else { continue };
+        for e in items {
+            let name = e.name.as_str();
+            if e.is_dir || e.size == 0 || !command_name(name) || HIDDEN.contains(&name)
+                || APPS.iter().any(|a| a.program.rsplit('/').next() == Some(name)) {
+                continue;
+            }
+            let Some(r) = rank(name, "", want) else { continue };
+            if seen.insert(e.name.clone()) {
+                found.push((r, e.name, dir));
+            }
+        }
+    }
+    found.sort_unstable(); // rank, then name; the first real path wins a duplicate
+    found.into_iter().take(MAX_PROGRAM_RESULTS).map(|(_, name, dir)| {
+        let target = program(&format!("{dir}/{name}"));
+        let hint = if matches!(target, Target::FullScreen(_)) {
+            "Full screen".into()
+        } else if want.is_empty() {
+            "In a terminal".into()
+        } else {
+            format!("Terminal · {dir}")
+        };
+        (name, hint, Icon::File, target)
+    }).collect()
 }
 
 /// How well an entry fits, 0 = best.
@@ -248,4 +290,100 @@ pub fn self_check(fs: &mut dyn Platform) {
     assert_eq!(keys.len(), APPS.len());
     assert!(!keys.contains(&'q'), "Æ+Q closes windows");
     assert!(!keys.contains(&'l'), "Æ+L locks");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oos_ui::app::DirItem;
+
+    #[derive(Default)]
+    struct Fixture {
+        usr: Vec<DirItem>,
+        bin: Vec<DirItem>,
+        system: Vec<DirItem>,
+        reads: Vec<String>,
+    }
+
+    fn file(name: &str) -> DirItem { DirItem { name: name.into(), is_dir: false, size: 96 } }
+
+    impl Platform for Fixture {
+        fn list_dir(&mut self, path: &str) -> Option<Vec<DirItem>> {
+            self.reads.push(path.into());
+            match path {
+                "/usr/bin" => Some(self.usr.clone()),
+                "/bin" => Some(self.bin.clone()),
+                "/usr/lib/sh/bin" => Some(self.system.clone()),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn finds_system_tool_without_showing_it_in_the_unfiltered_menu() {
+        let mut fs = Fixture { system: alloc::vec![file("ip")], ..Fixture::default() };
+        let mut shell = Shell::new();
+        assert!(!shell.query("", &mut fs).iter().any(|e| e.label == "ip"));
+        assert_eq!(fs.reads, ["/usr/bin"]);
+        let hits = shell.query("IP", &mut fs);
+        assert_eq!(hits[0].label, "ip");
+        assert_eq!(hits[0].hint, "Terminal · /usr/lib/sh/bin");
+        assert_eq!(shell.target(hits[0].id), Some(Target::Terminal("/usr/lib/sh/bin/ip".into())));
+        fs.system.clear();
+        assert!(!shell.query("ip", &mut fs).iter().any(|e| e.label == "ip"));
+    }
+
+    #[test]
+    fn keeps_one_entry_in_lookup_order_and_prefers_builtin_window() {
+        let mut fs = Fixture {
+            usr: alloc::vec![file("tally"), file("tomato-gui")],
+            bin: alloc::vec![file("tally")],
+            system: alloc::vec![file("tally")],
+            ..Fixture::default()
+        };
+        let mut shell = Shell::new();
+        let hits = shell.query("tally", &mut fs);
+        assert_eq!(hits.iter().filter(|e| e.label == "tally").count(), 1);
+        assert_eq!(shell.target(hits[0].id), Some(Target::Terminal("/usr/bin/tally".into())));
+        let hits = shell.query("tomato-gui", &mut fs);
+        assert_eq!(hits[0].label, "Packages");
+        assert_eq!(shell.target(hits[0].id), Some(Target::App(App::Store, None)));
+        assert!(!hits.iter().any(|e| e.label == "tomato-gui"));
+    }
+
+    #[test]
+    fn skips_noncommands_and_keeps_run_for_explicit_arguments() {
+        let mut fs = Fixture {
+            usr: alloc::vec![
+                DirItem { name: "dir".into(), is_dir: true, size: 96 },
+                DirItem { name: "empty".into(), is_dir: false, size: 0 },
+                file("name with spaces"), file(".hidden"), file("hello-gui"), file("drift"),
+            ],
+            ..Fixture::default()
+        };
+        let mut shell = Shell::new();
+        let menu = shell.query("", &mut fs);
+        for n in ["dir", "empty", "name with spaces", ".hidden", "hello-gui"] {
+            assert!(!menu.iter().any(|e| e.label == n));
+        }
+        let drift = menu.iter().find(|e| e.label == "drift").unwrap();
+        assert_eq!(shell.target(drift.id), Some(Target::FullScreen("/usr/bin/drift".into())));
+        fs.reads.clear();
+        let hits = shell.query("ls -l /", &mut fs);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(shell.target(hits[0].id), Some(Target::Terminal("ls -l /".into())));
+        assert!(fs.reads.is_empty());
+    }
+
+    #[test]
+    fn caps_results_after_ranking_and_preserves_the_run_row() {
+        let mut usr: Vec<_> = (0..100).map(|i| file(&format!("tally-{i:03}"))).collect();
+        usr.push(file("tally"));
+        let mut fs = Fixture { usr, ..Fixture::default() };
+        let mut shell = Shell::new();
+        let hits = shell.query("tally", &mut fs);
+        assert_eq!(hits.len(), MAX_PROGRAM_RESULTS + 1);
+        assert_eq!(shell.target(hits[0].id), Some(Target::Terminal("/usr/bin/tally".into())));
+        assert_eq!(shell.target(hits.last().unwrap().id), Some(Target::Terminal("tally".into())));
+    }
 }
