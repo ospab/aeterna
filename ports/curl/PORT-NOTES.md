@@ -38,3 +38,15 @@ Consequently the native port needs working-directory inheritance as well as
 pipe actions and wait status; launching the remote helper alone does not
 exercise pack processing. The current libc's per-process working directory
 starts at `/`, and its spawn file actions do not yet implement chdir.
+
+A small real consumer checks that the staged headers match the linked
+library, TLS support uses OpenSSL, and the easy interface can be initialized.
+With the combined staging root and pkg-config environment above:
+
+```sh
+bash scripts/oos-cc -Wall -Wextra -Werror ports/curl/tests/native-sdk-smoke.c \
+  $(pkg-config --static --cflags --libs libcurl) -o curl-sdk-smoke
+```
+
+This checks linkage; running `curl-sdk-smoke` in AETERNA tests initialization
+only. A real request with a verified certificate is still required.
