@@ -24,11 +24,12 @@ import time
 BODY = b"Verified Surf test body\n"
 GUI_BODY = b"Verified native HTTPS page"
 GZIP_BODY = b"Verified gzip HTTPS page"
+ANCHOR_BODY = b"Server redirect destination"
 TCP = ["good", "wrong", "unknown", "plain"]
 TYPE = {
     " ": "spc", "-": "minus", "/": "slash", ".": "dot",
     ":": "shift-semicolon", ";": "semicolon", "$": "shift-4",
-    "?": "shift-slash", "\n": "ret",
+    "?": "shift-slash", "#": "shift-3", "\n": "ret",
 }
 
 
@@ -66,6 +67,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             kind = "text/html"
         elif self.path == "/over-budget":
             data = b"x" * (1024 * 1024 + 1)
+        elif self.path == "/anchor-document":
+            spacer = b"<p>Page spacer for anchor navigation</p>" * 40
+            data = (b"<!doctype html><title>Anchor test</title><h1 id=client>Original destination</h1>"
+                    + spacer + b"<h1 id=server>" + ANCHOR_BODY + b"</h1>" + spacer)
+            kind = "text/html"
         elif self.path in ("/gzip-good", "/gzip-too-large"):
             raw = (b"<!doctype html><title>Compressed test</title><h1>" + GZIP_BODY + b"</h1>"
                    if self.path == "/gzip-good" else b"x" * (16 * 1024 * 1024 + 1))
@@ -96,7 +102,7 @@ def serve(pki, name):
     return s
 
 
-def boot(qemu, firmware, iso, scratch, nic, cases, graphical, gzip_regression):
+def boot(qemu, firmware, iso, scratch, nic, cases, graphical, gzip_regression, anchor_regression):
     serial = scratch / "fixture.serial"
     serial.unlink(missing_ok=True)
     args = [qemu, "-L", firmware, "-cpu", "max", "-m", "512", "-netdev", nic,
@@ -137,6 +143,11 @@ def boot(qemu, firmware, iso, scratch, nic, cases, graphical, gzip_regression):
                     return
             raise RuntimeError(f"GUI marker {expected!r} absent from {image}: {ocr[-1200:]}")
 
+        def navigate(url):
+            monitor("sendkey ctrl-l 40")
+            time.sleep(.30)  # let Ctrl go and the address field receive focus
+            type_keys(url)
+
         try:
             wait("prompt drawn")
             time.sleep(2)
@@ -157,21 +168,21 @@ def boot(qemu, firmware, iso, scratch, nic, cases, graphical, gzip_regression):
                 time.sleep(3)
                 monitor("sendkey meta_l-w")
                 time.sleep(1)
-                monitor("sendkey ctrl-l")
-                type_keys("https://10.0.2.100:8443/gui")
+                navigate("https://10.0.2.100:8443/gui")
                 verify_screen("trusted", GUI_BODY.decode())
-                monitor("sendkey ctrl-l")
-                type_keys("https://10.0.2.100:8444/gui")
+                navigate("https://10.0.2.100:8444/gui")
                 verify_screen("wrong", "certificate is not trusted")
                 print("PASS: Desktop Surf rendered the verified page and displayed certificate rejection.")
                 if gzip_regression:
-                    monitor("sendkey ctrl-l")
-                    type_keys("https://10.0.2.100:8443/gzip-good")
+                    navigate("https://10.0.2.100:8443/gzip-good")
                     verify_screen("gzip-good", GZIP_BODY.decode())
-                    monitor("sendkey ctrl-l")
-                    type_keys("https://10.0.2.100:8443/gzip-too-large")
+                    navigate("https://10.0.2.100:8443/gzip-too-large")
                     verify_screen("gzip-too-large", "exceeds the decompression limit")
                     print("PASS: GUI decoded ordinary compressed HTML and declined expansion beyond 16 MiB.")
+                if anchor_regression:
+                    navigate("https://10.0.2.100:8443/anchor-entry#client")
+                    verify_screen("redirect-anchor", ANCHOR_BODY.decode())
+                    print("PASS: GUI jumped to the anchor supplied by the verified final redirect.")
         finally:
             if q.poll() is None:
                 monitor("quit")
@@ -184,9 +195,10 @@ def main():
         parser.add_argument(key, type=Path)
     parser.add_argument("--desktop", type=Path, help="also drive and check the Desktop Surf UI (tesseract required)")
     parser.add_argument("--gzip-regression", action="store_true", help="check valid gzip and over-limit expansion in GUI")
+    parser.add_argument("--anchor-regression", action="store_true", help="check explicit redirect anchor in GUI")
     args = parser.parse_args()
-    if args.gzip_regression and not args.desktop:
-        parser.error("--gzip-regression requires --desktop")
+    if (args.gzip_regression or args.anchor_regression) and not args.desktop:
+        parser.error("GUI regressions require --desktop")
     scratch = args.scratch.resolve()
     scratch.mkdir(parents=True, exist_ok=True)
     pkg = scratch / "fixture-only-packages"
@@ -219,7 +231,7 @@ def main():
             good, wrong, unknown, plain = [context.enter_context(serve(pki, name)) for name in TCP]
             loc = lambda port, scheme="https": f"{scheme}://10.0.2.100:{port}"
             good.redirects.update({"/redirect": "/page", "/down": loc(8446, "http") + "/leak",
-                                   "/loop": "/loop"})
+                                   "/loop": "/loop", "/anchor-entry": "/anchor-document#server"})
             plain.redirects["/upgrade"] = loc(8443) + "/page"
             cases = [("plain", loc(8446, "http") + "/page", 0),
                      ("trusted", loc(8443) + "/redirect", 0),
@@ -235,7 +247,7 @@ def main():
                 nic += f",guestfwd=tcp:10.0.2.100:{port}-cmd:{sys.executable} {relay} {server.server_port}"
             try:
                 boot(os.environ["AETERNA_QEMU"], os.environ["AETERNA_QEMU_FIRMWARE"], iso, scratch, nic, cases,
-                     bool(args.desktop), args.gzip_regression)
+                     bool(args.desktop), args.gzip_regression, args.anchor_regression)
             finally:
                 for name, server in zip(TCP, (good, wrong, unknown, plain)):
                     print(f"{name} HTTP requests: {server.requests}", flush=True)
@@ -244,6 +256,8 @@ def main():
                 expected += ["/gui"]
             if args.gzip_regression:
                 expected += ["/gzip-good", "/gzip-too-large"]
+            if args.anchor_regression:
+                expected += ["/anchor-entry", "/anchor-document"]
             assert good.requests == expected
             assert not wrong.requests and not unknown.requests
             assert plain.requests == ["/page", "/upgrade"], plain.requests
