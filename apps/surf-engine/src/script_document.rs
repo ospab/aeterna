@@ -4,7 +4,7 @@
 use crate::dom_edit::{element_by_id, set_text_content};
 use alloc::vec::Vec;
 
-use crate::css::Stylesheet;
+use crate::css::{Selector, Stylesheet};
 use crate::html::{Dom, NodeId, MAX_DEPTH};
 use crate::layout::{self, Cfg, FieldKind, FragKind, ImgInfo, Measure, Page};
 use crate::url::Url;
@@ -14,6 +14,8 @@ const MAX_TEXT_BYTES: usize = 4 * 1024;
 pub const MAX_CLICK_LISTENERS: usize = 32;
 pub const MAX_MOUNT_CHILDREN: usize = 32;
 const MAX_MOVED_NODES: usize = 256;
+const MAX_QUERY_VISITS: usize = 4096;
+const MAX_CLASS_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Budget {
@@ -51,6 +53,46 @@ fn presentation_tag(tag: &str) -> bool {
         | "em" | "small" | "code" | "pre" | "ul" | "ol" | "li" | "button")
 }
 
+/// No fetchable, executable, form, HTML, or inline style attributes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PresentationAttribute {
+    Id,
+    ClassName,
+}
+
+fn name_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_'
+        || (!ch.is_ascii() && !ch.is_control() && !ch.is_whitespace())
+}
+
+fn plain_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else { return false; };
+    let start = if first == '-' {
+        chars.next().is_some_and(|c| c == '-' || name_start(c))
+    } else {
+        name_start(first)
+    };
+    start && chars.all(|ch| name_start(ch) || ch.is_ascii_digit() || ch == '-')
+}
+
+fn simple_selector(raw: &str) -> Option<Selector> {
+    if raw.is_empty() || raw.len() > MAX_ID_BYTES + 1 { return None; }
+    let mut selector = Selector::default();
+    if let Some(id) = raw.strip_prefix('#') {
+        if !plain_identifier(id) { return None; }
+        selector.id = Some(id.into());
+    } else if let Some(class) = raw.strip_prefix('.') {
+        if !plain_identifier(class) { return None; }
+        selector.classes.push(class.into());
+    } else {
+        let tag = raw.to_ascii_lowercase();
+        if !presentation_tag(&tag) { return None; }
+        selector.tag = Some(tag);
+    }
+    Some(selector)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MutationError {
     StaleNavigation,
@@ -77,7 +119,7 @@ struct RegisteredClick {
 /// snapshot; caller routing still binds it to its original trusted tab.
 pub struct ScriptLayout {
     navigation: Navigation,
-    mount_revision: u64,
+    layout_revision: u64,
     page: Page,
 }
 
@@ -87,7 +129,7 @@ impl ScriptLayout {
 
 pub struct ScriptDocument {
     document: Dom,
-    mount_revision: u64,
+    layout_revision: u64,
     managed_start: NodeId,
     navigation: Navigation,
     limit: Budget,
@@ -98,7 +140,7 @@ pub struct ScriptDocument {
 impl ScriptDocument {
     pub fn new(document: Dom, limit: Budget) -> Self {
         let managed_start = document.nodes.len();
-        Self { document, mount_revision: 0, managed_start, navigation: Navigation(0), limit, remaining: limit, clicks: Vec::new() }
+        Self { document, layout_revision: 0, managed_start, navigation: Navigation(0), limit, remaining: limit, clicks: Vec::new() }
     }
 
     pub fn document(&self) -> &Dom { &self.document }
@@ -113,7 +155,7 @@ impl ScriptDocument {
         self.managed_start = document.nodes.len();
         self.document = document;
         self.navigation = next;
-        self.mount_revision = 0;
+        self.layout_revision = 0;
         self.remaining = self.limit;
         self.clicks.clear();
         Some(next)
@@ -126,6 +168,90 @@ impl ScriptDocument {
         let node = element_by_id(&self.document, id).ok_or(MutationError::NoSuchElement)?;
         self.presentation_depth(node)?;
         Ok(ScriptNode { navigation, node })
+    }
+
+    /// Limited querySelector: a single unescaped #id, .class or presentation
+    /// tag. Return the first connected match in document order. Valid queries,
+    /// including misses/visit-limit failures, spend one operation.
+    pub fn query(&mut self, navigation: Navigation, raw: &str) -> Result<Option<ScriptNode>, MutationError> {
+        self.check_navigation(navigation)?;
+        let selector = simple_selector(raw).ok_or(MutationError::InvalidInput)?;
+        self.check_budget(0, 0)?;
+        self.charge(0, 0);
+
+        // A stack of child cursors is bounded by tree depth, not sibling count.
+        let mut frames = alloc::vec![(Dom::ROOT, 0)];
+        let mut visited = 0;
+        while let Some((parent, next)) = frames.last_mut() {
+            let Some(&node) = self.document.nodes[*parent].children.get(*next) else {
+                frames.pop();
+                continue;
+            };
+            *next += 1;
+            if visited == MAX_QUERY_VISITS { return Err(MutationError::BudgetExhausted); }
+            visited += 1;
+            if let Some(el) = self.document.element(node) {
+                if matches!(el.tag.as_str(), "head" | "template" | "noscript" | "script" | "style" | "iframe" | "svg" | "math") {
+                    continue;
+                }
+                if presentation_tag(&el.tag) && selector.matches(el) {
+                    return Ok(Some(ScriptNode { navigation, node }));
+                }
+            }
+            if !self.document.nodes[node].children.is_empty() {
+                if frames.len() > MAX_DEPTH { return Err(MutationError::DepthExceeded); }
+                frames.push((node, 0));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Set React-style id/className only on a live generated element. Writing an
+    /// empty string removes the attribute. An accepted change invalidates prior
+    /// hit-test frames because existing stylesheets can move or hide the node.
+    pub fn set_presentation_attribute(
+        &mut self, node: ScriptNode, attribute: PresentationAttribute, value: &str,
+    ) -> Result<(), MutationError> {
+        self.check_navigation(node.navigation)?;
+        if node.node < self.managed_start { return Err(MutationError::NoSuchElement); }
+        self.presentation_depth(node.node)?;
+        let name = match attribute {
+            PresentationAttribute::Id => {
+                if value.len() > MAX_ID_BYTES || (!value.is_empty() && !plain_identifier(value)) {
+                    return Err(MutationError::InvalidInput);
+                }
+                "id"
+            }
+            PresentationAttribute::ClassName => {
+                if value.len() > MAX_CLASS_BYTES || !value.split_ascii_whitespace().all(plain_identifier)
+                    || value.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\x0c' | '\r')) {
+                    return Err(MutationError::InvalidInput);
+                }
+                "class"
+            }
+        };
+        let attrs = match &mut self.document.nodes[node.node].kind {
+            crate::html::NodeKind::Element(el) => &mut el.attrs,
+            _ => return Err(MutationError::NoSuchElement),
+        };
+        let old = attrs.iter().position(|(key, _)| key == name);
+        if match old { Some(i) => attrs[i].1 == value, None => value.is_empty() } { return Ok(()); }
+
+        let bytes = if value.is_empty() { 0 } else { name.len() + value.len() };
+        self.check_budget(0, bytes)?;
+        let revision = self.layout_revision.checked_add(1).ok_or(MutationError::BudgetExhausted)?;
+        let crate::html::NodeKind::Element(el) = &mut self.document.nodes[node.node].kind else {
+            unreachable!("live presentation element checked above");
+        };
+        match (old, value.is_empty()) {
+            (Some(i), true) => { el.attrs.remove(i); }
+            (Some(i), false) => el.attrs[i].1 = value.into(),
+            (None, false) => el.attrs.push((name.into(), value.into())),
+            (None, true) => {}
+        }
+        self.layout_revision = revision;
+        self.charge(0, bytes);
+        Ok(())
     }
 
     /// The trusted fixture subset of createElement followed by appendChild:
@@ -202,7 +328,7 @@ impl ScriptDocument {
         self.check_parent(parent.node, touches_button)?;
         let bytes = requested.len() * core::mem::size_of::<NodeId>();
         self.check_budget(0, bytes)?;
-        let revision = self.mount_revision.checked_add(1).ok_or(MutationError::BudgetExhausted)?;
+        let revision = self.layout_revision.checked_add(1).ok_or(MutationError::BudgetExhausted)?;
 
         // Every input/path/limit was checked above; none of the moved nodes is
         // inside another input, so removing each from its old list is independent.
@@ -218,7 +344,7 @@ impl ScriptDocument {
         }
 
         self.prune_clicks();
-        self.mount_revision = revision;
+        self.layout_revision = revision;
         self.charge(0, bytes);
         Ok(())
     }
@@ -231,14 +357,14 @@ impl ScriptDocument {
         width: i32, visited: &dyn Fn(&str) -> bool, images: &[ImgInfo],
     ) -> ScriptLayout {
         let page = layout::layout_ex(&self.document, sheet, cfg, measure, base, width, visited, images);
-        ScriptLayout { navigation: self.navigation, mount_revision: self.mount_revision, page }
+        ScriptLayout { navigation: self.navigation, layout_revision: self.layout_revision, page }
     }
 
     /// Convert a trusted hit-test result on this exact snapshot into a live DOM
     /// target. Callers must never accept a hit-test result from a script message.
     pub fn click_rendered(&self, snapshot: &ScriptLayout, hit: FragKind) -> Result<ScriptNode, MutationError> {
         self.check_navigation(snapshot.navigation)?;
-        if snapshot.mount_revision != self.mount_revision { return Err(MutationError::StaleLayout); }
+        if snapshot.layout_revision != self.layout_revision { return Err(MutationError::StaleLayout); }
         let FragKind::Button(field_index) = hit else { return Err(MutationError::NoSuchElement); };
         let field = snapshot.page.fields.get(field_index as usize).ok_or(MutationError::NoSuchElement)?;
         if field.kind != FieldKind::Hidden { return Err(MutationError::NoSuchElement); }
@@ -818,6 +944,79 @@ mod tests {
         assert_eq!(doc.remaining(), before);
         assert_eq!(doc.document().nodes[wrapper.render_index()].parent, Some(stage.render_index()));
         assert!(doc.document().nodes[root.render_index()].children.is_empty());
+    }
+
+
+    #[test]
+    fn selector_reads_real_connected_dom_in_document_order_and_class_affects_layout() {
+        let markup = "<style>.marked{color:#ff7070}</style><main id=root></main><template><span id=dead class=marked>hidden</span></template><span class=marked id=other>Other</span>";
+        let mut doc = ScriptDocument::new(parse(markup), Budget::DEFAULT);
+        let nav = doc.navigation();
+        let root = doc.query(nav, "#root").unwrap().unwrap();
+        assert_eq!(doc.query(nav, "MAIN"), Ok(Some(root)));
+        assert_eq!(doc.query(nav, "#dead"), Ok(None));
+        let button = doc.append_element(root, "button").unwrap();
+        doc.replace_text(button, "Marked").unwrap();
+        let old = render(&doc);
+        let old_hit = named_hit(&old, "Marked");
+        assert_eq!(doc.click_rendered(&old, old_hit), Ok(button));
+        doc.set_presentation_attribute(button, PresentationAttribute::Id, "пуск").unwrap();
+        doc.set_presentation_attribute(button, PresentationAttribute::ClassName, "plain marked").unwrap();
+        assert_eq!(doc.query(nav, "#пуск"), Ok(Some(button)));
+        assert_eq!(doc.query(nav, ".marked"), Ok(Some(button)), "generated match precedes later static one");
+        assert_eq!(doc.click_rendered(&old, old_hit), Err(MutationError::StaleLayout));
+        let mut sheet = Stylesheet::new();
+        for css in &doc.document().styles { sheet.parse(css); }
+        let current = doc.layout_for_script(&sheet, &Cfg::pixels(), &mut PixelMeasure,
+                                            &Url::parse("https://example.test/").unwrap(), 640, &|_| false, &[]);
+        let marked = current.page().lines.iter().flat_map(|line| &line.frags)
+            .find(|frag| frag.text == "Marked").unwrap();
+        assert_eq!(marked.fg, crate::css::Rgb(255, 112, 112));
+        assert_eq!(doc.click_rendered(&current, marked.kind), Ok(button));
+        doc.set_presentation_attribute(button, PresentationAttribute::ClassName, "").unwrap();
+        let other = doc.query(nav, "#other").unwrap().unwrap();
+        assert_eq!(doc.query(nav, ".marked"), Ok(Some(other)));
+        doc.set_text(nav, "root", "").unwrap();
+        assert_eq!(doc.query(nav, "#пуск"), Ok(None));
+        assert_eq!(doc.set_presentation_attribute(button, PresentationAttribute::Id, "late"), Err(MutationError::NoSuchElement));
+    }
+
+    #[test]
+    fn selector_syntax_utf8_and_operation_limits_fail_closed() {
+        let mut doc = ScriptDocument::new(parse("<div id=root></div>"), Budget {
+            operations: 4, nodes: 1, bytes: 11,
+        });
+        let nav = doc.navigation();
+        let root = doc.element(nav, "root").unwrap();
+        let span = doc.append_element(root, "span").unwrap();
+        assert_eq!(doc.set_presentation_attribute(root, PresentationAttribute::Id, "other"), Err(MutationError::NoSuchElement));
+        assert_eq!(doc.set_presentation_attribute(span, PresentationAttribute::ClassName, "x\0"), Err(MutationError::InvalidInput));
+        let too_wide = "é".repeat(MAX_ID_BYTES / 2 + 1);
+        assert_eq!(doc.set_presentation_attribute(span, PresentationAttribute::Id, &too_wide), Err(MutationError::InvalidInput));
+        for selector in ["", "#", ".", ".foo.bar", "#root .item", "[href]", "a", "div,span", "#1item", r".a\b"] {
+            assert_eq!(doc.query(nav, selector), Err(MutationError::InvalidInput), "{selector}");
+        }
+        assert_eq!(doc.remaining(), Budget { operations: 3, nodes: 0, bytes: 7 });
+        doc.set_presentation_attribute(span, PresentationAttribute::Id, "é").unwrap();
+        doc.set_presentation_attribute(span, PresentationAttribute::Id, "é").unwrap();
+        assert_eq!(doc.remaining(), Budget { operations: 2, nodes: 0, bytes: 3 });
+        assert_eq!(doc.query(nav, "#é"), Ok(Some(span)));
+        assert_eq!(doc.query(nav, ".missing"), Ok(None));
+        assert_eq!(doc.query(nav, "#root"), Err(MutationError::BudgetExhausted));
+        doc.replace_document(parse("<main id=root></main>")).unwrap();
+        assert_eq!(doc.query(nav, "#root"), Err(MutationError::StaleNavigation));
+        assert_eq!(doc.set_presentation_attribute(span, PresentationAttribute::Id, "late"), Err(MutationError::StaleNavigation));
+    }
+
+    #[test]
+    fn selector_visit_cap_is_charged_but_early_match_in_wide_tree_is_allowed() {
+        let mut doc = ScriptDocument::new(parse(&alloc::format!("<div id=first></div>{}<div id=last></div>",
+                                  "<i></i>".repeat(MAX_QUERY_VISITS))), Budget { operations: 2, ..Budget::DEFAULT });
+        let nav = doc.navigation();
+        assert!(doc.query(nav, "#first").unwrap().is_some());
+        assert_eq!(doc.remaining().operations, 1);
+        assert_eq!(doc.query(nav, "#last"), Err(MutationError::BudgetExhausted));
+        assert_eq!(doc.remaining().operations, 0);
     }
 
 }
