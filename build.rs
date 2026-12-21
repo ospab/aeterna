@@ -25,9 +25,13 @@ fn build_identity(manifest: &str) {
     let pkg = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
     let mut parts = pkg.split('.');
     let (major, minor) = (parts.next().unwrap_or("0"), parts.next().unwrap_or("0"));
+    let release_parts: Vec<_> = build.split('.').collect();
+    let is_release = release_parts.len() == 3
+        && release_parts.iter().all(|part| part.parse::<u64>().is_ok());
     let version = match build.parse::<u64>() {
         Ok(n) if n > VERSION_BASE_BUILD => format!("{}.{}.{}", major, minor, n - VERSION_BASE_BUILD),
         Ok(_) => format!("{}.{}.0", major, minor),
+        Err(_) if is_release => build.clone(),
         Err(_) => format!("{}.{}-dev", major, minor),
     };
     println!("cargo:rustc-env=OSPAB_VERSION={}", version);

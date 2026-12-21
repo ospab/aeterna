@@ -5,9 +5,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to build
+        description: Release version (for example v1.2.0)
         required: true
         type: string
+      candidate:
+        description: Build the selected branch instead of an existing release tag
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,50 +20,139 @@ jobs:
   iso:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      ISO_PACKAGES: desktop ostp surf sysmon testbox tomato-gui c-examples lua drv-e1000 drv-rtl8139 tcc calc drift
+      CANDIDATE: ${{ inputs.candidate }}
+      RELEASE_PORTS: >-
+        aeterna-sshd ca-certificates cpython curl expat freetype harfbuzz libffi
+        libpng libuv lua openssh openssl pixman pngcheck sdl2 sqlite tcc wget zlib zstd
+      ISO_PACKAGES: >-
+        beeb c-examples calc cowsay desktop drift drv-e1000 drv-rtl8139 gfxtest
+        hello-gui hello-tmt live-welcome olang ospab-apps ostp surf sysmon testbox
+        tomato-gui tone
     steps:
       - name: Validate release tag
-        run: '[[ "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]'
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
       - name: Check out release sources
         run: |
           git init
           git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
-          git fetch --depth=1 --no-recurse-submodules origin "refs/tags/$RELEASE_TAG"
+          source="refs/tags/$RELEASE_TAG"
+          if [[ "$CANDIDATE" == true || "$GITHUB_EVENT_NAME" == push ]]; then
+            source="$GITHUB_SHA"
+          fi
+          git fetch --depth=1 --no-recurse-submodules origin "$source"
           git checkout --detach FETCH_HEAD
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14.11'
       - name: Prepare build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm xorriso dosfstools mtools nasm
+          sudo apt-get install -y clang lld llvm xorriso dosfstools mtools nasm cmake pkg-config meson ninja-build qemu-system-x86
           rustup toolchain install nightly --profile minimal --component rust-src
-          chmod +x scripts/oos-cc
       - name: Build native packages
         run: |
           bash scripts/build-libc.sh
           bash apps/c-examples/build.sh
-          bash ports/port.sh build lua tcc
+          CPYTHON_FOR_BUILD=python3.14 bash ports/port.sh build $RELEASE_PORTS
           bash apps/build.sh
-          git restore --worktree scripts/oos-cc
+      - name: Verify native process spawning and build Make
+        run: |
+          probe_dir="$RUNNER_TEMP/make-spawn"
+          mkdir -p "$probe_dir" apps/dist
+          scripts/oos-cc -D__ospab__ -DREQUIRE_AETERNA ports/make/spawn-probe.c -o "$probe_dir/make-spawn-probe"
+          cat > "$probe_dir/package.toml" <<'EOF'
+          name = "make-spawn-probe"
+          version = "1"
+          arch = "x86_64"
+
+          [[files]]
+          src = "make-spawn-probe"
+          dest = "/usr/bin/make-spawn-probe"
+          EOF
+          tools/tmt/bin/tmt pack "$probe_dir/package.toml" -o apps/dist
+          OSPAB_BUILD="${RELEASE_TAG#v}" ISO_PACKAGES=make-spawn-probe ISO_PATH="$probe_dir/probe.iso" bash build.sh
+          timeout 150s qemu-system-x86_64 -m 512M -no-reboot -display none -boot d \
+            -cdrom "$probe_dir/probe.iso" -serial "file:$probe_dir/serial.log" \
+            -monitor tcp:127.0.0.1:45450,server=on,wait=off &
+          qemu=$!
+          trap 'kill "$qemu" 2>/dev/null || true; cat "$probe_dir/serial.log" || true' EXIT
+          for attempt in {1..90}; do
+            if grep -Fq '[TERM] prompt drawn, reading line' "$probe_dir/serial.log" 2>/dev/null; then
+              break
+            fi
+            kill -0 "$qemu"
+            sleep 1
+          done
+          grep -Fq '[TERM] prompt drawn, reading line' "$probe_dir/serial.log"
+          exec 3<>/dev/tcp/127.0.0.1/45450
+          command='make-spawn-probe && shutdown'
+          for ((i=0; i<${#command}; i++)); do
+            key="${command:i:1}"
+            case "$key" in
+              ' ') key=spc ;;
+              '-') key=minus ;;
+              '&') key=shift-7 ;;
+            esac
+            printf 'sendkey %s 50\n' "$key" >&3
+            sleep 0.1
+          done
+          printf 'sendkey ret\n' >&3
+          wait "$qemu"
+          grep -Fq '[ACPI] Shutdown requested' "$probe_dir/serial.log"
+          trap - EXIT
+          OOS_MAKE_SPAWN_PROVED=yes bash ports/port.sh build make
+          mv apps/dist/make-spawn-probe-1.tmt "$probe_dir/"
       - name: Assemble and verify release image
         run: |
           mkdir -p release
           name="ospab-os-$RELEASE_TAG.iso"
           export ISO_PATH="$PWD/release/$name" OSPAB_BUILD="${RELEASE_TAG#v}"
+          export ISO_PACKAGES="$ISO_PACKAGES $RELEASE_PORTS make"
           bash build.sh
           xorriso -indev "$ISO_PATH" -report_el_torito plain > "$RUNNER_TEMP/boot.txt"
           grep -q BIOS "$RUNNER_TEMP/boot.txt"
           grep -q UEFI "$RUNNER_TEMP/boot.txt"
-          xorriso -osirrox on -indev "$ISO_PATH" -extract /packages "$RUNNER_TEMP/packages"
-          i=0
+          xorriso -osirrox on -indev "$ISO_PATH" -extract /packages/pkgset.tpa "$RUNNER_TEMP/actual.tpa"
+          shopt -s nullglob
+          packages=()
           for pkg in $ISO_PACKAGES; do
-            i=$((i+1))
-            cmp "$RUNNER_TEMP/packages/p$i.tmt" apps/dist/"$pkg"-[0-9]*.tmt
+            matches=(apps/dist/"$pkg"-[0-9]*.tmt)
+            if (( ${#matches[@]} != 1 )); then
+              echo "Expected one package for $pkg, found ${#matches[@]}" >&2
+              exit 1
+            fi
+            packages+=("${matches[0]}")
           done
+          tools/tmt/bin/tmt bootset --zlib "$RUNNER_TEMP/expected.tpa" "${packages[@]}"
+          cmp "$RUNNER_TEMP/actual.tpa" "$RUNNER_TEMP/expected.tpa"
+          tools/tmt/bin/tmt pack apps/pkg/ospab-base.toml -o apps/dist \
+            --set "VERSION=${RELEASE_TAG#v}" \
+            --set "KERNEL=$PWD/target/x86_64-ospab/release/ospab_os" \
+            --set "LOADER=$PWD/boot/uefi/target/x86_64-unknown-uefi/release/ospab_boot.efi" \
+            --set "BIOS=$PWD/boot/bios/target/bios.img"
           cd release
           sha256sum "$name" > "$name.sha256"
+      - name: Attest the image
+        if: >-
+          (github.event_name == 'push' || inputs.candidate)
+          && github.event.repository.private == false
+          && vars.ATTEST_RELEASE_ISO != 'false'
+        uses: actions/attest@v4
+        with:
+          subject-path: release/ospab-os-${{ env.RELEASE_TAG }}.iso
       - uses: actions/upload-artifact@v4
         with:
           name: ospab-os-${{ env.RELEASE_TAG }}
           path: release/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ospab-packages-${{ env.RELEASE_TAG }}
+          path: apps/dist/*.tmt
           if-no-files-found: error
