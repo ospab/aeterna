@@ -62,6 +62,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         if self.path == "/gui":
             data = b"<!doctype html><title>" + GUI_BODY + b"</title><h1>" + GUI_BODY + b"</h1>"
             kind = "text/html"
+        elif self.path == "/over-budget":
+            data = b"x" * (1024 * 1024 + 1)
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
@@ -141,6 +143,7 @@ def boot(qemu, firmware, iso, scratch, nic, cases, graphical):
             assert data.count(BODY.decode().strip()) >= 3
             assert data.count("the server certificate is not trusted for this address") >= 2
             assert "to an unsafe destination" in data
+            assert "the response exceeded the browser's size limit" in data
             if graphical:
                 type_keys("desktop")
                 time.sleep(3)
@@ -196,14 +199,17 @@ def main():
         with contextlib.ExitStack() as context:
             good, wrong, unknown, plain = [context.enter_context(serve(pki, name)) for name in TCP]
             loc = lambda port, scheme="https": f"{scheme}://10.0.2.100:{port}"
-            good.redirects.update({"/redirect": "/page", "/down": loc(8446, "http") + "/leak"})
+            good.redirects.update({"/redirect": "/page", "/down": loc(8446, "http") + "/leak",
+                                   "/loop": "/loop"})
             plain.redirects["/upgrade"] = loc(8443) + "/page"
             cases = [("plain", loc(8446, "http") + "/page", 0),
                      ("trusted", loc(8443) + "/redirect", 0),
                      ("wrong", loc(8444) + "/page", 1),
                      ("untrusted", loc(8445) + "/page", 1),
                      ("down", loc(8443) + "/down", 1),
-                     ("upgrade", loc(8446, "http") + "/upgrade", 0)]
+                     ("upgrade", loc(8446, "http") + "/upgrade", 0),
+                     ("loop", loc(8443) + "/loop", 1),
+                     ("oversize", loc(8443) + "/over-budget", 1)]
             relay = Path(__file__).with_name("test-loopback-relay.py").resolve()
             nic = "user,id=nic,restrict=on"
             for port, server in enumerate((good, wrong, unknown, plain), start=8443):
@@ -214,11 +220,13 @@ def main():
             finally:
                 for name, server in zip(TCP, (good, wrong, unknown, plain)):
                     print(f"{name} HTTP requests: {server.requests}", flush=True)
-            assert good.requests == ["/redirect", "/page", "/down", "/page"] + (["/gui"] if args.desktop else [])
+            expected = ["/redirect", "/page", "/down", "/page"] + ["/loop"] * 6 + ["/over-budget"]
+            assert good.requests == expected + (["/gui"] if args.desktop else [])
             assert not wrong.requests and not unknown.requests
             assert plain.requests == ["/page", "/upgrade"], plain.requests
             print("PASS: native plain HTTP, verified HTTPS, safe redirects, hostname and CA rejection,"
                   " HTTPS downgrade refused; rejected destinations received no HTTP.")
+            print("PASS: redirect loop stopped at the sixth response; 1 MiB + 1 byte refused.")
 
 
 if __name__ == "__main__":

@@ -48,7 +48,8 @@ graphical Surf path, using Tesseract to verify the guest screen.
 The runner boots with no writable disk and can reach only its own
 loopback servers through restricted QEMU forwarding. It checks ordinary
 HTTP, HTTPS with the right trust and address, a wrong peer address, an
-untrusted CA, an HTTP-to-HTTPS upgrade and refusal to downgrade. It also
+untrusted CA, an HTTP-to-HTTPS upgrade, refusal to downgrade, a redirect
+loop and a response exceeding the one-MiB limit. It also
 checks that rejected destinations receive no HTTP request. This does not
 test public DNS, public CA reachability or browser JavaScript.
 
