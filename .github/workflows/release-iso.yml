@@ -53,17 +53,18 @@ jobs:
       - name: Prepare build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm xorriso dosfstools mtools nasm cmake pkg-config meson ninja-build qemu-system-x86
+          sudo apt-get install -y clang lld llvm libc++-dev xorriso dosfstools mtools nasm cmake pkg-config meson ninja-build qemu-system-x86
           rustup toolchain install nightly --profile minimal --component rust-src
       - name: Fetch and verify port sources
         run: printf '%s\n' $RELEASE_PORTS make | xargs -P 4 -n 1 bash ports/port.sh fetch
       - name: Build native packages
         env:
           MUSL_URL: https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.5.orig.tar.gz
+          OOS_HB_CXX_HEADERS: /usr/include/c++/v1
         run: |
           bash scripts/build-libc.sh
           bash apps/c-examples/build.sh
-          CPYTHON_FOR_BUILD=python3.14 bash ports/port.sh build $RELEASE_PORTS
+          CPYTHON_FOR_BUILD=python3.14 bash ports/port.sh build harfbuzz pixman $RELEASE_PORTS
           bash apps/build.sh
       - name: Verify native process spawning and build Make
         run: |
