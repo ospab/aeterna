@@ -4,11 +4,10 @@ This branch is for a disposable AETERNA VM, not an update to an existing
 installation. It contains source; no ISO, TMT package, certificates or test
 keys are published here.
 
-Do not mirror this whole preview into a distribution repository. Package
-Desktop independently after testing it. Keep the current Surf and its
-standalone QuickJS worker in disposable test machines until the browser's
-verified HTTPS and script integration are ready. Keep the repository signing
-key on the authorized signing machine.
+Do not upload any ISO or TMT produced by this preview to a distribution
+repository. Keep Surf and its standalone QuickJS worker in disposable test
+machines until the browser's verified HTTPS and script integration are ready.
+Keep the repository signing key on the authorized signing machine.
 
 ## Build the two application packages
 
@@ -28,6 +27,68 @@ The app workspace still resolves its declared dependencies and may need a
 network connection or a populated Cargo cache, even when building two
 packages. Do not remove the native target or replace it with a Linux build.
 
+## Check the exact packages in a disposable QEMU ISO
+
+Use the checkout and package hashes recorded by the native build. Obtain those
+hashes before assembling the ISO; a hash of whatever happens to be in
+`apps/dist` does not identify a build. Return to the root of a clean checkout
+and set `PREVIEW_COMMIT`, `DESKTOP_SHA256` and `SURF_SHA256` from that record.
+This example uses the two package versions documented below and intentionally
+does not include the JavaScript worker.
+
+```bash
+set -euo pipefail
+test "$(git rev-parse HEAD)" = "${PREVIEW_COMMIT:?set the recorded source commit}"
+git diff --quiet HEAD
+scratch="$(mktemp -d)"
+tmt="$PWD/tools/tmt/bin/tmt"
+mkdir "$scratch/packages"
+cp apps/preview-dist/desktop-0.4.6.tmt apps/preview-dist/surf-0.4.2.tmt "$scratch/packages/"
+desktop="$scratch/packages/desktop-0.4.6.tmt"
+surf="$scratch/packages/surf-0.4.2.tmt"
+printf '%s  %s\n' "${DESKTOP_SHA256:?set the recorded Desktop SHA-256}" "$desktop" \
+                  "${SURF_SHA256:?set the recorded Surf SHA-256}" "$surf" \
+    > "$scratch/packages.sha256"
+sha256sum -c "$scratch/packages.sha256"
+"$tmt" verify "$desktop"
+"$tmt" verify "$surf"
+git rev-parse HEAD HEAD^{tree} > "$scratch/source.txt"
+
+# Build the native boot files without repacking apps or selecting stale packages.
+ISO_PACKAGES='' ISO_PATH="$scratch/core.iso" bash build.sh 2>&1 | tee "$scratch/build.log"
+ISO_ROOT="$scratch/stage" PKG_DIR="$scratch/packages" TMT_BIN="$tmt" \
+    ISO_PACKAGES='desktop-0.4.6.tmt surf-0.4.2.tmt' \
+    bash scripts/mkiso.sh "$scratch/preview.iso"
+
+# Verify the ISO carries exactly the selected packages, in that order.
+"$tmt" bootset --zlib "$scratch/expected.tpa" "$desktop" "$surf"
+xorriso -osirrox on -indev "$scratch/preview.iso" \
+    -extract /packages/pkgset.tpa "$scratch/extracted.tpa"
+cmp "$scratch/expected.tpa" "$scratch/extracted.tpa"
+sha256sum "$scratch/preview.iso" | tee "$scratch/iso.sha256"
+```
+
+The package check proves content identity and format integrity, not a signed
+release or package update. For a BIOS smoke, boot the checked ISO using the
+existing runner, without a network adapter, a writable disk or a monitor port:
+
+```bash
+sha256sum -c "$scratch/iso.sha256"
+bash scripts/run-qemu.sh --bios --iso "$scratch/preview.iso" \
+    --nic none --audio none --disk none --monitor-port 0 --serial stdio \
+    2>&1 | tee "$scratch/bios.serial"
+```
+
+Select **ospab.os Desktop** in the boot menu. The serial log must report
+`Packages: 2 from the boot medium installed`. Open the launcher, select Surf,
+and navigate to `surf://about`. Record a real guest screenshot of the rendered
+About page together with the serial log and hashes. Reaching the boot menu,
+package verification, or a zero QEMU exit status alone is not a pass. A BIOS
+pass does not prove UEFI; repeat with the runner's `--uefi` option and configured
+OVMF separately if needed. No live sites, TLS or JavaScript are exercised here.
+
+## What this preview includes
+
 - Desktop 0.4.6 adds a real running-window panel, improved pointer ownership,
   Files sorting and refresh, keyboard navigation in Settings, and a rendering
   fix for thin outlines.
@@ -38,10 +99,12 @@ packages. Do not remove the native target or replace it with a Linux build.
   scripts; installing it alone does not enable JavaScript in the browser.
   To exercise the one built-in demo, build the native C SDK, run
   `bash ports/port.sh build surf-js` at the repository root, and install the
-  resulting worker on a disposable VM. Launch Surf from Desktop, type
-  `surf://js-fixture` in the address bar, and select **Run module click**.
-  The demo executes a bundled module only. It does not execute site scripts
-  or load imports, and it is not a React compatibility test.
+  resulting worker on a disposable VM. Launch Surf from Desktop and open
+  `surf://js-fixture`. The two fixed embedded modules should render
+  **Module graph loaded: 32**. Select **Run module click** and check that
+  the page now says **Imported click handled: 32**. The fixture accepts
+  only its built-in dependency; it does not fetch arbitrary imports or
+  execute website JavaScript. It is not a React compatibility test.
 - When given the HTML snapshot from `ospab.org` by an isolated test server,
   Surf displayed its script-required notice. That was not a direct HTTPS
   visit in Surf. The test address is local to the test VM.

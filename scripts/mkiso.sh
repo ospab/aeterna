@@ -63,10 +63,22 @@ if [ -n "$PKG_LIST" ]; then
     [ -x "$TMT_BIN" ] || { echo "Build the host tmt tool first: bash tools/tmt/build.sh" >&2; exit 1; }
     mkdir -p "$STAGE/root/packages"
     "$TMT_BIN" bootset --zlib "$STAGE/root/packages/pkgset.tpa" "${PKGS[@]}"
-    awk '
+    # The caller may supply a read-only, checksum-pinned configuration. Write
+    # a new staging file instead of redirecting into the copy made above.
+    # Never emit an ISO whose bootset cannot be reached from the boot menu.
+    if ! awk '
+        /^[[:space:]]*module[[:space:]]*=.*[[:space:]]pkgset[[:space:]]*$/ { duplicate = 1 }
         { print }
-        /^module = \/boot\/bios.img bios/ { print "module = /packages/pkgset.tpa pkgset" }
-    ' "$CFG" > "$STAGE/root/boot/ospab.cfg"
+        /^[[:space:]]*module[[:space:]]*=[[:space:]]*\/boot\/bios[.]img[[:space:]]+bios[[:space:]]*$/ {
+            print "module = /packages/pkgset.tpa pkgset"
+            inserted++
+        }
+        END { if (!inserted || duplicate) exit 1 }
+    ' "$CFG" > "$STAGE/root/boot/ospab.cfg.new"; then
+        echo "Cannot add the boot package set: $CFG needs a BIOS module line and no existing pkgset module" >&2
+        exit 1
+    fi
+    mv "$STAGE/root/boot/ospab.cfg.new" "$STAGE/root/boot/ospab.cfg"
 fi
 
 # EFI system image: FAT16 (firmware reads FAT12/16/32 on removable media), payload + 4 MiB, at least
