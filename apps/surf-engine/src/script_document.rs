@@ -260,6 +260,20 @@ impl ScriptDocument {
         self.remaining.bytes -= bytes;
     }
 
+    /// Limited Element.textContent setter for a generated presentation node.
+    /// The element's identity and its own listeners survive; replaced
+    /// descendants are detached. Text is never parsed as markup.
+    pub fn replace_text(&mut self, node: ScriptNode, text: &str) -> Result<(), MutationError> {
+        self.check_navigation(node.navigation)?;
+        if text.len() > MAX_TEXT_BYTES { return Err(MutationError::InvalidInput); }
+        if node.node < self.managed_start { return Err(MutationError::NoSuchElement); }
+        let depth = self.presentation_depth(node.node)?;
+        if !text.is_empty() && depth >= MAX_DEPTH { return Err(MutationError::DepthExceeded); }
+        let nodes = usize::from(!text.is_empty());
+        self.check_budget(nodes, text.len())?;
+        self.replace_literal(node.node, text, nodes)
+    }
+
     /// Apply one literal text update. Charge new allocations cumulatively: replaced
     /// nodes may remain in the DOM arena until the next navigation.
     pub fn set_text(
@@ -272,6 +286,10 @@ impl ScriptDocument {
         let nodes = usize::from(!text.is_empty());
         self.check_budget(nodes, text.len())?;
         let element = element_by_id(&self.document, id).ok_or(MutationError::NoSuchElement)?;
+        self.replace_literal(element, text, nodes)
+    }
+
+    fn replace_literal(&mut self, element: NodeId, text: &str, nodes: usize) -> Result<(), MutationError> {
         if !set_text_content(&mut self.document, element, text) {
             return Err(MutationError::NoSuchElement);
         }
@@ -562,6 +580,56 @@ mod tests {
         assert_eq!(doc.register_click_listener(button, excess), Err(MutationError::BudgetExhausted));
         let snapshot = render(&doc);
         assert_eq!(doc.click_listeners(&snapshot, named_hit(&snapshot, "Count")).unwrap().len(), MAX_CLICK_LISTENERS - 1);
+    }
+
+
+    #[test]
+    fn vite_style_text_content_updates_same_button_without_duplicate_text_or_listener_loss() {
+        let fixture = include_str!("../tests/fixtures/vite-entry/index.html");
+        let mut doc = ScriptDocument::new(parse(fixture), Budget::DEFAULT);
+        let root = doc.element(doc.navigation(), "root").unwrap();
+        let heading = doc.append_element(root, "h1").unwrap();
+        doc.replace_text(heading, "Surf module ready").unwrap();
+        let button = doc.append_element(root, "button").unwrap();
+        doc.replace_text(button, "Count: 0").unwrap();
+        let listener = ClickCallback(27);
+        doc.register_click_listener(button, listener).unwrap();
+        let mut shown = "Count: 0";
+        for next in ["Count: 1", "Count: 2", "<img src=outside> Count: 3"] {
+            let frame = render(&doc);
+            let hit = named_hit(&frame, shown);
+            assert_eq!(doc.click_listeners(&frame, hit), Ok(alloc::vec![listener]));
+            assert_eq!(doc.click_rendered(&frame, hit), Ok(button));
+            doc.replace_text(button, next).unwrap();
+            assert_eq!(doc.document().text_of(button.render_index()), next);
+            assert_eq!(doc.document().nodes[button.render_index()].children.len(), 1);
+            assert!(doc.document().find_tag("img").is_none());
+            shown = next;
+        }
+        let frame = render(&doc);
+        assert!(frame.page().links.is_empty());
+        assert_eq!(doc.click_listeners(&frame, named_hit(&frame, shown)), Ok(alloc::vec![listener]));
+    }
+
+    #[test]
+    fn typed_text_replacement_discards_detached_targets_and_charges_utf8_cumulatively() {
+        // span tag (4), initial é (2), and replacement x (1) consume seven bytes.
+        let mut doc = ScriptDocument::new(sample(), Budget { operations: 5, nodes: 3, bytes: 7 });
+        let nav = doc.navigation();
+        let root = doc.element(nav, "root").unwrap();
+        assert_eq!(doc.replace_text(root, "no"), Err(MutationError::NoSuchElement), "typed setter is managed-node only");
+        let span = doc.append_element(root, "span").unwrap();
+        doc.replace_text(span, "é").unwrap();
+        assert_eq!(doc.replace_text(span, "é"), Err(MutationError::BudgetExhausted));
+        assert_eq!(doc.document().text_of(span.render_index()), "é");
+        doc.replace_text(span, "x").unwrap();
+        assert_eq!(doc.remaining(), Budget { operations: 2, nodes: 0, bytes: 0 });
+        doc.set_text(nav, "root", "").unwrap();
+        let remaining = doc.remaining();
+        assert_eq!(doc.replace_text(span, ""), Err(MutationError::NoSuchElement));
+        assert_eq!(doc.remaining(), remaining);
+        doc.replace_document(sample()).unwrap();
+        assert_eq!(doc.replace_text(span, "stale"), Err(MutationError::StaleNavigation));
     }
 
 }
