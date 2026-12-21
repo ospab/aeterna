@@ -40,3 +40,55 @@ guest using disposable read-only virtual media (no real or writable disks).
 Await two distinct PIDs, working inherited socket and child, and the explicit
 `SO_PEERCRED returns ENOPROTOOPT` blocker. No changes are made to kernel,
 desktop runtime, system rights, socket behavior or package configuration.
+
+## Launch capability, separate from Unix peer credentials
+
+`m1-launch-admission.c` checks the narrower property available now: the
+launcher creates a fresh connected socket pair, the kernel installs only
+the intended endpoint in an explicitly started child, and the launcher
+tracks and reaps that particular child. This is connection admission by
+possession of a private endpoint. It is not proof of the identity of the
+sender of each message, especially if a child can pass its endpoint on.
+The two-byte handshake negotiates readiness; it contains no credentials.
+
+For a Desktop implementation, use a fixed, normal installed client ELF
+under the parent's existing Spawn and filesystem rights. In
+`user/liboos/src/process.rs`, `spawn_with` can set `inherit: false`, give the
+client only its transport and required stdio, and explicitly reduce the
+child's capabilities (nonzero mask; zero inherits defaults). For a minimal
+client which needs only the supplied transport and memory, the Serial-only
+mask avoids granting Spawn, Network, device or framebuffer access. Do not
+put this path behind a public listener, accept arbitrary launch paths, or
+grant ability to switch users. Do not expose this capability as Wayland's
+`wl_client_get_credentials`.
+
+* `core/syscall/sockfd.rs::pair` creates the two descriptors.
+  `core/fd.rs::Kind::Pair` stores only two pipe ends and descriptors may
+  reference the same open-file object through duplication/inheritance.
+* `core/syscall/process.rs::spawn`, `core/proc.rs::spawn` and
+  `core/fd.rs::FdTable::from_pairs` enforce existing launch requirements and
+  install the selected endpoint. The launcher can associate its own
+  connection with that launch record, not infer Unix peer credentials.
+* In `libc/overlay/src/oos/oos_misc.c`, caller PID/PPID are kernel queries,
+  but UID/GID are placeholders. PID strings sent by a peer are not trusted;
+  those UID/GID placeholders must never stand in for credential fields.
+
+For a deliberately experimental no-globals libwayland server, a separately
+named, capability-only admission path would need to retain the trusted
+launch association and not expose bogus credentials. It must not bypass
+the admission checks of the general `wl_client_create` API. A future general
+Wayland listener requires a real kernel-backed local identity interface.
+The fixture neither implements a new constructor nor claims an upstream
+Wayland server is ready.
+
+Run the fixture on the host:
+
+```sh
+cc -std=c17 -O2 -Wall -Wextra -Werror tests/wayland/m1-launch-admission.c -o /tmp/wl-launch
+timeout 10s /tmp/wl-launch
+```
+
+With a built AETERNA C SDK, repeat the same compile with `scripts/oos-cc`
+instead of `cc`, name the binary `wllaunch`, and boot it from an offline
+QEMU disposable read-only test disk. Expect three PASS lines: granted launch
+channel, missing endpoint rejected, closed connection rejected.
