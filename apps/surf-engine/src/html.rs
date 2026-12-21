@@ -72,6 +72,12 @@ impl Dom {
         self.push(parent, NodeKind::Text(String::from(text)));
     }
 
+    /// Insert a distinct text node, even when empty or adjacent to other text.
+    /// The parser instead uses add_text to coalesce its own text tokens.
+    pub(crate) fn append_text_node(&mut self, parent: NodeId, text: &str) -> NodeId {
+        self.push(parent, NodeKind::Text(String::from(text)))
+    }
+
     fn push(&mut self, parent: NodeId, kind: NodeKind) -> NodeId {
         let id = self.nodes.len();
         self.nodes.push(Node { kind, parent: Some(parent), children: Vec::new() });
