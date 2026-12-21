@@ -65,12 +65,15 @@ impl Platform for Fake {
                 assert!(source.contains("import { renderCount } from \"./counter.js\";"));
                 assert!(source.contains("document.createElement(\"button\")"));
                 if let Some(reply) = w.module_reply.take() { return Some((0, reply)); }
+                let expected = source.lines().nth(1).unwrap().strip_prefix("const priorCount = ").unwrap()
+                    .trim_end_matches(';').parse::<u8>().unwrap();
                 let text = if source.starts_with("const click = true;") {
-                    "click-v1\nTest click output"
+                    format!("click-v2\n{}\nTest click output", expected + 1)
                 } else {
-                    "mount-v1\nbutton\nScript-created button\nTest entry output"
+                    assert_eq!(expected, 0);
+                    "mount-v1\nbutton\nScript count: 0\nTest entry output".into()
                 };
-                return Some((0, text.as_bytes().into()));
+                return Some((0, text.into_bytes()));
             }
             let url = w.asked[job as usize - 1].clone();
             Some(match w.web.get(&url) {
@@ -223,13 +226,20 @@ fn module_fixture_requires_address_submission_and_forgets_left_jobs() {
     assert!(world(|w| w.modules.is_empty()));
     r.go("surf://js-fixture");
     assert!(r.page().contains("Test entry output"));
-    r.click_text("Script-created button");
+    r.click_text("Script count: 0");
     assert!(r.page().contains("Test click output"));
-    assert_eq!(world(|w| w.modules.len()), 2);
+    r.click_text("Script count: 1");
+    assert!(r.page().contains("Script count: 2"), "{}", r.page());
+    assert_eq!(world(|w| w.modules.len()), 3);
     world(|w| w.stuck = true);
-    r.click_text("Script-created button");
+    r.click_text("Script count: 2");
     r.go("surf://welcome");
-    assert!(world(|w| w.forgotten.contains(&1003)));
+    assert!(world(|w| w.forgotten.contains(&1004)));
+    world(|w| w.stuck = false);
+    r.go("surf://js-fixture");
+    assert!(r.page().contains("Script count: 0"));
+    r.click_text("Script count: 0");
+    assert!(r.page().contains("Script count: 1"));
 }
 
 #[test]
@@ -238,7 +248,7 @@ fn malformed_module_response_never_mounts_a_click_target() {
     for reply in [
         b"mount-v1\na\nScript-created button\nTest entry output".as_slice(),
         b"mount-v1\nbutton\nScript-created button\nTest entry output\nextra",
-        b"click-v1\nTest entry output",
+        b"click-v2\n1\nTest entry output",
     ] {
         world(|w| w.module_reply = Some(reply.to_vec()));
         r.go("surf://js-fixture");
@@ -246,6 +256,19 @@ fn malformed_module_response_never_mounts_a_click_target() {
         assert!(page.contains("Waiting for the local module"), "{page}");
         assert!(!page.contains("Script-created button"), "{page}");
     }
+}
+
+#[test]
+fn module_cannot_forge_the_next_counter() {
+    let mut r = Rig::new(&[]);
+    r.go("surf://js-fixture");
+    world(|w| w.module_reply = Some(b"click-v2\n2\nForged update".to_vec()));
+    r.click_text("Script count: 0");
+    let page = r.page();
+    assert!(page.contains("Script count: 0"));
+    assert!(!page.contains("Forged update"));
+    r.click_text("Script count: 0");
+    assert_eq!(world(|w| w.modules.len()), 2, "invalid response revokes further fixture dispatch");
 }
 
 #[test]
