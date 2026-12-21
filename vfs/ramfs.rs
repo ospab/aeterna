@@ -116,7 +116,7 @@ impl RamFs {
             // /etc/hostname
             tree.insert(
                 String::from("/etc/hostname"),
-                RamNode::File(Vec::from(b"ospab\n" as &[u8])),
+                RamNode::File(Vec::from(b"aeterna\n" as &[u8])),
             );
 
             // /etc/os-release

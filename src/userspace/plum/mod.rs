@@ -105,13 +105,13 @@ pub fn shell() -> &'static mut PlumShell {
                 ("PS1", "\\u@\\h:\\w$ "),
                 ("TERM", "aeterna-fb"),
                 ("EDITOR", "grape"),
-                ("HOSTNAME", "ospab"),
                 ("OSTYPE", "ospab-os"),
                 ("LANG", "en_US.UTF-8"),
                 ("PWD", "/"),
             ] {
                 sh.env.insert(String::from(k), String::from(v));
             }
+            sh.env.insert(String::from("HOSTNAME"), hostname());
             for (k, v) in [("ll", "ls -l"), ("la", "ls -a"), ("edit", "grape")] {
                 sh.aliases.insert(String::from(k), String::from(v));
             }
@@ -224,6 +224,15 @@ pub const CONSOLE_COMMANDS: &[&str] = &[
 pub fn getenv(name: &str) -> Option<&'static str> {
     let sh = shell();
     sh.env.get(name).map(|s| unsafe { &*(s.as_str() as *const str) })
+}
+
+/// Name configured for this installation, with the Live default as fallback.
+pub fn hostname() -> String {
+    crate::fs::read_file("/etc/hostname")
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|name| String::from(name.trim()))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| String::from("aeterna"))
 }
 
 pub fn setenv(name: &str, value: &str) {
