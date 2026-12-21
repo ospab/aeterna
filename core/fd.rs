@@ -68,6 +68,34 @@ impl PipeEnd {
     }
 }
 
+/// Nonblocking event counter. Its lifetime and sharing are the normal OFD's.
+pub struct EventCounter(AtomicU64);
+
+impl EventCounter {
+    const MAX: u64 = u64::MAX - 1;
+
+    fn new(initial: u32) -> Self {
+        Self(AtomicU64::new(initial as u64))
+    }
+
+    pub fn drain(&self) -> u64 {
+        self.0.swap(0, Ordering::AcqRel)
+    }
+
+    /// False means the counter would overflow. An all-ones value is invalid
+    /// and is rejected by the write syscall before entering this method.
+    pub fn add(&self, n: u64) -> bool {
+        self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old|
+            old.checked_add(n).filter(|&value| value <= Self::MAX)
+        ).is_ok()
+    }
+
+    pub fn readiness(&self) -> (bool, bool) {
+        let value = self.0.load(Ordering::Acquire);
+        (value != 0, value < Self::MAX)
+    }
+}
+
 pub enum Kind {
     Stdin,
     Stdout,
@@ -82,6 +110,7 @@ pub enum Kind {
     Socket(SockEnd),
     /// A native anonymous shared-data descriptor; never names a filesystem node.
     MemoryData(crate::core::object::MemoryFd),
+    EventCounter(EventCounter),
     Pair { read: PipeEnd, write: PipeEnd },
 }
 
@@ -124,6 +153,7 @@ pub const KIND_SOCKET: i64 = 6;
 pub const KIND_PAIR: i64 = 7;
 pub const KIND_NULL: i64 = 8;
 pub const KIND_MEMORY_DATA: i64 = 9;
+pub const KIND_EVENT_COUNTER: i64 = 10;
 
 impl Ofd {
     pub fn new(kind: Kind) -> Arc<Ofd> {
@@ -142,6 +172,13 @@ impl Ofd {
 
     pub fn null(readable: bool, writable: bool, append: bool) -> Arc<Ofd> {
         Ofd::new(Kind::Null { readable, writable, append: AtomicBool::new(append) })
+    }
+
+    pub fn event_counter(initial: u32) -> Arc<Ofd> {
+        Arc::new(Ofd {
+            kind: Kind::EventCounter(EventCounter::new(initial)),
+            nonblock: AtomicBool::new(true),
+        })
     }
 
     pub fn null_append(&self) -> bool {
@@ -166,6 +203,7 @@ impl Ofd {
             Kind::File(_) => KIND_FILE,
             Kind::Null { .. } => KIND_NULL,
             Kind::MemoryData(_) => KIND_MEMORY_DATA,
+            Kind::EventCounter(_) => KIND_EVENT_COUNTER,
             Kind::PipeRead(_) => KIND_PIPE_READ,
             Kind::PipeWrite(_) => KIND_PIPE_WRITE,
             Kind::Tty(_) => KIND_TTY,
@@ -180,6 +218,7 @@ impl Ofd {
             Kind::Stdin | Kind::PipeRead(_) => 0,
             Kind::Stdout | Kind::Stderr | Kind::PipeWrite(_) => 1,
             Kind::Tty(_) | Kind::Socket(_) | Kind::Pair { .. } => 2,
+            Kind::EventCounter(_) => 2,
             Kind::MemoryData(mem) => if mem.writable() { 2 } else { 0 },
             Kind::Null { readable, writable, .. } => match (*readable, *writable) {
                 (true, true) => 2,

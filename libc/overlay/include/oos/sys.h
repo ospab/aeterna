@@ -52,6 +52,7 @@ extern "C" {
 #define OOS_SYS_WAIT          405
 #define OOS_SYS_GETPPID       406
 #define OOS_SYS_WORKING_DIR   423
+#define OOS_SYS_EVENT_COUNTER  424
 #define OOS_SYS_TTY_CTL       408
 #define OOS_SYS_ACCOUNT       411
 #define OOS_SYS_SOCKET        412
@@ -105,6 +106,7 @@ extern "C" {
 #define OOS_KIND_PAIR          7
 #define OOS_KIND_NULL          8
 #define OOS_KIND_MEMORY_DATA 9
+#define OOS_KIND_EVENT_COUNTER 10
 
 /* descriptors of one process */
 #define OOS_MAX_FDS            64

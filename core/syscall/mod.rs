@@ -296,6 +296,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (405, |a| process::wait(a.arg1, a.arg2, a.arg3)),
     (406, |_| process::getppid()),
     (423, |a| process::working_directory(a.arg1, a.arg2, a.arg3)),
+    (424, |a| process::event_counter(a.arg1, a.arg2)),
     // Terminals for the ring-3 console server, and the kernel command bridge
     (407, |a| crate::core::tty::tty_create(a.arg1)),
     (408, |a| crate::core::tty::tty_ctl(a.arg1, a.arg2, a.arg3, a.arg4)),
@@ -748,6 +749,16 @@ fn syscall_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
         Kind::PipeWrite(p) => pipe_write(&p.pipe, buf_ptr, len, ofd.nonblock()),
         Kind::Pair { write, .. } => pipe_write(&write.pipe, buf_ptr, len, ofd.nonblock()),
         Kind::Socket(s) => sockfd::write(s, buf_ptr, len as u64, ofd.nonblock(), 0),
+        Kind::EventCounter(counter) => {
+            if len != 8 { return SyscallError::InvalidArgument as i64; }
+            let mut raw = [0; 8];
+            if let Err(e) = crate::mm::usercopy::copy_from_user(&mut raw, buf_ptr) {
+                return SyscallError::from(e) as i64;
+            }
+            let n = u64::from_ne_bytes(raw);
+            if n == u64::MAX { return SyscallError::InvalidArgument as i64; }
+            if counter.add(n) { 8 } else { SyscallError::WouldBlock as i64 }
+        }
         Kind::MemoryData(_) => SyscallError::NotSupported as i64,
         Kind::Null { writable, .. } => {
             if !writable { return SyscallError::BadHandle as i64; }
@@ -817,6 +828,18 @@ fn syscall_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
         Kind::Tty(t) => crate::core::tty::read(t, buf_ptr, len, ofd.nonblock()),
         Kind::Pair { read, .. } => pipe_read(&read.pipe, buf_ptr, len, ofd.nonblock()),
         Kind::Socket(s) => sockfd::read(s, buf_ptr, len as u64, ofd.nonblock(), false, 0),
+        Kind::EventCounter(counter) => {
+            if len < 8 { return SyscallError::InvalidArgument as i64; }
+            if !crate::mm::usercopy::range_ok(buf_ptr, 8) { return SyscallError::BadAddress as i64; }
+            let n = counter.drain();
+            if n == 0 { return SyscallError::WouldBlock as i64; }
+            // The drain is one atomic operation. A later fault in copying
+            // the result does not roll back concurrent writes by peers.
+            match crate::mm::usercopy::copy_to_user(buf_ptr, &n.to_ne_bytes()) {
+                Ok(()) => 8,
+                Err(e) => SyscallError::from(e) as i64,
+            }
+        }
         Kind::MemoryData(_) => SyscallError::NotSupported as i64,
         Kind::Null { readable, .. } => {
             if !readable { return SyscallError::BadHandle as i64; }

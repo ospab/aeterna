@@ -34,6 +34,22 @@ const CLOEXEC: u64 = 1;
 /// Flag bit of `pipe`: both ends non-blocking.
 const NONBLOCK: u64 = 2;
 
+// 424: event_counter(initial, flags) -> descriptor.
+pub fn event_counter(initial: u64, flags: u64) -> i64 {
+    const SEMAPHORE: u64 = 4;
+    if initial > u32::MAX as u64 || flags & !(CLOEXEC | NONBLOCK | SEMAPHORE) != 0 {
+        return E::InvalidArgument as i64;
+    }
+    if flags & NONBLOCK == 0 || flags & SEMAPHORE != 0 {
+        return E::NotSupported as i64;
+    }
+    crate::core::sync::without_interrupts(|| {
+        let ofd = fd::Ofd::event_counter(initial as u32);
+        with_current_fds(|t| t.alloc(ofd.clone(), flags & CLOEXEC != 0))
+            .map_or(E::TableFull as i64, |slot| slot as i64)
+    })
+}
+
 // 400: pipe(fds_out*, flags) -> 0; writes the read end and the write end (u32 each) to fds_out
 pub fn pipe(out_ptr: u64, flags: u64) -> i64 {
     if flags & !(CLOEXEC | NONBLOCK) != 0 {
@@ -168,6 +184,9 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
                     | if ofd.nonblock() { O_NONBLOCK as i64 } else { 0 }
                     | if ofd.null_append() { O_APPEND as i64 } else { 0 },
                 F_SETFL => {
+                    if matches!(&ofd.kind, fd::Kind::EventCounter(_)) && arg & O_NONBLOCK == 0 {
+                        return E::NotSupported as i64;
+                    }
                     ofd.set_nonblock(arg & O_NONBLOCK != 0);
                     ofd.set_null_append(arg & O_APPEND != 0);
                     0

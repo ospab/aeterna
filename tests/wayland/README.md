@@ -133,6 +133,25 @@ Run `/mnt/probe/wlclim1` from matching offline AETERNA in QEMU using
 disposable read-only test media. A native pass covers client marshalling
 and dispatch over an inherited stream only.
 
+## Nonblocking event counter gate (not the Wayland event loop)
+
+This tests only the nonblocking POSIX-shaped `eventfd` used by the
+Wayland server's termination path: readiness, draining, saturation,
+descriptor ownership and a write from a separately spawned process.
+An upstream server still needs epoll and genuine peer credentials.
+
+```sh
+cc -std=c17 -O2 -Wall -Wextra -Werror tests/wayland/m2-event-counter.c -o /tmp/wlevfd
+timeout 12 /tmp/wlevfd
+bash scripts/oos-cc -std=c17 -O2 -Wall -Wextra -Werror -DREQUIRE_AETERNA_EVENTFD \
+  tests/wayland/m2-event-counter.c -o /tmp/wlevfd-oos
+```
+
+For the second test, build the matching kernel and C SDK and launch the
+ELF by absolute path in offline AETERNA QEMU from disposable read-only
+media. Wait for `EVENT-COUNTER PASS (nonblocking only)` and successful
+child and parent exits. Blocking and semaphore modes remain unsupported.
+
 ## POSIX shared mapping gate (separate from M1)
 
 `m2-posix-shared-map.c` tests the shared-storage semantics required by

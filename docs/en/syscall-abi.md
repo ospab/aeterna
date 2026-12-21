@@ -173,6 +173,7 @@ Implementation: `core/proc.rs` (parent and child, wait), `core/pipe.rs`, `core/f
 | 405 | wait | pid, status*, flags → pid of the child collected. `pid` -1 or 0: any child. flags 1 = WNOHANG (returns 0 if no child has finished). `status*` (0 = not wanted) gets an i32 |
 | 406 | getppid | → pid of the parent, 0 if none |
 | 423 | working_directory(op, ptr, len) | 0: copy the absolute CWD without NUL and return its byte length. 1: set the CWD from an existing absolute directory path of at most 255 bytes and return 0. No file rights are added. |
+| 424 | event_counter(initial, flags) | Return a nonblocking, read/write event counter FD. Initial value is a u32; flags: 1 close-on-exec, 2 nonblocking (required), 4 semaphore (not supported). Duplicate and inherited FDs share the counter. This is not an epoll implementation. |
 
 New error codes: -16 WouldBlock (non-blocking read or write of an empty or full pipe; the
 C library maps it to EAGAIN), -17 NoChild (`wait`: the caller has no such child; ECHILD).

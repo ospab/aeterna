@@ -494,7 +494,7 @@ int __fstat(int fd, struct stat *st)
 	long kind = __oos_fdkind(fd);
 	if (kind < 0) { errno = EBADF; return -1; }
 	if (kind == OOS_KIND_FILE || kind == OOS_KIND_NULL) return info(0, fd, st);
-	if (kind == OOS_KIND_MEMORY_DATA) { errno = ENOTSUP; return -1; }
+	if (kind == OOS_KIND_MEMORY_DATA || kind == OOS_KIND_EVENT_COUNTER) { errno = ENOTSUP; return -1; }
 	memset(st, 0, sizeof *st);
 	if (is_terminal(kind)) st->st_mode = S_IFCHR | 0620;
 	else if (kind == OOS_KIND_SOCKET || kind == OOS_KIND_PAIR) st->st_mode = S_IFSOCK | 0600;

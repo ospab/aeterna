@@ -214,6 +214,10 @@ fn state(fd: i32) -> u16 {
     match &ofd.kind {
         Kind::File(_) | Kind::Null { .. } => IN | OUT,
         Kind::MemoryData(_) => 0,
+        Kind::EventCounter(counter) => {
+            let (readable, writable) = counter.readiness();
+            (if readable { IN } else { 0 }) | (if writable { OUT } else { 0 })
+        }
         Kind::Stdin => if super::console_readable() { IN } else { 0 },
         Kind::Stdout | Kind::Stderr => OUT,
         Kind::PipeRead(p) => pipe_in(&p.pipe),
