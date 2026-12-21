@@ -139,6 +139,9 @@ pub trait Platform {
     /// Start a command in the background and collect its output. Returns a job number for
     /// [`Platform::poll`], or None if it could not be started.
     fn run(&mut self, _argv: &[&str]) -> Option<u32> { None }
+    /// Run the built-in Surf JavaScript fixture in its own process. This
+    /// deliberately does not accept a URL, executable name, or environment.
+    fn run_surf_fixture_module(&mut self, _source: &[u8]) -> Option<u32> { None }
     /// Exit status and output of a finished job; None while it runs. Returns the result once.
     fn poll(&mut self, job: u32) -> Option<(i32, String)> {
         self.poll_bytes(job).map(|(s, b)| (s, String::from_utf8_lossy(&b).into_owned()))

@@ -26,6 +26,7 @@ use surf_engine::browser::{about_page, data_uri, decode_image, doc_from_html, fr
 use surf_engine::css::Rgb;
 use surf_engine::layout::{find_text, Cfg, FieldKind, FontSpec, FragKind, Match, Measure, Page};
 use surf_engine::profile::{find_blocked_domain, Profile, Settings};
+use surf_engine::script_document::{Budget, Navigation, ScriptDocument};
 use surf_engine::url::{from_address_input, Url};
 use surf_engine::{Doc, Nav, Response};
 
@@ -38,6 +39,38 @@ const FIELD_HIT: u32 = 0x1000_0000;
 /// Where the profile was before users had their own: read, not written.
 const OLD_DIR: &str = "/home/surf";
 const MAX_IMAGES: usize = 12;
+
+const FIXTURE_URL: &str = "surf://js-fixture";
+const FIXTURE_CLICK: &str = "surf://js-fixture/#activate";
+const FIXTURE_HTML: &str = concat!(
+    "<title>Local JavaScript fixture</title><h1>Local JavaScript fixture</h1>",
+    "<p>Only built-in scripts run here. Website JavaScript is off.</p>",
+    "<p id=result>Waiting for the local module...</p>",
+    "<p><a href='surf://js-fixture/#activate'>Run module click</a></p>",
+);
+const FIXTURE_MODULE: &str = r#"
+    const listeners = new Map();
+    const result = { textContent: "" };
+    const button = { addEventListener(type, handler) { listeners.set(type, handler); } };
+    const document = { getElementById(id) { return id === "result" ? result : button; } };
+    export function render(event) {
+        const words = event === "click" ? ["Click", "handled"] : ["Module", "loaded"];
+        document.getElementById("result").textContent = words.join(" ") + ": " + Math.pow(2, 5);
+    }
+    document.getElementById("run").addEventListener("click", () => render("click"));
+    if (click) listeners.get("click")(); else render("load");
+    globalThis.__surfResult = result.textContent;
+"#;
+
+struct Fixture {
+    document: ScriptDocument,
+    job: Option<(u32, Navigation)>,
+}
+
+fn fixture_result(out: &[u8]) -> Option<&str> {
+    let text = core::str::from_utf8(out).ok()?;
+    (!text.is_empty() && text.len() <= 128 && !text.chars().any(char::is_control)).then_some(text)
+}
 
 fn col(c: Rgb) -> Color { Color::rgb(c.0, c.1, c.2) }
 
@@ -124,11 +157,12 @@ struct Tab {
     private: bool,
     pix: Vec<(String, Rc<Vec<u32>>)>,
     img_queue: Vec<String>,
+    fixture: Option<Fixture>,
 }
 
 impl Tab {
     fn new(id: u32, private: bool) -> Tab {
-        Tab { id, loading: None, nav: Nav::new(), doc: None, view: None, page: None, title: String::new(), private, pix: Vec::new(), img_queue: Vec::new() }
+        Tab { id, loading: None, nav: Nav::new(), doc: None, view: None, page: None, title: String::new(), private, pix: Vec::new(), img_queue: Vec::new(), fixture: None }
     }
     fn shown(&self) -> Option<&Doc> { self.view.as_ref().or(self.doc.as_ref()) }
 }
@@ -403,12 +437,56 @@ impl Surf {
     /// Nobody waits any more for what tab `i` was loading; the history is where it was before.
     fn leave(&mut self, cx: &mut Ctx, i: usize) {
         let t = &mut self.tabs[i];
+        if let Some((job, _)) = t.fixture.take().and_then(|f| f.job) { cx.platform().forget(job); }
         if let Some(l) = t.loading.take() {
             cx.platform().forget(l.job);
             for _ in 0..l.steps { t.nav.back(); }
             for _ in l.steps..0 { t.nav.forward(); }
         }
         self.drop_images(cx, i);
+    }
+
+    /// Only a literal address submitted by the user opens this fixture. A
+    /// fetched document, hyperlink, redirect or restored tab cannot start it.
+    fn open_fixture(&mut self, cx: &mut Ctx) {
+        self.save_scroll(cx);
+        let i = self.cur;
+        self.leave(cx, i);
+        let doc = doc_from_html(FIXTURE_URL, FIXTURE_HTML);
+        let fixture = Fixture { document: ScriptDocument::new(doc.dom.clone(), Budget::DEFAULT), job: None };
+        self.finish(cx, i, String::from(FIXTURE_URL), Mode::New, Ok(doc));
+        self.tabs[i].fixture = Some(fixture);
+        self.run_fixture(cx, false);
+    }
+
+    fn run_fixture(&mut self, cx: &mut Ctx, click: bool) {
+        let Some(fixture) = self.tabs[self.cur].fixture.as_mut() else { return };
+        if fixture.job.is_some() { return; }
+        let script = format!("const click = {};\n{}", if click { "true" } else { "false" }, FIXTURE_MODULE);
+        if let Some(job) = cx.platform().run_surf_fixture_module(script.as_bytes()) {
+            fixture.job = Some((job, fixture.document.navigation()));
+        } else {
+            self.set_status(cx, "Local JavaScript worker is unavailable.");
+        }
+    }
+
+    fn collect_fixture(&mut self, cx: &mut Ctx) {
+        for i in 0..self.tabs.len() {
+            let Some((job, nav)) = self.tabs[i].fixture.as_ref().and_then(|f| f.job) else { continue };
+            let Some((status, bytes)) = cx.platform().poll_bytes(job) else { continue };
+            let tab = &mut self.tabs[i];
+            let Some(fixture) = tab.fixture.as_mut() else { continue };
+            fixture.job = None;
+            let result = if status == 0 { fixture_result(&bytes) } else { None };
+            let applied = result.is_some_and(|text| fixture.document.set_text(nav, "result", text).is_ok());
+            if applied {
+                if let Some(doc) = tab.doc.as_mut() { doc.dom = fixture.document.document().clone(); }
+                tab.page = None;
+                if i == self.cur { self.relayout(cx); }
+            } else if i == self.cur {
+                self.set_status(cx, "Local JavaScript fixture did not produce a valid result.");
+            }
+        }
     }
 
     fn drop_images(&mut self, cx: &mut Ctx, i: usize) {
@@ -785,7 +863,13 @@ impl Surf {
     fn activate(&mut self, cx: &mut Ctx, id: usize) {
         if (id as u32) < FIELD_HIT {
             let href = self.tab().page.as_ref().and_then(|p| p.links.get(id)).map(|l| l.href.clone());
-            if let Some(h) = href { self.go_to(cx, &h); }
+            if let Some(h) = href {
+                if self.tab().fixture.is_some() && self.tab().view.is_none() && h == FIXTURE_CLICK {
+                    self.run_fixture(cx, true);
+                } else {
+                    self.go_to(cx, &h);
+                }
+            }
             return;
         }
         let i = id - FIELD_HIT as usize;
@@ -1095,7 +1179,11 @@ impl Application for Surf {
     fn event(&mut self, cx: &mut Ctx, win: WinId, ev: &AppEvent) {
         if win != self.win && win != 0 { return; }
         match ev {
-            AppEvent::CloseRequested => { self.save_profile(cx); cx.close_window(self.win) }
+            AppEvent::CloseRequested => {
+                for i in 0..self.tabs.len() { self.leave(cx, i); }
+                self.save_profile(cx);
+                cx.close_window(self.win)
+            }
             AppEvent::Resized(..) => self.relayout(cx),
             AppEvent::Action(a) => match *a {
                 Action::Clicked(n) if n == self.back => self.history(cx, false),
@@ -1116,7 +1204,7 @@ impl Application for Surf {
                 Action::Submitted(n) if n == self.addr => {
                     let p = self.page_node;
                     let t = cx.ui(self.win).map(|u| { u.set_focus(Some(p)); String::from(u.text(n)) }).unwrap_or_default();
-                    self.go_to(cx, &t);
+                    if t.trim() == FIXTURE_URL { self.open_fixture(cx); } else { self.go_to(cx, &t); }
                 }
                 Action::Submitted(n) if n == self.find_field => self.step_match(cx, 1),
                 Action::TextChanged(n) if n == self.find_field => self.do_find(cx),
@@ -1130,6 +1218,7 @@ impl Application for Surf {
 
     fn tick(&mut self, cx: &mut Ctx) {
         if self.tabs.is_empty() || self.collect_page(cx) { return; }
+        self.collect_fixture(cx);
         let dark = is_dark(cx.theme());
         if dark != self.profile.system_dark {
             self.profile.system_dark = dark;

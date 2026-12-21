@@ -36,6 +36,12 @@ packages. Do not remove the native target or replace it with a Linux build.
   this preview to enter credentials or handle private browsing data.
 - `ports/surf-js` is a separately built and tested worker for controlled
   scripts; installing it alone does not enable JavaScript in the browser.
+  To exercise the one built-in demo, build the native C SDK, run
+  `bash ports/port.sh build surf-js` at the repository root, and install the
+  resulting worker on a disposable VM. Launch Surf from Desktop, type
+  `surf://js-fixture` in the address bar, and select **Run module click**.
+  The demo executes a bundled module only. It does not execute site scripts
+  or load imports, and it is not a React compatibility test.
 - When given the HTML snapshot from `ospab.org` by an isolated test server,
   Surf displayed its script-required notice. That was not a direct HTTPS
   visit in Surf. The test address is local to the test VM.

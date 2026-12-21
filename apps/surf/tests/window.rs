@@ -29,6 +29,7 @@ struct World {
     stuck: bool,
     asked: Vec<String>,
     forgotten: Vec<u32>,
+    modules: Vec<String>,
 }
 
 static WORLD: Mutex<Option<World>> = Mutex::new(None);
@@ -47,10 +48,22 @@ impl Platform for Fake {
         assert_eq!(argv[..2], ["surf", "--fetch"]);
         world(|w| { w.asked.push(argv[2].into()); Some(w.asked.len() as u32) })
     }
+    fn run_surf_fixture_module(&mut self, source: &[u8]) -> Option<u32> {
+        world(|w| {
+            w.modules.push(String::from_utf8(source.to_vec()).unwrap());
+            Some(1000 + w.modules.len() as u32)
+        })
+    }
     fn poll_bytes(&mut self, job: u32) -> Option<(i32, Vec<u8>)> {
         world(|w| {
             assert!(!w.forgotten.contains(&job), "a forgotten job is asked for");
             if w.stuck { return None; }
+            if job > 1000 {
+                let source = &w.modules[job as usize - 1001];
+                assert!(source.contains("export function render("));
+                let text = if source.starts_with("const click = true;") { "Test click output" } else { "Test entry output" };
+                return Some((0, text.as_bytes().into()));
+            }
             let url = w.asked[job as usize - 1].clone();
             Some(match w.web.get(&url) {
                 Some((0, _, why)) => (1, why.clone()),
@@ -192,6 +205,24 @@ impl Rig {
 }
 
 const FORM: &str = "<title>Form</title><h1>A form</h1><form action=/find><input name=a> <input name=b><input type=submit value=Go></form><img src=/pic.png>";
+
+#[test]
+fn module_fixture_requires_address_submission_and_forgets_left_jobs() {
+    let remote = "<title>Remote</title><p>Remote HTML has enough real prose to display without scripts and allow us to test the link.</p><a href='surf://js-fixture'>Open fixture</a><script>window.fake = 1</script>";
+    let mut r = Rig::new(&[("https://a.test/", 200, "text/html", remote)]);
+    r.go("https://a.test/");
+    r.click_text("Open fixture");
+    assert!(world(|w| w.modules.is_empty()));
+    r.go("surf://js-fixture");
+    assert!(r.page().contains("Test entry output"));
+    r.click_text("Run module click");
+    assert!(r.page().contains("Test click output"));
+    assert_eq!(world(|w| w.modules.len()), 2);
+    world(|w| w.stuck = true);
+    r.click_text("Run module click");
+    r.go("surf://welcome");
+    assert!(world(|w| w.forgotten.contains(&1003)));
+}
 
 #[test]
 fn start_page_and_fields() {

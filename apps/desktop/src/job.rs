@@ -17,6 +17,9 @@ struct Job {
     /// Exit status once the process has ended.
     done: Option<i32>,
     dropped: bool,
+    max_output: usize,
+    overflow: bool,
+    deadline_ns: Option<u64>,
 }
 
 /// What is kept of the output of a job. A web page is up to 1 MiB.
@@ -41,27 +44,50 @@ impl Jobs {
         let path = if name.contains('/') { String::from(name) } else {
             crate::shell::PROGRAM_DIRS.iter().map(|d| alloc::format!("{}/{}", d, name)).find(|p| liboos::fs::stat(p).is_some_and(|s| !s.is_dir))?
         };
-        let (input, no_input) = process::pipe().ok()?;
-        drop(no_input); // reading gives an end of input: a question is never waited for
-        let (out, w) = process::pipe().ok()?;
-        let _ = out.set_nonblocking(true);
         let env = crate::user::env();
+        self.spawn(&path, argv, &env.iter().map(String::as_str).collect::<Vec<_>>(), &[], MAX_OUTPUT, None)
+    }
+
+    pub fn run_surf_fixture_module(&mut self, source: &[u8]) -> Option<u32> {
+        const WORKER: &str = "/usr/bin/surf-js";
+        if source.is_empty() || source.len() > 4096
+            || self.list.iter().filter(|j| j.deadline_ns.is_some()).count() >= 4
+        { return None; }
+        // No PATH lookup, content-derived arguments, inherited fds, native
+        // application environment, or extra requested capabilities.
+        self.spawn(WORKER, &[WORKER, "--module"], &[], source, 16 * 1024,
+            Some(liboos::screen::clock_ns().saturating_add(4_000_000_000)))
+    }
+
+    fn spawn(&mut self, path: &str, argv: &[&str], env: &[&str], source: &[u8], max_output: usize, deadline_ns: Option<u64>) -> Option<u32> {
+        let next = self.next.checked_add(1)?;
+        let (input, writer) = process::pipe().ok()?;
+        // The entire fixture fits in the 16 KiB native pipe before spawn.
+        // A nonblocking write also fails closed if that capacity changes.
+        if !source.is_empty() {
+            writer.set_nonblocking(true).ok()?;
+            if writer.write(source).ok()? != source.len() { return None; }
+        }
+        drop(writer);
+        let (out, w) = process::pipe().ok()?;
+        out.set_nonblocking(true).ok()?;
         let pid = process::spawn_with(&SpawnOptions {
-            path: &path,
+            path,
             args: argv,
-            env: &env.iter().map(String::as_str).collect::<Vec<_>>(),
+            env,
             fd_map: &[(0, input.as_raw()), (1, w.as_raw()), (2, w.as_raw())],
             inherit: false,
             caps: 0,
         }).ok()?;
-        self.next += 1;
-        self.list.push(Job { id: self.next, pid, out, text: Vec::new(), done: None, dropped: false });
+        self.next = next;
+        self.list.push(Job { id: next, pid, out, text: Vec::new(), done: None, dropped: false, max_output, overflow: false, deadline_ns });
         Some(self.next)
     }
 
     /// Read what the jobs have written and notice which have ended. Once per frame.
     pub fn pump(&mut self) {
         let mut buf = [0u8; 4096];
+        let now = liboos::screen::clock_ns();
         for j in self.list.iter_mut().filter(|j| j.done.is_none()) {
             // The status first: what is read after the process ended is all of its output.
             let ended = match process::wait(Some(j.pid), true) {
@@ -69,11 +95,29 @@ impl Jobs {
                 Ok(Some((_, s))) => Some(s.code().unwrap_or(-1)),
                 Err(_) => Some(-1),
             };
+            let expired = j.deadline_ns.is_some_and(|t| now >= t);
+            if expired || (j.deadline_ns.is_some() && j.dropped) {
+                if ended.is_none() { let _ = liboos::sys::proc_signal(j.pid, 9); }
+                j.overflow = true;
+                j.text.clear();
+            }
+            let mut chunks = 0;
             while let Ok(n) = j.out.read(&mut buf) {
                 if n == 0 { break; }
-                if j.text.len() < MAX_OUTPUT { j.text.extend_from_slice(&buf[..n]); }
+                if !j.dropped && !j.overflow {
+                    if n > j.max_output.saturating_sub(j.text.len()) {
+                        j.text.clear();
+                        j.overflow = true;
+                    } else {
+                        j.text.extend_from_slice(&buf[..n]);
+                    }
+                }
+                chunks += 1;
+                // The worker can fill at most a 16 KiB native pipe after
+                // exit. Until then, never let one producer stall a frame.
+                if j.deadline_ns.is_some() && chunks == 8 { break; }
             }
-            j.done = ended;
+            j.done = ended.map(|code| if j.overflow { -1 } else { code });
             if j.dropped { j.text.clear(); }
         }
         self.list.retain(|j| !(j.dropped && j.done.is_some()));
