@@ -92,3 +92,39 @@ With a built AETERNA C SDK, repeat the same compile with `scripts/oos-cc`
 instead of `cc`, name the binary `wllaunch`, and boot it from an offline
 QEMU disposable read-only test disk. Expect three PASS lines: granted launch
 channel, missing endpoint rejected, closed connection rejected.
+
+## POSIX shared mapping gate (separate from M1)
+
+`m2-posix-shared-map.c` tests the shared-storage semantics required by
+`wl_shm`, not whether `mmap` returned a non-error pointer. The client and
+the parent independently map the same ordinary file in a temporary
+directory. The child signals that it really observed the original byte;
+only then does the parent overwrite the last byte in its own mapping and
+signal the child to reread. The parent compares its own updated value, the
+child's reported value and a direct read of the backing file. An ordinary
+Linux control requires all three values to change from 42 to 88. No
+`msync` is necessary to observe shared storage before testing durability.
+
+From the repository root:
+
+```sh
+cc -std=c17 -O2 -Wall -Wextra -Werror tests/wayland/m2-posix-shared-map.c -o /tmp/wl-map
+timeout 10s /tmp/wl-map
+scripts/oos-cc -std=c17 -O2 -Wall -Wextra -Werror tests/wayland/m2-posix-shared-map.c -o wlmap
+```
+
+On exact `cece058`, run `/mnt/probe/wlmap --expect-private` using an offline
+QEMU guest with a read-only test image. This option succeeds **only if** it
+reproduces the known current blocker (88/42/42, not 88/88/88), and is not
+the release acceptance mode. Both modes use a short-lived file under
+`/tmp` and unlink it. Nothing is written to the read-only virtual test
+media. The fixture does not test FD transfer, native handle-sharing,
+graphics output, or libwayland itself.
+
+The current `libc/overlay/src/oos/oos_misc.c::__mmap` allocates pages and
+reads file contents into the caller's mapping; `MAP_SHARED` does not
+change that path. The file-descriptor interface must operate on genuinely
+shared backing storage, with correct rights, size and lifetime. Keep
+native `liboos::mem::MemoryRegion` as a distinct capability API until the
+POSIX FD bridge really provides those guarantees. Until then, no
+`wl_shm` global should be advertised based on a successful `mmap` call.
