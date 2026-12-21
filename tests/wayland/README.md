@@ -203,3 +203,34 @@ forbids export without TRANSFER, and checks for final frames or object leaks.
 This bridge does not change public file `mmap(MAP_SHARED)`, add Unix
 `SCM_RIGHTS`, add a general memfd implementation, enable upstream
 libwayland, or provide Wayland peer credentials.
+
+## POSIX shared views of opt-in data descriptors
+
+The C library routes `mmap(NULL, len, prot, MAP_SHARED, fd, off)` through
+native syscall 249 only when `fd` is the exported anonymous MemoryData type.
+The data descriptor still comes solely from native export, and must already
+have the requested read or read/write rights. Offsets must be page-aligned,
+lengths nonzero, and the rounded extent must fit the backing object. The
+kernel sets NX independently of libc. `MAP_PRIVATE`, fixed mapping, address
+hints and executable protections on this descriptor are unsupported. No
+support is added for shared regular-file mappings, resizable files,
+`SCM_RIGHTS` or upstream Wayland. In particular this is not a general
+`memfd_create` ABI; existing memory protection or resize calls are not
+enhanced by this step.
+
+`munmap` of a typed view must cover the whole rounded extent; partial and
+mixed-range removals are rejected without changing the existing mapping.
+The VMA owns its backing reference after its descriptor closes. Legacy
+`munmap` drops none of these tracked views through its page-table walk,
+even if another thread publishes one between classification and the walk.
+The guard uses a software page-table flag only on this new mapping type,
+so it does not change legacy unmap handling for other pages.
+
+Build `m2-posix-memory-fd.c` with `scripts/oos-cc` against the matching C SDK.
+Run the resulting `wlposix` in an offline native guest from read-only media.
+It uses native export and explicit child FD inheritance but public `mmap`
+and `munmap` for both data views. The parent checks partial unmap rejection
+and a short-length mapping; the child updates shared data after its last
+descriptor closes, and both full mappings are removed using `munmap`.
+Also rerun `m2-posix-shared-map.c --expect-private` to confirm that the original
+regular-file snapshot behavior was unchanged by this narrowly typed path.

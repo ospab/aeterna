@@ -35,6 +35,7 @@ extern "C" {
 #define OOS_SYS_WAITPID       32
 #define OOS_SYS_MMAP          40
 #define OOS_SYS_MUNMAP        41
+#define OOS_SYS_MEM_FD_MAP_POSIX 249
 #define OOS_SYS_UPTIME        51
 #define OOS_SYS_CLOCK_NS      270
 #define OOS_SYS_FS_READDIR    297

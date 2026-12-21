@@ -79,6 +79,7 @@ MmioRegion, Interrupt, IoPortRange и Resource (см. ниже). Объект ж
 | 246 | mem_map_range | h, смещение и длина в байтах, READ или READ&#124;WRITE → адрес (только анонимная память, выравнивание на страницу, NX) |
 | 247 | mem_fd_export | h, READ или READ/WRITE → нативный дескриптор с close-on-exec (требуется TRANSFER) |
 | 248 | mem_fd_map | fd, смещение и длина в байтах, READ или READ/WRITE → отображение анонимных данных (выравнивание на страницу, NX) |
+| 249 | mem_fd_map_posix | дескриптор MemoryData, смещение, длина, READ или READ/WRITE → общее отображение POSIX (NX) |
 | 250 | irq_bind | irq (READ), notification (WRITE), bits → 0 |
 | 251 | irq_ack | irq (WRITE) → 0; снимает маску с линии |
 | 252 | ioport_enable | h (READ+WRITE) → 0; порты становятся доступны для IN/OUT |

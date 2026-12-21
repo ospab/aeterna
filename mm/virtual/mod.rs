@@ -69,6 +69,8 @@ pub const FLAG_NX:        u64 = 1 << 63;
 /// address space and is freed with it. Pages without it (e.g. shared kernel text
 /// mapped for tests, device memory) are only unmapped, never freed.
 pub const FLAG_OWNED:     u64 = 1 << 9;
+/// Lifetime is managed by the object subsystem, not generic POSIX unmap.
+pub const FLAG_POSIX_VIEW: u64 = 1 << 10;
 
 /// Mask to extract the physical address from a page table entry
 /// Bits 12..51 hold the 4K-aligned physical frame address
@@ -368,6 +370,15 @@ pub fn unmap_page(pml4_phys: u64, virt: u64) -> Option<u64> {
 
 /// Like `unmap_page`, but also returns the flags the mapping had (e.g. `FLAG_OWNED`).
 pub fn unmap_page_entry(pml4_phys: u64, virt: u64) -> Option<(u64, u64)> {
+    unmap_page_with_flags(pml4_phys, virt, 0)
+}
+
+/// Legacy munmap must not detach a concurrently published POSIX data view.
+pub fn unmap_page_outside_posix_view(pml4_phys: u64, virt: u64) -> Option<(u64, u64)> {
+    unmap_page_with_flags(pml4_phys, virt, FLAG_POSIX_VIEW)
+}
+
+fn unmap_page_with_flags(pml4_phys: u64, virt: u64, forbidden: u64) -> Option<(u64, u64)> {
     let _pt = PT_LOCK.lock();
     let i4 = pml4_index(virt);
     let i3 = pdpt_index(virt);
@@ -392,6 +403,7 @@ pub fn unmap_page_entry(pml4_phys: u64, virt: u64) -> Option<(u64, u64)> {
 
         let phys = pt.entries[i1].addr();
         let flags = pt.entries[i1].flags();
+        if flags & forbidden != 0 { return None; }
         pt.entries[i1].clear();
         Some((phys, flags))
     }

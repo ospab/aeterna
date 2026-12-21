@@ -267,6 +267,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (246, |a| objects::mem_map_range(a.arg1, a.arg2, a.arg3, a.arg4)),
     (247, |a| objects::mem_fd_export(a.arg1, a.arg2)),
     (248, |a| objects::mem_fd_map(a.arg1, a.arg2, a.arg3, a.arg4)),
+    (249, |a| objects::mem_fd_map_posix(a.arg1, a.arg2, a.arg3, a.arg4)),
     (250, |a| objects::irq_bind(a.arg1, a.arg2, a.arg3)),
     (251, |a| objects::irq_ack(a.arg1)),
     (252, |a| objects::ioport_enable(a.arg1)),
@@ -1189,6 +1190,11 @@ fn syscall_munmap(addr: u64, size: u64) -> i64 {
         None => return SyscallError::NotSupported as i64,
     };
     let pages = (size + FRAME_SIZE - 1) / FRAME_SIZE;
+    match crate::core::object::posix_unmap_view(addr, pages) {
+        Ok(true) => return SyscallError::Success as i64,
+        Err(e) => return e,
+        Ok(false) => {}
+    }
     let freed = unmap_user_pages(cr3, addr, pages);
     let pid = crate::core::scheduler::current_pid();
     crate::core::scheduler::sub_memory_usage(pid, freed * FRAME_SIZE);
@@ -1207,12 +1213,14 @@ fn unmap_user_pages(cr3: u64, base: u64, pages: u64) -> u64 {
     let batched = owned.try_reserve(pages.min(1 << 16) as usize).is_ok();
     for i in 0..pages {
         let va = base + i * physical::FRAME_SIZE;
-        if let Some((phys, flags)) = vmm::unmap_page_entry(cr3, va) {
+        // Check the view tag while holding the PTE lock. If another thread
+        // mapped shared backing after the object-table check, this legacy
+        // page walk must not detach that tracked view.
+        if let Some((phys, flags)) = vmm::unmap_page_outside_posix_view(cr3, va) {
             if current {
                 vmm::invlpg(va);
             }
-            // Only frames the process owns go back to the allocator; shared ones
-            // (e.g. kernel text mapped for tests) are just unmapped.
+            // As before, only frames owned by the process are freed here.
             if flags & vmm::FLAG_OWNED != 0 {
                 if batched && owned.len() < owned.capacity() {
                     owned.push(phys);

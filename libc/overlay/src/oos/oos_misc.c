@@ -94,6 +94,17 @@ int sched_yield(void)
 void *__mmap(void *start, size_t len, int prot, int flags, int fd, off_t off)
 {
 	if (len == 0 || len >= PTRDIFF_MAX) { errno = len ? ENOMEM : EINVAL; return MAP_FAILED; }
+	if (!(flags & MAP_ANONYMOUS) && __oos_fdkind(fd) == OOS_KIND_MEMORY_DATA) {
+		/* Only the anonymous data descriptor has shared file-backed semantics. */
+		if (flags != MAP_SHARED || start || (prot != PROT_READ && prot != (PROT_READ | PROT_WRITE))) {
+			errno = ENOTSUP;
+			return MAP_FAILED;
+		}
+		if (off < 0) { errno = EINVAL; return MAP_FAILED; }
+		long result = oos_syscall4(OOS_SYS_MEM_FD_MAP_POSIX, fd, off, len, prot);
+		if (result < 0) { oos_ret(result, ENODEV); return MAP_FAILED; }
+		return (void *)result;
+	}
 	if (flags & MAP_FIXED) { errno = ENOMEM; return MAP_FAILED; }
 	long r = oos_syscall3(OOS_SYS_MMAP, 0, len, 0);
 	if (r <= 0) { errno = ENOMEM; return MAP_FAILED; }
@@ -125,8 +136,7 @@ weak_alias(__mmap, mmap);
 
 int __munmap(void *start, size_t len)
 {
-	oos_syscall2(OOS_SYS_MUNMAP, (long)start, len);
-	return 0;
+	return oos_ret(oos_syscall2(OOS_SYS_MUNMAP, (long)start, len), EINVAL);
 }
 weak_alias(__munmap, munmap);
 

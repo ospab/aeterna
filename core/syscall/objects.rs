@@ -219,6 +219,15 @@ pub fn mem_fd_export(h: u64, prot: u64) -> i64 {
 
 // 248: mem_fd_map(fd, off, len, prot) -> user address
 pub fn mem_fd_map(fd: u64, off: u64, len: u64, prot: u64) -> i64 {
+    map_memory_fd(fd, off, len, prot, false)
+}
+
+// 249: POSIX shared mapping of typed anonymous data descriptors only.
+pub fn mem_fd_map_posix(fd: u64, off: u64, len: u64, prot: u64) -> i64 {
+    map_memory_fd(fd, off, len, prot, true)
+}
+
+fn map_memory_fd(fd: u64, off: u64, len: u64, prot: u64, posix: bool) -> i64 {
     if prot > u32::MAX as u64 {
         return SyscallError::InvalidArgument as i64;
     }
@@ -228,7 +237,7 @@ pub fn mem_fd_map(fd: u64, off: u64, len: u64, prot: u64) -> i64 {
     let crate::core::fd::Kind::MemoryData(mem) = &ofd.kind else {
         return SyscallError::WrongType as i64;
     };
-    ret(object::mem_fd_map(mem, off, len, prot as u32).map(|addr| addr as i64))
+    ret(object::mem_fd_map(mem, off, len, prot as u32, posix).map(|addr| addr as i64))
 }
 
 // 250: irq_bind(irq, notification, bits)

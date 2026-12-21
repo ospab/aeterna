@@ -529,6 +529,7 @@ struct Mapping {
     va: u64,
     pages: u64,
     obj: ObjId,
+    posix: bool,
 }
 
 /// Everything a process holds through kernel objects: its handles, the memory objects it
@@ -1088,7 +1089,7 @@ pub fn mem_map_range(h: Handle, off: u64, len: u64, p: u32) -> Res<u64> {
 fn map_memory(h: Handle, p: u32, range: Option<(u64, u64)>) -> Res<u64> {
     let _g = OBJ.lock();
     let (id, _) = lookup_mem(h, map_rights(p)?)?;
-    map_memory_locked(id, p, range)
+    map_memory_locked(id, p, range, false)
 }
 
 fn map_rights(p: u32) -> Res<u32> {
@@ -1155,7 +1156,7 @@ pub fn mem_fd_export(h: Handle, p: u32) -> Res<usize> {
 
 /// Only called with an OFD borrowed from the current FD table. A live OFD
 /// pins the backing object while this acquires the separate VMA reference.
-pub fn mem_fd_map(mem: &MemoryFd, off: u64, len: u64, p: u32) -> Res<u64> {
+pub fn mem_fd_map(mem: &MemoryFd, off: u64, len: u64, p: u32, posix: bool) -> Res<u64> {
     if p != prot::READ && p != (prot::READ | prot::WRITE) {
         return Err(E::InvalidArgument as i64);
     }
@@ -1163,12 +1164,18 @@ pub fn mem_fd_map(mem: &MemoryFd, off: u64, len: u64, p: u32) -> Res<u64> {
     if mem.rights & need != need {
         return Err(E::PermissionDenied as i64);
     }
+    let len = if posix {
+        if len == 0 { return Err(E::InvalidArgument as i64); }
+        len.checked_add(PAGE - 1).ok_or(E::InvalidArgument as i64)? & !(PAGE - 1)
+    } else {
+        len
+    };
     let _g = OBJ.lock();
-    map_memory_locked(mem.obj, p, Some((off, len)))
+    map_memory_locked(mem.obj, p, Some((off, len)), posix)
 }
 
 /// Requires OBJ to be held; the caller holds a reference and checked rights.
-fn map_memory_locked(id: ObjId, p: u32, range: Option<(u64, u64)>) -> Res<u64> {
+fn map_memory_locked(id: ObjId, p: u32, range: Option<(u64, u64)>, posix: bool) -> Res<u64> {
     use crate::mm::r#virtual as vmm;
     let cr3 = scheduler::current_user_cr3().ok_or(E::NotSupported as i64)?;
     let m = mem_of(id);
@@ -1198,6 +1205,9 @@ fn map_memory_locked(id: ObjId, p: u32, range: Option<(u64, u64)>) -> Res<u64> {
 
     // Not FLAG_OWNED: the frames belong to the object, not to the address space.
     let mut flags = vmm::FLAG_USER;
+    if posix {
+        flags |= vmm::FLAG_POSIX_VIEW;
+    }
     if p & prot::WRITE != 0 {
         flags |= vmm::FLAG_WRITABLE;
     }
@@ -1218,7 +1228,7 @@ fn map_memory_locked(id: ObjId, p: u32, range: Option<(u64, u64)>) -> Res<u64> {
             return Err(E::OutOfMemory as i64);
         }
     }
-    cur_table().maps.push(Mapping { va, pages, obj: id });
+    cur_table().maps.push(Mapping { va, pages, obj: id, posix });
     ref_add(id, 0);
     if !device {
         scheduler::add_memory_usage(scheduler::current_pid(), pages * PAGE);
@@ -1229,10 +1239,33 @@ fn map_memory_locked(id: ObjId, p: u32, range: Option<(u64, u64)>) -> Res<u64> {
 /// mem_unmap(addr): remove a mapping made by mem_map; `addr` is the address it returned.
 pub fn mem_unmap(addr: u64) -> Res<()> {
     let _g = OBJ.lock();
-    use crate::mm::r#virtual as vmm;
     let t = cur_table();
     let i = t.maps.iter().position(|m| m.va == addr).ok_or(E::InvalidArgument as i64)?;
-    let m = t.maps.remove(i);
+    unmap_memory_locked(t.maps.remove(i));
+    Ok(())
+}
+
+/// POSIX-style unmap is deliberately whole-view-only for native data FDs.
+/// Returns false for disjoint legacy ranges, which unmap only owned pages.
+pub fn posix_unmap_view(addr: u64, pages: u64) -> Res<bool> {
+    let end = pages.checked_mul(PAGE).and_then(|n| addr.checked_add(n))
+        .ok_or(E::InvalidArgument as i64)?;
+    let _g = OBJ.lock();
+    let t = cur_table();
+    let Some(i) = t.maps.iter().position(|m| m.posix && m.va < end && addr < m.va + m.pages * PAGE) else {
+        return Ok(false);
+    };
+    let m = &t.maps[i];
+    if m.va != addr || m.pages != pages {
+        return Err(E::InvalidArgument as i64);
+    }
+    unmap_memory_locked(t.maps.remove(i));
+    Ok(true)
+}
+
+/// Requires OBJ and ownership of the removed record.
+fn unmap_memory_locked(m: Mapping) {
+    use crate::mm::r#virtual as vmm;
     if let Some(cr3) = scheduler::current_user_cr3() {
         for k in 0..m.pages {
             let va = m.va + k * PAGE;
@@ -1248,7 +1281,6 @@ pub fn mem_unmap(addr: u64) -> Res<()> {
         scheduler::sub_memory_usage(scheduler::current_pid(), m.pages * PAGE);
     }
     unref(m.obj, 0);
-    Ok(())
 }
 
 // ─── Interrupts ──────────────────────────────────────────────────────────────────────
