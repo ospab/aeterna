@@ -274,6 +274,7 @@ pub struct Desktop {
 
     markers: Vec<Marker>,
     cells: Vec<(Cell, Rect, String)>,
+    cell_hint: Option<(Rect, String)>,
     hover_marker: Option<WinId>,
     hover_cell: Option<Cell>,
     notice: Option<(String, u64)>,
@@ -293,7 +294,7 @@ impl Desktop {
             grab: None, capture: None, hover_win: None, damage: Damage::new(),
             cx: 0.0, cy: 0.0, inv: 1.0, to_cx: 0.0, to_cy: 0.0, to_inv: 1.0, last_tick: 0,
             prompt: None, gate: None, next_place: None, held_dir: None, aet_down: false, aet_combo: false, cycle: None, last_click: None,
-            markers: Vec::new(), cells: Vec::new(), hover_marker: None, hover_cell: None, notice: None,
+            markers: Vec::new(), cells: Vec::new(), cell_hint: None, hover_marker: None, hover_cell: None, notice: None,
             style: style::DEFAULT, backdrop: None, backdrop_old: true,
         };
         d.damage.max_rects = 32;
@@ -1490,6 +1491,24 @@ impl Desktop {
         out
     }
 
+    fn layout_cell_hint(&self, text: &mut TextEngine, theme: &Theme) -> Option<(Rect, &str)> {
+        let (cell, r, title) = self.cells.iter().find(|c| Some(c.0) == self.hover_cell)?;
+        let hint = match cell {
+            Cell::Open => "Open a program or a file",
+            Cell::Window(_) => title,
+            Cell::MoreWindows => "See all windows",
+            Cell::Place if self.focused().is_some() => "Go to the active window",
+            Cell::Place => "Go to the middle of the desk",
+            Cell::Scale if self.overview() => "Back to the active window",
+            Cell::Scale => "See the whole desk",
+            Cell::Clock => "Time settings",
+        };
+        let st = theme.text.small;
+        let w = (text.measure(st.font, st.size, hint) + 16).min((self.width - 10).max(16));
+        let x = (r.x + (r.w - w) / 2).clamp(5, (self.width - 5 - w).max(5));
+        Some((Rect::new(x, r.y - 26, w, 22), hint))
+    }
+
     /// Composite every damaged area. Returns the changed screen rectangles.
     pub fn render(&mut self, text: &mut TextEngine, theme: &Theme) -> Vec<Rect> {
         if self.backdrop_old {
@@ -1501,6 +1520,14 @@ impl Desktop {
         if cells != self.cells {
             for c in self.cells.iter().chain(cells.iter()) { self.damage.add(c.1); }
             self.cells = cells;
+        }
+        // A keyboard-driven title change updates the task cell, not the
+        // hint above it. Erase the previous hint as well as painting the new one.
+        let hint = self.layout_cell_hint(text, theme);
+        if hint != self.cell_hint.as_ref().map(|(r, title)| (*r, title.as_str())) {
+            let hint = hint.map(|(r, title)| (r, String::from(title)));
+            for (r, _) in self.cell_hint.iter().chain(hint.iter()) { self.damage.add(*r); }
+            self.cell_hint = hint;
         }
         let markers = if self.gate.is_some() { Vec::new() } else { self.layout_markers(text, theme) };
         if markers != self.markers {
@@ -1675,21 +1702,9 @@ impl Desktop {
             }
             text.draw_mono(c, x, r.y + (r.h - lh) / 2, MONO, 12, col.text, s);
         }
-        if let Some((cell, r, _)) = self.cells.iter().find(|x| Some(x.0) == self.hover_cell) {
-            let hint = match cell {
-                Cell::Open => "Open a program or a file",
-                Cell::Window(id) => self.window(*id).map_or("Go to window", |w| w.title.as_str()),
-                Cell::MoreWindows => "See all windows",
-                Cell::Place if self.focused().is_some() => "Go to the active window",
-                Cell::Place => "Go to the middle of the desk",
-                Cell::Scale if self.overview() => "Back to the active window",
-                Cell::Scale => "See the whole desk",
-                Cell::Clock => "Time settings",
-            };
+        if let Some((b, hint)) = &self.cell_hint {
             let st = theme.text.small;
-            let w = (text.measure(st.font, st.size, hint) + 16).min((self.width - 10).max(16));
-            let b = Rect::new((r.x + (r.w - w) / 2).clamp(5, (self.width - 5 - w).max(5)), r.y - 26, w, 22);
-            c.fill_rect(b, col.text);
+            c.fill_rect(*b, col.text);
             let lh = text.metrics(st.font, st.size).height;
             text.draw_ellipsis(c, b.x + 8, b.y + (b.h - lh) / 2, b.w - 16, st.font, st.size, col.bg1, hint);
         }
@@ -1884,6 +1899,36 @@ mod tests {
         assert_eq!(t.d.focused(), Some(dialog));
         let button = t.d.cells.iter().find(|x| x.0 == Cell::Window(owner)).unwrap().1;
         assert_eq!(t.d.back.pixel(button.x + 3, button.y + 3), DAY.color.mark.premul());
+    }
+
+    #[test]
+    fn hovered_task_title_repaints_when_keyboard_navigation_shortens_it() {
+        let mut t = Rig::new();
+        let id = t.open(660, 440, None);
+        let old = "Files — a much longer directory name";
+        t.bus.to_server.push_back(ToServer::SetTitle { id, title: old.into() });
+        t.d.apply(&mut t.bus, &DAY);
+        t.d.render(&mut t.text, &DAY);
+        let r = t.d.cells.iter().find(|c| c.0 == Cell::Window(id)).unwrap().1;
+        let st = DAY.text.small;
+        let width = t.text.measure(st.font, st.size, old) + 16;
+        let tip_left = (r.x + (r.w - width) / 2).max(5);
+        let edge = (tip_left + width - 2, r.y - 24);
+        let background = t.d.back.pixel(edge.0, edge.1);
+        assert_ne!(background, DAY.color.text.premul());
+
+        let Point { x, y } = r.center();
+        t.d.handle(&Event::PointerMove { x, y }, &mut t.bus, &mut t.text, &DAY);
+        t.d.render(&mut t.text, &DAY);
+        assert_eq!(t.d.back.pixel(edge.0, edge.1), DAY.color.text.premul());
+
+        // Files updates its title after keyboard navigation. There is no
+        // pointer move to accidentally invalidate the old, wider hint.
+        t.bus.to_server.push_back(ToServer::SetTitle { id, title: "Files — /".into() });
+        t.d.apply(&mut t.bus, &DAY);
+        t.d.render(&mut t.text, &DAY);
+        assert_eq!(t.d.back.pixel(edge.0, edge.1), background);
+        assert_eq!(t.d.back.pixel(x, edge.1), DAY.color.text.premul());
     }
 
     #[test]
