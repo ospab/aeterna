@@ -56,6 +56,8 @@ jobs:
           sudo apt-get install -y clang lld llvm xorriso dosfstools mtools nasm cmake pkg-config meson ninja-build qemu-system-x86
           rustup toolchain install nightly --profile minimal --component rust-src
       - name: Build native packages
+        env:
+          MUSL_URL: https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.5.orig.tar.gz
         run: |
           bash scripts/build-libc.sh
           bash apps/c-examples/build.sh

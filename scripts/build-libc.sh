@@ -16,12 +16,12 @@
 # There is no Linux system call translation: the library calls the ospab.os kernel directly
 # (docs/en/dev/c-programs.md).
 # Output (ignored by git): sysroot/include, sysroot/lib/{libc.a,crt1.o,crti.o,crtn.o,oos.ld}.
-# Env: CC (default clang), OOS_JOBS, MUSL_TARBALL (path to a local musl-1.2.5.tar.gz).
+# Env: CC (default clang), OOS_JOBS, MUSL_TARBALL (local archive), MUSL_URL (mirror).
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VER=1.2.5
 SHA256=a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
-URL="https://musl.libc.org/releases/musl-$VER.tar.gz"
+URL="${MUSL_URL:-https://musl.libc.org/releases/musl-$VER.tar.gz}"
 TP="$ROOT/third_party"
 TARBALL="${MUSL_TARBALL:-$TP/musl-$VER.tar.gz}"
 SRC="${OOS_WORK:-$TP/musl-src}"   # OOS_WORK=/tmp/musl-src builds much faster inside WSL
