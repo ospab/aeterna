@@ -264,6 +264,7 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (243, |a| objects::mem_create_contig(a.arg1, a.arg2, a.arg3)),
     (244, |a| objects::mem_phys(a.arg1)),
     (245, |a| objects::mem_size(a.arg1)),
+    (246, |a| objects::mem_map_range(a.arg1, a.arg2, a.arg3, a.arg4)),
     (250, |a| objects::irq_bind(a.arg1, a.arg2, a.arg3)),
     (251, |a| objects::irq_ack(a.arg1)),
     (252, |a| objects::ioport_enable(a.arg1)),

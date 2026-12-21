@@ -42,6 +42,7 @@ pub mod nr {
     pub const MEM_CREATE_CONTIG: u64 = 243;
     pub const MEM_PHYS: u64 = 244;
     pub const MEM_SIZE: u64 = 245;
+    pub const MEM_MAP_RANGE: u64 = 246;
     pub const IRQ_BIND: u64 = 250;
     pub const IRQ_ACK: u64 = 251;
     pub const IOPORT_ENABLE: u64 = 252;

@@ -45,6 +45,14 @@ impl core::ops::BitOr for Prot {
 #[derive(Debug, PartialEq, Eq)]
 pub struct MemoryRegion(pub Handle);
 
+/// Permitted protections of an anonymous shared-data view. Such views are
+/// never executable and do not support remapping, resizing or partial unmap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DataAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
 impl MemoryRegion {
     /// New zeroed region of `size` bytes (rounded up to whole pages, at most 64 MiB).
     /// The handle has READ, WRITE, MAP, DUP and TRANSFER.
@@ -80,6 +88,20 @@ impl MemoryRegion {
         let size = self.size()?;
         let r = unsafe { sys::syscall3(nr::MEM_MAP, self.0.raw() as u64, 0, prot.0 as u64) };
         check(r).map(|a| Mapping { addr: a as usize, size, prot })
+    }
+
+    /// Map an exact, non-empty page-aligned range in an anonymous region.
+    /// The kernel validates backing type, extent and existing MAP/READ/WRITE
+    /// rights before installing an NX mapping of the shared backing pages.
+    pub fn map_range(&self, off: usize, len: usize, access: DataAccess) -> Result<Mapping> {
+        let prot = match access {
+            DataAccess::ReadOnly => Prot::READ,
+            DataAccess::ReadWrite => Prot::RW,
+        };
+        let r = unsafe {
+            sys::syscall4(nr::MEM_MAP_RANGE, self.0.raw() as u64, off as u64, len as u64, prot.0 as u64)
+        };
+        check(r).map(|a| Mapping { addr: a as usize, size: len, prot })
     }
 }
 

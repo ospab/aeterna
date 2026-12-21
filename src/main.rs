@@ -1000,6 +1000,16 @@ fn ring3_self_test() {
         serial_line!("[RING3] mem read-only writer: exit {:?} (expected killed = {})", ro_killed, EXIT_KILLED);
         check("mem: write to read-only map killed", ro_killed == Some(Some(EXIT_KILLED)));
 
+        let range_ro_killed = object::kernel_new_memory(8192).and_then(|region| {
+            let page = object::kernel_memory_page(region, 1)?;
+            unsafe { core::ptr::write_volatile(page, 0x5C) };
+            let pid = spawn("memrange", MEMTEST, &["memtest", "range-rowrite"],
+                &[(region, rights::READ | rights::MAP)])?;
+            Some(wait_pid_timeout(pid, 500))
+        });
+        serial_line!("[RING3] mem range read-only writer: exit {:?}", range_ro_killed);
+        check("mem: write to read-only range killed", range_ro_killed == Some(Some(EXIT_KILLED)));
+
         // DMA: contiguous region with PHYS, only with a DMA Resource handle.
         let dma = object::kernel_new_resource(resource::DMA).and_then(|res| {
             let pid = spawn("memdma", MEMTEST, &["memtest", "contig"],

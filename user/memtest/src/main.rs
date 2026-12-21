@@ -17,7 +17,8 @@ extern crate alloc;
 
 use liboos::hw::Resource;
 use liboos::ipc::{Channel, Error, Handle, Message, ObjectType, Rights};
-use liboos::mem::{self, MemoryRegion, Prot};
+use liboos::mem::{self, DataAccess, MemoryRegion, Prot};
+use liboos::sys::{self, nr};
 use liboos::println;
 
 liboos::entry!(main);
@@ -41,6 +42,7 @@ fn main(args: liboos::Args) -> i32 {
         Some("server") => server(),
         Some("client") => client(),
         Some("rowrite") => rowrite(),
+        Some("range-rowrite") => range_rowrite(),
         Some("contig") => contig(),
         Some("mmio") => mmio(args.get(2).unwrap_or("")),
         _ => 100,
@@ -143,6 +145,38 @@ fn client() -> i32 {
     check!(w, 8, MemoryRegion::create(0).err() == Some(Error::InvalidArgument));
     check!(w, 8, MemoryRegion::create(1 << 40).err() == Some(Error::InvalidArgument));
 
+    // 10: inspect the peer's update through only the second page.
+    let second = match region.map_range(4096, 4096, DataAccess::ReadOnly) {
+        Ok(v) => v,
+        Err(_) => return 10,
+    };
+    check!(w, 10, second.len() == 4096 && eq(&second, 16, b"server:hi"));
+    check!(w, 10, second.unmap().is_ok());
+
+    // 11: overlapping views of a fresh immutable-size region. Closing handles
+    // and unmapping one view must not invalidate the remaining view.
+    let r3 = match MemoryRegion::create(3 * 4096) { Ok(r) => r, Err(_) => return 11 };
+    let a = match r3.map_range(0, 8192, DataAccess::ReadWrite) { Ok(m) => m, Err(_) => return 11 };
+    let ro = match r3.duplicate(Rights::MAP | Rights::READ) { Ok(r) => r, Err(_) => return 11 };
+    let b = match ro.map_range(4096, 8192, DataAccess::ReadOnly) { Ok(m) => m, Err(_) => return 11 };
+    check!(w, 11, a.len() == 8192 && b.len() == 8192 && !b.writable());
+    check!(w, 11, ro.map_range(0, 4096, DataAccess::ReadWrite).err() == Some(Error::PermissionDenied));
+    a.write::<u8>(4096, 0xD5);
+    check!(w, 11, b.read::<u8>(0) == 0xD5 && b.read::<u8>(4096) == 0);
+
+    // Every malformed range fails before acquiring a new mapping. Exec and
+    // W+X are not expressible in DataAccess, and raw callers are rejected.
+    for (off, len) in [(1, 4096), (0, 0), (0, 4095), (12288, 4096), (usize::MAX - 4095, 4096)] {
+        check!(w, 12, r3.map_range(off, len, DataAccess::ReadOnly).err() == Some(Error::InvalidArgument));
+    }
+    for p in [Prot::EXEC.0, (Prot::READ | Prot::EXEC).0, (Prot::RW | Prot::EXEC).0] {
+        let raw = unsafe { sys::syscall4(nr::MEM_MAP_RANGE, r3.0.raw() as u64, 0, 4096, p as u64) };
+        check!(w, 12, raw == sys::err::INVALID_ARGUMENT);
+    }
+    check!(w, 12, r3.0.close().is_ok() && ro.0.close().is_ok());
+    check!(w, 12, a.unmap().is_ok() && b.read::<u8>(0) == 0xD5 && b.unmap().is_ok());
+    println!("[memtest range] live overlap, bounded view, reduced rights, no execute, and lifetime passed");
+
     // 9: done; the server exits 42
     let mut msg = Message::new(QUIT);
     let _ = chan.call(&mut msg);
@@ -206,7 +240,12 @@ fn share_rw(r: MemoryRegion, kept: &mut Option<mem::Mapping>) -> i32 {
     if !eq(&m, 0, b"client:hello") || m.read::<u8>(4096) != 0xC1 {
         return 23;
     }
-    m.write_bytes(4096 + 16, b"server:hi");
+    let view = match r.map_range(4096, 4096, DataAccess::ReadWrite) {
+        Ok(v) => v,
+        Err(_) => return 25,
+    };
+    view.write_bytes(16, b"server:hi");
+    if view.unmap().is_err() { return 26; }
     // Close the handle, keep the mapping: the region must stay alive for LIVE.
     if r.0.close().is_err() {
         return 24;
@@ -253,6 +292,19 @@ fn rowrite() -> i32 {
     3
 }
 
+fn range_rowrite() -> i32 {
+    let r = MemoryRegion(Handle::bootstrap(1));
+    let m = match r.map_range(4096, 4096, DataAccess::ReadOnly) {
+        Ok(m) => m,
+        Err(_) => return 1,
+    };
+    if m.read::<u8>(0) != 0x5C { return 2; }
+    println!("[memtest range-rowrite] read second page; checking hardware read-only mapping");
+    // SAFETY: deliberately tests the read-only page protection, as in rowrite.
+    unsafe { core::ptr::write_volatile(m.as_ptr(), 0xEE) };
+    3
+}
+
 // ─── contig (DMA) ────────────────────────────────────────────────────────────────────
 
 fn contig() -> i32 {
@@ -265,6 +317,7 @@ fn contig() -> i32 {
         Err(_) => return 2,
     };
     check!(w, 2, r.0.info() == Ok((ObjectType::MemoryRegion, Rights(BASIC.0 | Rights::PHYS.0))));
+    check!(w, 2, r.map_range(0, 4096, DataAccess::ReadOnly).err() == Some(Error::NotSupported));
     let phys = match r.phys() {
         Ok(p) => p,
         Err(_) => return 3,

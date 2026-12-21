@@ -201,6 +201,14 @@ pub fn mem_size(h: u64) -> i64 {
     ret(object::mem_size(h as u32).map(|a| a as i64))
 }
 
+// 246: mem_map_range(h, off, len, prot) -> user address
+pub fn mem_map_range(h: u64, off: u64, len: u64, prot: u64) -> i64 {
+    if h > u32::MAX as u64 || prot > u32::MAX as u64 {
+        return SyscallError::InvalidArgument as i64;
+    }
+    ret(object::mem_map_range(h as u32, off, len, prot as u32).map(|a| a as i64))
+}
+
 // 250: irq_bind(irq, notification, bits)
 pub fn irq_bind(irq: u64, notif: u64, bits: u64) -> i64 {
     ret_unit(object::irq_bind(irq as u32, notif as u32, bits as u32))

@@ -1073,6 +1073,19 @@ pub fn mem_phys(h: Handle) -> Res<u64> {
 /// executable at once is refused (W^X); without EXEC the pages are no-execute. Device
 /// regions are mapped uncached. `hint` is reserved (pass 0): the kernel picks the address.
 pub fn mem_map(h: Handle, _hint: u64, p: u32) -> Res<u64> {
+    map_memory(h, p, None)
+}
+
+/// Map a page-aligned view of fixed-size anonymous data. No executable,
+/// physical, DMA or device mappings are supported by this entry point.
+pub fn mem_map_range(h: Handle, off: u64, len: u64, p: u32) -> Res<u64> {
+    if p != prot::READ && p != (prot::READ | prot::WRITE) {
+        return Err(E::InvalidArgument as i64);
+    }
+    map_memory(h, p, Some((off, len)))
+}
+
+fn map_memory(h: Handle, p: u32, range: Option<(u64, u64)>) -> Res<u64> {
     let _g = OBJ.lock();
     use crate::mm::r#virtual as vmm;
     if p & !(prot::READ | prot::WRITE | prot::EXEC) != 0
@@ -1091,7 +1104,24 @@ pub fn mem_map(h: Handle, _hint: u64, p: u32) -> Res<u64> {
     let (id, _) = lookup_mem(h, need)?;
     let cr3 = scheduler::current_user_cr3().ok_or(E::NotSupported as i64)?;
     let m = mem_of(id);
-    let pages = m.pages;
+    let (first, pages) = if let Some((off, len)) = range {
+        if !matches!(m.backing, Backing::Pages(_)) {
+            return Err(E::NotSupported as i64);
+        }
+        // Unlike the legacy whole-region API, this data-only entry point
+        // never creates a mapping when the machine cannot enforce NX.
+        if vmm::nx_flag() == 0 {
+            return Err(E::NotSupported as i64);
+        }
+        if off % PAGE != 0 || len == 0 || len % PAGE != 0
+            || !off.checked_add(len).is_some_and(|end| end <= m.pages * PAGE)
+        {
+            return Err(E::InvalidArgument as i64);
+        }
+        (off / PAGE, len / PAGE)
+    } else {
+        (0, m.pages)
+    };
     let device = matches!(m.backing, Backing::Device(_));
     let combine = m.combine;
     let uncached = device || m.uncached;
@@ -1112,7 +1142,7 @@ pub fn mem_map(h: Handle, _hint: u64, p: u32) -> Res<u64> {
         flags |= vmm::FLAG_PCD | vmm::FLAG_PWT;
     }
     for i in 0..pages {
-        if !vmm::map_page(cr3, va + i * PAGE, m.frame(i), flags) {
+        if !vmm::map_page(cr3, va + i * PAGE, m.frame(first + i), flags) {
             for k in 0..i {
                 vmm::unmap_page_entry(cr3, va + k * PAGE);
                 vmm::invlpg(va + k * PAGE);

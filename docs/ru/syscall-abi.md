@@ -76,6 +76,7 @@ MmioRegion, Interrupt, IoPortRange и Resource (см. ниже). Объект ж
 | 243 | mem_create_contig | resource (DMA, WRITE), size → h (как у mem_create + PHYS); непрерывно, ≤ 4 МиБ |
 | 244 | mem_phys | h (PHYS) → физический адрес (непрерывные и MMIO-области) |
 | 245 | mem_size | h → размер в байтах |
+| 246 | mem_map_range | h, смещение и длина в байтах, READ или READ&#124;WRITE → адрес (только анонимная память, выравнивание на страницу, NX) |
 | 250 | irq_bind | irq (READ), notification (WRITE), bits → 0 |
 | 251 | irq_ack | irq (WRITE) → 0; снимает маску с линии |
 | 252 | ioport_enable | h (READ+WRITE) → 0; порты становятся доступны для IN/OUT |
