@@ -26,7 +26,7 @@ use surf_engine::browser::{about_page, data_uri, decode_image, doc_from_html, fr
 use surf_engine::css::Rgb;
 use surf_engine::layout::{find_text, Cfg, FieldKind, FontSpec, FragKind, Match, Measure, Page};
 use surf_engine::profile::{find_blocked_domain, Profile, Settings};
-use surf_engine::script_document::{Budget, Navigation, ScriptDocument};
+use surf_engine::script_document::{Budget, ClickCallback, Navigation, ScriptDocument, ScriptLayout};
 use surf_engine::url::{from_address_input, Url};
 use surf_engine::{Doc, Nav, Response};
 
@@ -41,35 +41,91 @@ const OLD_DIR: &str = "/home/surf";
 const MAX_IMAGES: usize = 12;
 
 const FIXTURE_URL: &str = "surf://js-fixture";
-const FIXTURE_CLICK: &str = "surf://js-fixture/#activate";
+const FIXTURE_CALLBACK: ClickCallback = ClickCallback(1);
 const FIXTURE_HTML: &str = concat!(
     "<title>Local JavaScript fixture</title><h1>Local JavaScript fixture</h1>",
     "<p>Only built-in scripts run here. Website JavaScript is off.</p>",
     "<p id=result>Waiting for the local module...</p>",
-    "<p><a href='surf://js-fixture/#activate'>Run module click</a></p>",
+    "<div id=controls></div>",
 );
 const FIXTURE_MODULE: &str = r#"
     import { renderCount } from "./counter.js";
-    const listeners = new Map();
     const result = { textContent: "" };
-    const button = { addEventListener(type, handler) { listeners.set(type, handler); } };
-    const document = { getElementById(id) { return id === "result" ? result : button; } };
+    const controls = { child: null, appendChild(node) { this.child = node; } };
+    const document = {
+        getElementById(id) { return id === "result" ? result : controls; },
+        createElement(tag) {
+            return { tag, text: "", callback: null,
+                appendChild(node) { this.text += node.textContent; },
+                addEventListener(type, fn) { if (type === "click") this.callback = fn; } };
+        },
+        createTextNode(text) { return { textContent: text }; }
+    };
     export function render(event) {
         document.getElementById("result").textContent = renderCount(event);
     }
-    document.getElementById("run").addEventListener("click", () => render("click"));
-    if (click) listeners.get("click")(); else render("load");
-    globalThis.__surfResult = result.textContent;
+    const button = document.createElement("button");
+    button.appendChild(document.createTextNode("Script-created button"));
+    button.addEventListener("click", () => render("click"));
+    document.getElementById("controls").appendChild(button);
+    if (click) {
+        controls.child.callback();
+        globalThis.__surfResult = ["click-v1", result.textContent].join("\n");
+    } else {
+        render("load");
+        globalThis.__surfResult = ["mount-v1", controls.child.tag, controls.child.text, result.textContent].join("\n");
+    }
 "#;
 
 struct Fixture {
     document: ScriptDocument,
-    job: Option<(u32, Navigation)>,
+    job: Option<(u32, Navigation, bool)>,
+    rendered: Option<ScriptLayout>,
 }
 
-fn fixture_result(out: &[u8]) -> Option<&str> {
+enum FixtureResult<'a> {
+    Mount { label: &'a str, status: &'a str },
+    Click { status: &'a str },
+}
+
+fn fixture_result(out: &[u8], click: bool) -> Option<FixtureResult<'_>> {
+    if out.len() > 320 { return None; }
     let text = core::str::from_utf8(out).ok()?;
-    (!text.is_empty() && text.len() <= 128 && !text.chars().any(char::is_control)).then_some(text)
+    let mut fields = text.split('\n');
+    let literal = |s: &str| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control);
+    let result = match (fields.next()?, click) {
+        ("mount-v1", false) if fields.next()? == "button" => {
+            let label = fields.next()?;
+            let status = fields.next()?;
+            if !literal(label) || !literal(status) { return None; }
+            FixtureResult::Mount { label, status }
+        }
+        ("click-v1", true) => {
+            let status = fields.next()?;
+            if !literal(status) { return None; }
+            FixtureResult::Click { status }
+        }
+        _ => return None,
+    };
+    fields.next().is_none().then_some(result)
+}
+
+impl Fixture {
+    fn apply(&mut self, nav: Navigation, reply: FixtureResult<'_>) -> Result<(), surf_engine::script_document::MutationError> {
+        let text = match reply {
+            FixtureResult::Mount { label, status } => {
+                let root = self.document.element(nav, "controls")?;
+                let button = self.document.append_element(root, "button")?;
+                self.document.append_text(button, label)?;
+                self.document.register_click_listener(button, FIXTURE_CALLBACK)?;
+                status
+            }
+            FixtureResult::Click { status } => status,
+        };
+        self.document.set_text(nav, "result", text)?;
+        self.rendered = None;
+        Ok(())
+    }
 }
 
 fn col(c: Rgb) -> Color { Color::rgb(c.0, c.1, c.2) }
@@ -437,7 +493,7 @@ impl Surf {
     /// Nobody waits any more for what tab `i` was loading; the history is where it was before.
     fn leave(&mut self, cx: &mut Ctx, i: usize) {
         let t = &mut self.tabs[i];
-        if let Some((job, _)) = t.fixture.take().and_then(|f| f.job) { cx.platform().forget(job); }
+        if let Some((job, _, _)) = t.fixture.take().and_then(|f| f.job) { cx.platform().forget(job); }
         if let Some(l) = t.loading.take() {
             cx.platform().forget(l.job);
             for _ in 0..l.steps { t.nav.back(); }
@@ -453,7 +509,7 @@ impl Surf {
         let i = self.cur;
         self.leave(cx, i);
         let doc = doc_from_html(FIXTURE_URL, FIXTURE_HTML);
-        let fixture = Fixture { document: ScriptDocument::new(doc.dom.clone(), Budget::DEFAULT), job: None };
+        let fixture = Fixture { document: ScriptDocument::new(doc.dom.clone(), Budget::DEFAULT), job: None, rendered: None };
         self.finish(cx, i, String::from(FIXTURE_URL), Mode::New, Ok(doc));
         self.tabs[i].fixture = Some(fixture);
         self.run_fixture(cx, false);
@@ -464,7 +520,7 @@ impl Surf {
         if fixture.job.is_some() { return; }
         let script = format!("const click = {};\n{}", if click { "true" } else { "false" }, FIXTURE_MODULE);
         if let Some(job) = cx.platform().run_surf_fixture_module(script.as_bytes()) {
-            fixture.job = Some((job, fixture.document.navigation()));
+            fixture.job = Some((job, fixture.document.navigation(), click));
         } else {
             self.set_status(cx, "Local JavaScript worker is unavailable.");
         }
@@ -472,19 +528,22 @@ impl Surf {
 
     fn collect_fixture(&mut self, cx: &mut Ctx) {
         for i in 0..self.tabs.len() {
-            let Some((job, nav)) = self.tabs[i].fixture.as_ref().and_then(|f| f.job) else { continue };
+            let Some((job, nav, click)) = self.tabs[i].fixture.as_ref().and_then(|f| f.job) else { continue };
             let Some((status, bytes)) = cx.platform().poll_bytes(job) else { continue };
             let tab = &mut self.tabs[i];
             let Some(fixture) = tab.fixture.as_mut() else { continue };
             fixture.job = None;
-            let result = if status == 0 { fixture_result(&bytes) } else { None };
-            let applied = result.is_some_and(|text| fixture.document.set_text(nav, "result", text).is_ok());
+            let result = if status == 0 { fixture_result(&bytes, click) } else { None };
+            let applied = result.is_some_and(|reply| fixture.apply(nav, reply).is_ok());
             if applied {
                 if let Some(doc) = tab.doc.as_mut() { doc.dom = fixture.document.document().clone(); }
                 tab.page = None;
                 if i == self.cur { self.relayout(cx); }
-            } else if i == self.cur {
-                self.set_status(cx, "Local JavaScript fixture did not produce a valid result.");
+            } else {
+                // No partial controller mutations are copied into the displayed
+                // DOM. Drop its event capabilities if the update cannot commit.
+                tab.fixture = None;
+                if i == self.cur { self.set_status(cx, "Local JavaScript fixture did not produce a valid result."); }
             }
         }
     }
@@ -680,11 +739,18 @@ impl Surf {
         let ci = self.cur.min(self.tabs.len() - 1);
         let tab = &mut self.tabs[ci];
         let mut m = PxMeasure { t: cx.text(), base };
-        let mut page = {
-            let nav = &tab.nav;
-            tab.shown().unwrap().layout(&cfg, &mut m, width, &|u| nav.is_visited(u))
+        let visited = |u: &str| tab.nav.is_visited(u);
+        let mut page = if let (None, Some(doc), Some(fixture)) = (&tab.view, &tab.doc, &mut tab.fixture) {
+            let snapshot = fixture.document.layout_for_script(&doc.sheet, &cfg, &mut m, &doc.url, width, &visited, &[]);
+            let page = snapshot.page().clone();
+            fixture.rendered = Some(snapshot);
+            page
+        } else {
+            tab.view.as_ref().or(tab.doc.as_ref()).unwrap().layout(&cfg, &mut m, width, &visited)
         };
-        if let Some(old) = &tab.page { page.keep_fields(old); }
+        if tab.fixture.is_none() || tab.view.is_some() {
+            if let Some(old) = &tab.page { page.keep_fields(old); }
+        }
         tab.page = Some(page);
         self.matches.clear();
         self.cur_match = 0;
@@ -863,16 +929,17 @@ impl Surf {
     fn activate(&mut self, cx: &mut Ctx, id: usize) {
         if (id as u32) < FIELD_HIT {
             let href = self.tab().page.as_ref().and_then(|p| p.links.get(id)).map(|l| l.href.clone());
-            if let Some(h) = href {
-                if self.tab().fixture.is_some() && self.tab().view.is_none() && h == FIXTURE_CLICK {
-                    self.run_fixture(cx, true);
-                } else {
-                    self.go_to(cx, &h);
-                }
-            }
+            if let Some(h) = href { self.go_to(cx, &h); }
             return;
         }
         let i = id - FIELD_HIT as usize;
+        let tab = &self.tabs[self.cur];
+        let callback = tab.fixture.as_ref()
+            .filter(|_| tab.view.is_none())
+            .and_then(|fixture| fixture.rendered.as_ref().and_then(|page|
+                fixture.document.click_listeners(page, FragKind::Button(i as u32)).ok()))
+            .is_some_and(|listeners| listeners.as_slice() == [FIXTURE_CALLBACK]);
+        if callback { self.run_fixture(cx, true); return; }
         let Some(page) = &mut self.tabs[self.cur].page else { return };
         let (kind, form) = match page.fields.get(i) { Some(f) => (f.kind, f.form), None => return };
         match kind {

@@ -30,6 +30,7 @@ struct World {
     asked: Vec<String>,
     forgotten: Vec<u32>,
     modules: Vec<String>,
+    module_reply: Option<Vec<u8>>,
 }
 
 static WORLD: Mutex<Option<World>> = Mutex::new(None);
@@ -62,7 +63,13 @@ impl Platform for Fake {
                 let source = &w.modules[job as usize - 1001];
                 assert!(source.contains("export function render("));
                 assert!(source.contains("import { renderCount } from \"./counter.js\";"));
-                let text = if source.starts_with("const click = true;") { "Test click output" } else { "Test entry output" };
+                assert!(source.contains("document.createElement(\"button\")"));
+                if let Some(reply) = w.module_reply.take() { return Some((0, reply)); }
+                let text = if source.starts_with("const click = true;") {
+                    "click-v1\nTest click output"
+                } else {
+                    "mount-v1\nbutton\nScript-created button\nTest entry output"
+                };
                 return Some((0, text.as_bytes().into()));
             }
             let url = w.asked[job as usize - 1].clone();
@@ -216,13 +223,29 @@ fn module_fixture_requires_address_submission_and_forgets_left_jobs() {
     assert!(world(|w| w.modules.is_empty()));
     r.go("surf://js-fixture");
     assert!(r.page().contains("Test entry output"));
-    r.click_text("Run module click");
+    r.click_text("Script-created button");
     assert!(r.page().contains("Test click output"));
     assert_eq!(world(|w| w.modules.len()), 2);
     world(|w| w.stuck = true);
-    r.click_text("Run module click");
+    r.click_text("Script-created button");
     r.go("surf://welcome");
     assert!(world(|w| w.forgotten.contains(&1003)));
+}
+
+#[test]
+fn malformed_module_response_never_mounts_a_click_target() {
+    let mut r = Rig::new(&[]);
+    for reply in [
+        b"mount-v1\na\nScript-created button\nTest entry output".as_slice(),
+        b"mount-v1\nbutton\nScript-created button\nTest entry output\nextra",
+        b"click-v1\nTest entry output",
+    ] {
+        world(|w| w.module_reply = Some(reply.to_vec()));
+        r.go("surf://js-fixture");
+        let page = r.page();
+        assert!(page.contains("Waiting for the local module"), "{page}");
+        assert!(!page.contains("Script-created button"), "{page}");
+    }
 }
 
 #[test]
