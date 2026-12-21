@@ -174,7 +174,11 @@ pub fn load(url: &str, f: &mut dyn Fetcher) -> Result<Doc, String> {
 pub fn from_response(u: &Url, mut r: Response) -> Result<Doc, String> {
     let u = u.clone();
     r.body = unpack(core::mem::take(&mut r.body), DECOMPRESSED_LIMIT).map_err(String::from)?;
-    let final_url = Url::parse(&r.final_url).map(|mut x| { x.fragment = u.fragment.clone(); x }).unwrap_or(u);
+    let final_url = Url::parse(&r.final_url).map(|mut x| {
+        // HTTP redirect targets inherit the old fragment only if they omit it (RFC 9110 §10.2.2).
+        if x.fragment.is_none() { x.fragment = u.fragment.clone(); }
+        x
+    }).unwrap_or(u);
     let mt = media_type(&r.content_type);
     let is_html = mt == "text/html" || mt == "application/xhtml+xml" || (mt.is_empty() && looks_like_html(&r.body));
     let is_text = mt.starts_with("text/") || mt == "application/json" || mt == "application/xml" || mt == "application/javascript" || (mt.is_empty() && !is_html);
@@ -356,6 +360,22 @@ mod tests {
         let d = load("http://a.org/", &mut f).unwrap();
         assert_eq!(d.title(), "Пр");
         assert_eq!(d.url.to_string(), "http://a.org/x");
+    }
+
+    #[test]
+    fn redirect_keeps_the_final_fragment_when_supplied() {
+        let body = b"<h1 id=server>Section</h1>";
+        let start = "https://a.org/start#client";
+        for (final_url, expected) in [
+            ("https://a.org/landing#server", "https://a.org/landing#server"),
+            ("https://a.org/landing", "https://a.org/landing#client"),
+            ("https://a.org/landing#", "https://a.org/landing#"),
+        ] {
+            let mut r = resp("text/html", body);
+            r.final_url = final_url.into();
+            let doc = load(start, &mut Fake(r)).unwrap();
+            assert_eq!(doc.url.to_string(), expected);
+        }
     }
 
     #[test]
