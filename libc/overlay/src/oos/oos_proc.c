@@ -13,8 +13,8 @@
  * Replaces: stdio/popen.c (popen, pclose), unistd/{dup,dup2,dup3,pipe,pipe2}.c,
  * process/{posix_spawn,waitid}.c (waitid stays a stub), process/waitpid.c, linux/wait4.c,
  * internal/emulate_wait4.c.
- * Not implemented: file actions addchdir/addfchdir (ENOSYS), the spawn attributes (accepted and
- * ignored), the child's working directory (it starts in "/"), signals (none exist).
+ * addchdir changes only the child's path-based working directory and affects later actions.
+ * Not implemented: addfchdir (ENOSYS), spawn attributes (ignored), signals (none exist).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "stdio_impl.h"
 #include "libc.h"
@@ -36,6 +37,7 @@ extern char **__environ;
 
 #define MAXFD OOS_MAX_FDS
 #define FDOP_CLOSEFROM 6 /* AETERNA extension to the musl file-action list. */
+#define SPAWN_CWD 4
 
 /* ---- pipes and duplicates ---- */
 
@@ -127,6 +129,7 @@ static int spawn_errno(long r)
 {
 	switch (-r) {
 	case OOS_E_NOT_FOUND: return ENOENT;
+	case OOS_E_WRONG_TYPE: return ENOTDIR;
 	case OOS_E_INVALID_ARGUMENT: return ENOEXEC; /* not an ELF file (or a bad request) */
 	case OOS_E_PERMISSION: return EACCES;
 	case OOS_E_NO_MEMORY: return ENOMEM;
@@ -138,33 +141,34 @@ static int spawn_errno(long r)
 }
 
 /* Start `abs` (an absolute path) with the packed strings and the descriptor map. 0 or errno. */
-static int spawn_abs(pid_t *pid, const char *abs, const struct oos_spawn_req *tmpl)
+static int spawn_abs(pid_t *pid, const char *abs, const struct oos_spawn_req *tmpl, const char *cwd)
 {
 	struct oos_spawn_req rq = *tmpl;
 	rq.path_ptr = (unsigned long long)abs;
 	rq.path_len = strlen(abs);
-	long r = oos_syscall1(OOS_SYS_SPAWN, (long)&rq);
+	if (cwd) rq.flags |= SPAWN_CWD;
+	long r = oos_syscall3(OOS_SYS_SPAWN, (long)&rq, (long)cwd, cwd ? strlen(cwd) : 0);
 	if (r < 0) return spawn_errno(r);
 	*pid = r;
 	return 0;
 }
 
-static int spawn_one(pid_t *pid, const char *path, const struct oos_spawn_req *tmpl)
+static int spawn_one(pid_t *pid, const char *path, const struct oos_spawn_req *tmpl, const char *cwd)
 {
 	char abs[OOS_PATH_MAX];
-	long r = __oos_resolve(path, abs);
+	long r = __oos_resolve_from(path, cwd, abs);
 	if (r < 0) return -r;
-	return spawn_abs(pid, abs, tmpl);
+	return spawn_abs(pid, abs, tmpl, cwd);
 }
 
 /* posix_spawnp: the file is searched in $PATH. */
-static int spawn_search(pid_t *pid, const char *file, const struct oos_spawn_req *tmpl)
+static int spawn_search(pid_t *pid, const char *file, const struct oos_spawn_req *tmpl, const char *cwd)
 {
 	const char *path = getenv("PATH");
 	size_t fl = strlen(file);
 	int seen_acces = 0;
 	if (!fl) return ENOENT;
-	if (strchr(file, '/')) return spawn_one(pid, file, tmpl);
+	if (strchr(file, '/')) return spawn_one(pid, file, tmpl, cwd);
 	if (!path) path = "/usr/bin:/bin";
 	for (const char *p = path, *z; ; p = z + 1) {
 		char buf[OOS_PATH_MAX];
@@ -177,7 +181,7 @@ static int spawn_search(pid_t *pid, const char *file, const struct oos_spawn_req
 			memcpy(buf, p, l);
 			if (l) buf[l++] = '/';
 			memcpy(buf + l, file, fl + 1);
-			e = spawn_one(pid, buf, tmpl);
+			e = spawn_one(pid, buf, tmpl, cwd);
 			if (e == EACCES) seen_acces = 1;
 			else if (e != ENOENT && e != ENOTDIR) return e;
 		}
@@ -207,6 +211,9 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
 	 * descriptor comes from (-1: closed) and whether it survives exec (no FD_CLOEXEC). */
 	int par[MAXFD], tmp[MAXFD], ntmp = 0, err = 0;
 	unsigned char keep[MAXFD];
+	char cwd[OOS_PATH_MAX], abs[OOS_PATH_MAX];
+	const char *action_cwd = 0;
+	int replace_cwd = 0;
 	struct oos_spawn_req rq;
 	int map[2 * MAXFD];
 	char *av = 0, *ev = 0;
@@ -219,6 +226,14 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
 	}
 
 	struct fdop *op = fa ? fa->__actions : 0;
+	/* Snapshot the calling directory before an ordered plan with addchdir.
+	 * The buffers belong to this call, not the process or its other threads. */
+	for (struct fdop *scan = op; scan; scan = scan->next) {
+		if (scan->cmd != FDOP_CHDIR) continue;
+		if (!getcwd(cwd, sizeof cwd)) return errno;
+		action_cwd = cwd;
+		break;
+	}
 	if (op) while (op->next) op = op->next; /* the list is newest first */
 	for (; op && !err; op = op->prev) {
 		switch (op->cmd) {
@@ -240,10 +255,26 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
 			par[op->fd] = par[op->srcfd];
 			keep[op->fd] = 1; /* dup2 clears close-on-exec */
 			break;
+		case FDOP_CHDIR: {
+			struct stat st;
+			long r = __oos_resolve_from(op->path, action_cwd, abs);
+			if (r < 0) { err = -r; break; }
+			if (stat(abs, &st) < 0) { err = errno; break; }
+			if (!S_ISDIR(st.st_mode)) { err = ENOTDIR; break; }
+			strcpy(cwd, abs);
+			replace_cwd = 1;
+			break;
+		}
 		case FDOP_OPEN: {
 			int t;
+			const char *open_path = op->path;
 			if (op->fd < 0 || op->fd >= MAXFD) { err = EBADF; break; }
-			t = open(op->path, op->oflag & ~O_CLOEXEC, op->mode);
+			if (action_cwd && open_path[0] != '/') {
+				long r = __oos_resolve_from(open_path, action_cwd, abs);
+				if (r < 0) { err = -r; break; }
+				open_path = abs;
+			}
+			t = open(open_path, op->oflag | O_CLOEXEC, op->mode);
 			if (t < 0) { err = errno; break; }
 			if (t >= MAXFD) { close(t); err = EMFILE; break; }
 			tmp[ntmp++] = t; /* closed again when the child has been started */
@@ -251,7 +282,7 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
 			keep[op->fd] = !(op->oflag & O_CLOEXEC);
 			break;
 		}
-		default: /* changing only the child's directory is not supported */
+		default: /* addfchdir requires a real directory descriptor identity */
 			err = ENOSYS;
 		}
 	}
@@ -276,8 +307,8 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
 			rq.fdmap_ptr = (unsigned long long)map;
 			rq.fdmap_count = n;
 			/* posix_spawnp (musl) marks the attributes with the exec function */
-			if (attr && attr->__fn) err = spawn_search(&pid, path, &rq);
-			else err = spawn_one(&pid, path, &rq);
+			if (attr && attr->__fn) err = spawn_search(&pid, path, &rq, replace_cwd ? cwd : 0);
+			else err = spawn_one(&pid, path, &rq, replace_cwd ? cwd : 0);
 		}
 	}
 

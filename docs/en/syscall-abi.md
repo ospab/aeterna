@@ -165,7 +165,7 @@ Implementation: `core/proc.rs` (parent and child, wait), `core/pipe.rs`, `core/f
 | 401 | dup | fd → lowest free descriptor for the same open file (close-on-exec off) |
 | 402 | dup3 | old, new, flags (1 close-on-exec) → new. `new` is closed first if it is open. `old == new` is InvalidArgument (the C library's `dup2` handles it) |
 | 403 | fcntl | fd, cmd, arg → value. 0 F_DUPFD (arg = lowest number), 1030 F_DUPFD_CLOEXEC, 1 F_GETFD (1 = close-on-exec), 2 F_SETFD, 3 F_GETFL (access mode 0/1/2, plus 04000 if non-blocking), 4 F_SETFL (only 04000 counts), 1024 what the descriptor is: 1 console, 2 file, 3 pipe read end, 4 pipe write end, 5 terminal, 6 socket, 7 one end of a socketpair |
-| 404 | spawn | req* → pid of the child. Needs the Spawn (or System) and FsRead capabilities |
+| 404 | spawn | req*, extra_ptr, extra_len → pid of the child. Needs the Spawn (or System) and FsRead capabilities |
 | 405 | wait | pid, status*, flags → pid of the child collected. `pid` -1 or 0: any child. flags 1 = WNOHANG (returns 0 if no child has finished). `status*` (0 = not wanted) gets an i32 |
 | 406 | getppid | → pid of the parent, 0 if none |
 | 423 | working_directory(op, ptr, len) | 0: copy the absolute CWD without NUL and return its byte length. 1: set the CWD from an existing absolute directory path of at most 255 bytes and return 0. No file rights are added. |
@@ -194,13 +194,21 @@ The request is twelve u64 fields (in this order):
 | argv_ptr, argv_len, argc | `argc` strings, each ended by a NUL byte, one after another (at most 16 KiB, 512 strings). They become argv; the program name is argv[0] and is not added |
 | envp_ptr, envp_len, envc | the same for the environment ("NAME=value"; at most 32 KiB) |
 | fdmap_ptr, fdmap_count | `count` pairs of i32 (descriptor in the child, descriptor in the caller), at most 64. The child gets these and nothing else; close-on-exec flags of the caller do not matter and the child's copies have the flag off |
-| flags | bit 0: also pass every descriptor of the caller that is not close-on-exec, under the same number (the map entries win). Bit 1: boot service under a local account, with the account name in the second and third syscall arguments (pointer and length) |
+| flags | bit 0: also pass every descriptor of the caller that is not close-on-exec, under the same number (the map entries win). Bit 1: boot service under a local account, with the account name in the second and third syscall arguments (pointer and length). Bit 2: explicit absolute child working directory using those same arguments. Bits 1 and 2 cannot be combined. |
 | caps | capabilities of the child as a bit mask: 1 Serial, 2 FsRead, 4 FsWrite, 8 Framebuf, 16 Net, 32 Spawn, 64 Device, 128 System. The child gets those of the mask the caller holds (a caller with System can give any). 0 = the caller's own, without Device and System. Serial is always there |
 
 Bit 1 requires ServiceLaunch, which only the boot instance of `seed` receives.
 The executable must be in `/usr/bin`, descriptor inheritance is disallowed, and
 the kernel replaces HOME, PWD, USER and LOGNAME. The child gets the account's
 program permissions with the caller's ordinary capabilities apart from Framebuf.
+
+Bit 2 takes an existing absolute directory of at most 255 bytes. It is checked before the
+child is started and does not change the caller's directory or grant filesystem rights.
+A missing directory returns NotFound; a file returns WrongType. Existing callers without
+bit 2 inherit the current directory (services still start in their account's home).
+The C SDK uses bit 2 for `posix_spawn_file_actions_addchdir_np`; it handles relative paths
+in file actions and executable lookup in action order, with the same lexical path rules
+as `chdir`. `addfchdir_np` is still unsupported; no directory resource is pinned.
 
 The child has no handles and starts in a new address space with the stack set up as for a
 program the kernel starts: argc, argv, envp, auxv. Errors: NotFound (no such file),

@@ -241,6 +241,8 @@ pub struct SpawnSpec {
     pub inherit: bool,
     pub caps: Vec<Capability>,
     pub service_user: Option<crate::core::rights::User>,
+    /// An optional absolute child directory; never changes the caller's process state.
+    pub child_cwd: Option<String>,
 }
 
 /// Canonical VFS directory path, without granting access to its contents.
@@ -264,6 +266,14 @@ pub fn spawn(spec: SpawnSpec) -> Result<u32, i64> {
     if !has_room() {
         return Err(err::TABLE_FULL);
     }
+    // A service launch must pick the service account's home, not an arbitrary override.
+    // Validate the explicit directory in the kernel even if libc already checked it.
+    let cwd = match (spec.service_user.as_ref(), spec.child_cwd.as_deref()) {
+        (Some(_), Some(_)) => return Err(err::INVALID),
+        (Some(user), None) => directory_path(&alloc::format!("/home/{}", user.name)).ok().flatten(),
+        (None, Some(path)) => directory_path(path)?,
+        (None, None) => scheduler::current_cwd(),
+    };
     let image = crate::fs::read_file(&spec.path).ok_or(err::NOT_FOUND)?;
     if !image.starts_with(b"\x7FELF") {
         return Err(err::INVALID);
@@ -296,11 +306,6 @@ pub fn spawn(spec: SpawnSpec) -> Result<u32, i64> {
     let argv: Vec<&str> = spec.argv.iter().map(|s| s.as_str()).collect();
     let envp: Vec<&str> = spec.envp.iter().map(|s| s.as_str()).collect();
     let me = scheduler::current_process_id();
-    // Impersonation must not inherit the launching account's directory.
-    let cwd = match spec.service_user.as_ref() {
-        Some(user) => directory_path(&alloc::format!("/home/{}", user.name)).ok().flatten(),
-        None => scheduler::current_cwd(),
-    };
     let cwd_path = cwd.as_deref().unwrap_or("/");
     let rights = match spec.service_user {
         Some(user) => crate::core::rights::for_service(&spec.path, &argv, &envp, cwd_path, user),

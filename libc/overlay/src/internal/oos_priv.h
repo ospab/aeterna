@@ -15,6 +15,7 @@
 /* Join `in` with the working directory, remove "." and "..". 0, or -errno. */
 long __oos_resolve(const char *in, char *out);
 /* 0 not found, 1 file, 2 directory; the size of a file in *size. `abs` is a resolved path. */
+long __oos_resolve_from(const char *in, const char *base, char *out);
 int __oos_kstat(const char *abs, unsigned long long *size);
 int __oos_is_dirfd(long fd);
 /* What a descriptor is (OOS_KIND_* of <oos/sys.h>); -1 if it is not open. */

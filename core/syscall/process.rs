@@ -194,7 +194,7 @@ struct SpawnReq {
     /// `fdmap_count` pairs of i32: (descriptor in the child, descriptor in the caller)
     fdmap_ptr: u64,
     fdmap_count: u64,
-    /// bit 0: also pass every descriptor without close-on-exec that is not in the map
+    /// bit 0: pass inheritable descriptors; bit 1: service user; bit 2: explicit child cwd
     flags: u64,
     /// capability mask, 0 = inherit (see proc::child_caps)
     caps: u64,
@@ -202,6 +202,7 @@ struct SpawnReq {
 
 const SPAWN_INHERIT: u64 = 1;
 const SPAWN_AS_USER: u64 = 2;
+const SPAWN_CWD: u64 = 4;
 const MAX_ARGV_BYTES: usize = 16 * 1024;
 const MAX_ENVP_BYTES: usize = 32 * 1024;
 const MAX_STRINGS: u64 = 512;
@@ -227,8 +228,8 @@ fn read_strings(ptr: u64, len: u64, count: u64, max: usize) -> Result<Vec<String
     Ok(out)
 }
 
-// 404: spawn(req*) -> pid of the child
-pub fn spawn(req_ptr: u64, user_ptr: u64, user_len: u64) -> i64 {
+// 404: spawn(req*, extra_ptr, extra_len) -> pid of the child
+pub fn spawn(req_ptr: u64, extra_ptr: u64, extra_len: u64) -> i64 {
     if !scheduler::has_capability(Capability::Spawn) && !scheduler::has_capability(Capability::System) {
         return E::PermissionDenied as i64;
     }
@@ -243,9 +244,20 @@ pub fn spawn(req_ptr: u64, user_ptr: u64, user_len: u64) -> i64 {
     if let Err(e) = usercopy::copy_from_user(rb, req_ptr) {
         return uerr(e);
     }
-    if req.flags & !(SPAWN_INHERIT | SPAWN_AS_USER) != 0 || req.fdmap_count > MAX_FDS as u64 {
+    if req.flags & !(SPAWN_INHERIT | SPAWN_AS_USER | SPAWN_CWD) != 0
+        || req.flags & (SPAWN_AS_USER | SPAWN_CWD) == (SPAWN_AS_USER | SPAWN_CWD)
+        || req.fdmap_count > MAX_FDS as u64
+    {
         return E::InvalidArgument as i64;
     }
+    let child_cwd = if req.flags & SPAWN_CWD != 0 {
+        match usercopy::read_user_str(extra_ptr, extra_len as usize, 255) {
+            Ok(cwd) => Some(cwd),
+            Err(e) => return uerr(e),
+        }
+    } else {
+        None
+    };
     let path = match usercopy::read_user_str(req.path_ptr, req.path_len as usize, 256) {
         Ok(p) => crate::core::rights::clean(&p),
         Err(e) => return uerr(e),
@@ -267,7 +279,7 @@ pub fn spawn(req_ptr: u64, user_ptr: u64, user_len: u64) -> i64 {
         {
             return E::PermissionDenied as i64;
         }
-        let name = match usercopy::read_user_str(user_ptr, user_len as usize, 32) {
+        let name = match usercopy::read_user_str(extra_ptr, extra_len as usize, 32) {
             Ok(name) => name,
             Err(e) => return uerr(e),
         };
@@ -312,6 +324,7 @@ pub fn spawn(req_ptr: u64, user_ptr: u64, user_len: u64) -> i64 {
             proc::child_caps(req.caps)
         },
         service_user,
+        child_cwd,
     };
     match proc::spawn(spec) {
         Ok(pid) => pid as i64,

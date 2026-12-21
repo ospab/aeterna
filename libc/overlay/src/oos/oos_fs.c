@@ -55,16 +55,22 @@ static long read_cwd(char *buf)
 	return r;
 }
 
-long __oos_resolve(const char *in, char *out)
+long __oos_resolve_from(const char *in, const char *base, char *out)
 {
 	char tmp[2 * OOS_PATH_MAX];
 	size_t n = 0;
 	if (!in) return -EFAULT;
 	if (in[0] == 0) return -ENOENT;
 	if (in[0] != '/') {
-		long c = read_cwd(tmp);
-		if (c < 0) return c;
-		n = (size_t)c;
+		if (base) {
+			n = strlen(base);
+			if (n >= OOS_PATH_MAX) return -ENAMETOOLONG;
+			memcpy(tmp, base, n);
+		} else {
+			long c = read_cwd(tmp);
+			if (c < 0) return c;
+			n = (size_t)c;
+		}
 		if (n && tmp[n - 1] != '/') tmp[n++] = '/';
 	}
 	size_t l = strlen(in);
@@ -96,6 +102,11 @@ long __oos_resolve(const char *in, char *out)
 	}
 	out[o] = 0;
 	return 0;
+}
+
+long __oos_resolve(const char *in, char *out)
+{
+	return __oos_resolve_from(in, 0, out);
 }
 
 int __oos_kstat(const char *abs, unsigned long long *size)
