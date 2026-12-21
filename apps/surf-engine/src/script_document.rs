@@ -2,6 +2,8 @@
 //! Browser-owned presentation mutation controller. Does not execute scripts or fetch resources.
 
 use crate::dom_edit::{element_by_id, set_text_content};
+use alloc::vec::Vec;
+
 use crate::css::Stylesheet;
 use crate::html::{Dom, NodeId, MAX_DEPTH};
 use crate::layout::{self, Cfg, FieldKind, FragKind, ImgInfo, Measure, Page};
@@ -9,6 +11,7 @@ use crate::url::Url;
 
 const MAX_ID_BYTES: usize = 256;
 const MAX_TEXT_BYTES: usize = 4 * 1024;
+pub const MAX_CLICK_LISTENERS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Budget {
@@ -53,6 +56,18 @@ pub enum MutationError {
     NoSuchElement,
     BudgetExhausted,
     DepthExceeded,
+    ListenerLimit,
+}
+
+/// Opaque fixture-runtime callback ID. The browser maps it only in the
+/// trusted worker instance bound to this controller and navigation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClickCallback(pub u32);
+
+#[derive(Clone, Copy)]
+struct RegisteredClick {
+    node: NodeId,
+    callback: ClickCallback,
 }
 
 /// Page and DOM provenance minted together by one controller. The layout is a
@@ -72,12 +87,13 @@ pub struct ScriptDocument {
     navigation: Navigation,
     limit: Budget,
     remaining: Budget,
+    clicks: Vec<RegisteredClick>,
 }
 
 impl ScriptDocument {
     pub fn new(document: Dom, limit: Budget) -> Self {
         let managed_start = document.nodes.len();
-        Self { document, managed_start, navigation: Navigation(0), limit, remaining: limit }
+        Self { document, managed_start, navigation: Navigation(0), limit, remaining: limit, clicks: Vec::new() }
     }
 
     pub fn document(&self) -> &Dom { &self.document }
@@ -93,6 +109,7 @@ impl ScriptDocument {
         self.document = document;
         self.navigation = next;
         self.remaining = self.limit;
+        self.clicks.clear();
         Some(next)
     }
 
@@ -156,6 +173,40 @@ impl ScriptDocument {
         self.click_target(snapshot.navigation, field.source_node)
     }
 
+    /// Limited addEventListener("click", callback): only managed live buttons,
+    /// no capture/once/bubbling options, duplicate pair is ignored. A new
+    /// registration consumes one operation as well as a bounded live slot.
+    pub fn register_click_listener(&mut self, button: ScriptNode, callback: ClickCallback) -> Result<bool, MutationError> {
+        self.click_target(button.navigation, button.node)?;
+        if self.clicks.iter().any(|entry| entry.node == button.node && entry.callback == callback) {
+            return Ok(false);
+        }
+        if self.clicks.len() == MAX_CLICK_LISTENERS { return Err(MutationError::ListenerLimit); }
+        self.check_budget(0, 0)?;
+        self.clicks.push(RegisteredClick { node: button.node, callback });
+        self.charge(0, 0);
+        Ok(true)
+    }
+
+    /// Reclaim a registration even if the operation budget is exhausted. An
+    /// absent pair is a no-op; successful removals cannot exceed additions.
+    pub fn remove_click_listener(&mut self, button: ScriptNode, callback: ClickCallback) -> Result<bool, MutationError> {
+        self.click_target(button.navigation, button.node)?;
+        let Some(index) = self.clicks.iter().position(|entry| entry.node == button.node && entry.callback == callback)
+            else { return Ok(false); };
+        self.clicks.remove(index);
+        Ok(true)
+    }
+
+    /// Check at delivery time using the actual trusted laid-out hit. Returned
+    /// callback IDs are in registration order and for this navigation only;
+    /// do not cache them across a worker handoff or navigation. This does not
+    /// call callbacks or synthesize events.
+    pub fn click_listeners(&self, snapshot: &ScriptLayout, hit: FragKind) -> Result<Vec<ClickCallback>, MutationError> {
+        let target = self.click_rendered(snapshot, hit)?;
+        Ok(self.clicks.iter().filter(|entry| entry.node == target.node).map(|entry| entry.callback).collect())
+    }
+
     /// Accept a native rendered click only on a connected button created by this
     /// controller in the same document. Does not itself dispatch a JS listener.
     fn click_target(&self, navigation: Navigation, index: NodeId) -> Result<ScriptNode, MutationError> {
@@ -177,13 +228,7 @@ impl ScriptDocument {
         if !matches!(&n.kind, crate::html::NodeKind::Element(el) if presentation_tag(&el.tag)) {
             return Err(MutationError::NoSuchElement);
         }
-        let mut current = node;
-        for depth in 1..=MAX_DEPTH + 1 {
-            let item = self.document.nodes.get(current).ok_or(MutationError::NoSuchElement)?;
-            current = item.parent.ok_or(MutationError::NoSuchElement)?;
-            if current == Dom::ROOT { return Ok(depth); }
-        }
-        Err(MutationError::DepthExceeded)
+        connected_depth(&self.document, node)
     }
 
     fn check_parent(&self, node: NodeId, appending_button: bool) -> Result<(), MutationError> {
@@ -230,9 +275,20 @@ impl ScriptDocument {
         if !set_text_content(&mut self.document, element, text) {
             return Err(MutationError::NoSuchElement);
         }
+        let document = &self.document;
+        self.clicks.retain(|entry| connected_depth(document, entry.node).is_ok());
         self.charge(nodes, text.len());
         Ok(())
     }
+}
+
+fn connected_depth(document: &Dom, mut current: NodeId) -> Result<usize, MutationError> {
+    for depth in 1..=MAX_DEPTH + 1 {
+        let item = document.nodes.get(current).ok_or(MutationError::NoSuchElement)?;
+        current = item.parent.ok_or(MutationError::NoSuchElement)?;
+        if current == Dom::ROOT { return Ok(depth); }
+    }
+    Err(MutationError::DepthExceeded)
 }
 
 #[cfg(test)]
@@ -420,6 +476,92 @@ mod tests {
             .find(|frag| frag.text == "Next").unwrap().kind;
         assert_eq!(next_hit, live_hit, "layout field index is also reused");
         assert_eq!(doc.click_rendered(&next, next_hit), Ok(new_button));
+    }
+
+
+    fn build_counter(doc: &mut ScriptDocument, label: &str) -> ScriptNode {
+        let root = doc.element(doc.navigation(), "root").unwrap();
+        let button = doc.append_element(root, "button").unwrap();
+        doc.append_text(button, label).unwrap();
+        button
+    }
+
+    fn named_hit(snapshot: &ScriptLayout, label: &str) -> FragKind {
+        snapshot.page().lines.iter().flat_map(|line| &line.frags)
+            .find(|frag| frag.text == label).unwrap().kind
+    }
+
+    #[test]
+    fn click_listeners_register_deduplicate_deliver_in_order_and_remove() {
+        let dom = parse("<div id=root></div><button id=static type=button>Static</button>");
+        let mut doc = ScriptDocument::new(dom, Budget::DEFAULT);
+        let one = build_counter(&mut doc, "First");
+        let two = build_counter(&mut doc, "Second");
+        let native = doc.element(doc.navigation(), "static").unwrap();
+        let a = ClickCallback(1);
+        let b = ClickCallback(2);
+        let before = doc.remaining();
+        assert_eq!(doc.register_click_listener(native, a), Err(MutationError::NoSuchElement));
+        assert_eq!(doc.register_click_listener(one, a), Ok(true));
+        assert_eq!(doc.register_click_listener(one, b), Ok(true));
+        assert_eq!(doc.register_click_listener(one, a), Ok(false));
+        assert_eq!(doc.register_click_listener(two, b), Ok(true));
+        assert_eq!(doc.remaining().operations, before.operations - 3);
+        let snapshot = render(&doc);
+        let first = named_hit(&snapshot, "First");
+        let second = named_hit(&snapshot, "Second");
+        assert_eq!(doc.click_listeners(&snapshot, first), Ok(alloc::vec![a, b]));
+        assert_eq!(doc.click_listeners(&snapshot, second), Ok(alloc::vec![b]));
+        assert_eq!(doc.remove_click_listener(one, a), Ok(true));
+        assert_eq!(doc.remove_click_listener(one, a), Ok(false));
+        assert_eq!(doc.click_listeners(&snapshot, first), Ok(alloc::vec![b]));
+        assert_eq!(doc.click_listeners(&snapshot, named_hit(&snapshot, "Static")), Err(MutationError::NoSuchElement));
+    }
+
+    #[test]
+    fn old_snapshots_do_not_target_new_buttons_and_detach_reclaims_slots() {
+        let markup = "<div id=root></div>";
+        let mut doc = ScriptDocument::new(parse(markup), Budget::DEFAULT);
+        let nav = doc.navigation();
+        let previous = build_counter(&mut doc, "Previous");
+        doc.register_click_listener(previous, ClickCallback(5)).unwrap();
+        let old = render(&doc);
+        let old_hit = named_hit(&old, "Previous");
+        doc.set_text(nav, "root", "").unwrap();
+        assert!(doc.clicks.is_empty());
+        let next = build_counter(&mut doc, "Next");
+        doc.register_click_listener(next, ClickCallback(6)).unwrap();
+        let fresh = render(&doc);
+        let fresh_hit = named_hit(&fresh, "Next");
+        assert_eq!(old_hit, fresh_hit, "the rendered field index is reused");
+        assert_eq!(doc.click_listeners(&old, old_hit), Err(MutationError::NoSuchElement));
+        assert_eq!(doc.click_listeners(&fresh, fresh_hit), Ok(alloc::vec![ClickCallback(6)]));
+
+        doc.replace_document(parse(markup)).unwrap();
+        let current = build_counter(&mut doc, "Current");
+        assert_eq!(current.render_index(), previous.render_index());
+        assert_eq!(doc.register_click_listener(previous, ClickCallback(7)), Err(MutationError::StaleNavigation));
+        assert_eq!(doc.remove_click_listener(next, ClickCallback(6)), Err(MutationError::StaleNavigation));
+        assert_eq!(doc.click_listeners(&fresh, fresh_hit), Err(MutationError::StaleNavigation));
+        let current_snapshot = render(&doc);
+        assert!(doc.click_listeners(&current_snapshot, named_hit(&current_snapshot, "Current")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn listeners_obey_both_live_count_and_cumulative_navigation_budget() {
+        let mut doc = ScriptDocument::new(parse("<div id=root></div>"), Budget {
+            operations: MAX_CLICK_LISTENERS + 2, ..Budget::DEFAULT
+        });
+        let button = build_counter(&mut doc, "Count");
+        for i in 0..MAX_CLICK_LISTENERS {
+            assert_eq!(doc.register_click_listener(button, ClickCallback(i as u32)), Ok(true));
+        }
+        let excess = ClickCallback(MAX_CLICK_LISTENERS as u32);
+        assert_eq!(doc.register_click_listener(button, excess), Err(MutationError::ListenerLimit));
+        assert_eq!(doc.remove_click_listener(button, ClickCallback(0)), Ok(true));
+        assert_eq!(doc.register_click_listener(button, excess), Err(MutationError::BudgetExhausted));
+        let snapshot = render(&doc);
+        assert_eq!(doc.click_listeners(&snapshot, named_hit(&snapshot, "Count")).unwrap().len(), MAX_CLICK_LISTENERS - 1);
     }
 
 }
