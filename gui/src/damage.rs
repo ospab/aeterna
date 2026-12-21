@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Damage tracking: the set of rectangles that must be repainted.
 //!
-//! Rectangles are merged when they overlap or when merging wastes little
+//! Rectangles that touch or overlap are merged only when doing so wastes little
 //! area; past `max_rects` everything collapses into the bounding box.  This
 //! keeps per-frame work proportional to what changed (a blinking caret, a
 //! hovered button, a moving cursor), and the same rect list is what a client
@@ -41,15 +41,20 @@ impl Damage {
             while i < self.rects.len() {
                 let o = self.rects[i];
                 if o.contains_rect(&r) { return; }
-                let u = o.union(&r);
-                let waste = u.area() - o.area() - r.area() + o.intersect(&r).area();
-                if o.outset(1).intersects(&r) && (waste <= (o.area() + r.area()) / 4 || r.contains_rect(&o) || o.intersects(&r)) {
-                    r = u;
-                    self.rects.swap_remove(i);
-                    merged = true;
-                } else {
-                    i += 1;
+                if o.outset(1).intersects(&r) {
+                    let u = o.union(&r);
+                    let repaint_pixels = o.area() + r.area();
+                    let covered = repaint_pixels - o.intersect(&r).area();
+                    // Overlap alone is not enough: two thin crossing strips can
+                    // otherwise invalidate almost the whole screen.
+                    if u.area() - covered <= repaint_pixels / 4 {
+                        r = u;
+                        self.rects.swap_remove(i);
+                        merged = true;
+                        continue;
+                    }
                 }
+                i += 1;
             }
             if !merged { break; }
         }
@@ -78,6 +83,57 @@ impl Damage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_sparse_crossing_strips_separate() {
+        let horizontal = Rect::new(0, 539, 1920, 1);
+        let vertical = Rect::new(959, 0, 1, 1080);
+        let mut d = Damage::new();
+        d.add(horizontal);
+        d.add(vertical);
+        assert!(d.rects().iter().any(|r| r.contains_rect(&horizontal)));
+        assert!(d.rects().iter().any(|r| r.contains_rect(&vertical)));
+        let pixels: i64 = d.rects().iter().map(Rect::area).sum();
+        assert_eq!(pixels, 3000, "avoid repainting otherwise clean screen pixels");
+    }
+
+    #[test]
+    fn clipped_recomposition_matches_full_translucent_composite() {
+        use crate::{canvas::Canvas, color::Color, surface::Surface};
+
+        let screen = Rect::from_size(64, 48);
+        let horizontal = Rect::new(0, 23, 64, 1);
+        let vertical = Rect::new(31, 0, 1, 48);
+        let background = Color::WHITE.premul();
+        let compose = |surface: &mut Surface, rect: Rect| {
+            let mut canvas = Canvas::new(surface.view_mut());
+            canvas.set_clip(rect);
+            // Desktop::compose repaints the backdrop before blending windows.
+            canvas.clear_rect(rect, background);
+            canvas.fill_rect(horizontal, Color::BLACK.fade(128));
+            canvas.fill_rect(vertical, Color::BLACK.fade(192));
+        };
+
+        let mut partial = Surface::new_filled(screen.w, screen.h, background);
+        let mut damage = Damage::new();
+        damage.add_all(&[horizontal, vertical]);
+        for rect in damage.rects() {
+            compose(&mut partial, *rect);
+        }
+
+        let mut full = Surface::new_filled(screen.w, screen.h, background);
+        compose(&mut full, screen);
+        assert!(partial.data == full.data, "clipped regions must agree pixel for pixel");
+    }
+
+    #[test]
+    fn still_bounds_the_number_of_separate_rects() {
+        let rects = [Rect::new(0, 0, 3, 3), Rect::new(100, 100, 3, 3), Rect::new(200, 200, 3, 3)];
+        let mut d = Damage::new();
+        d.max_rects = 2;
+        d.add_all(&rects);
+        assert_eq!(d.rects(), &[Rect::new(0, 0, 203, 203)]);
+    }
 
     #[test]
     fn merges_overlaps() {
