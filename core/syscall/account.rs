@@ -23,6 +23,7 @@
 //! | 7 | | lock: a shell that gets the console asks for the password |
 //! | 8 | | log in without a password where the settings allow it |
 //! | 9 | | return the current user's name in an ordinary session, also for restricted programs |
+//! | 10 | password bytes; empty for availability | SSH daemon: verify its own account without changing the session |
 
 use alloc::format;
 use alloc::string::String;
@@ -35,6 +36,26 @@ use crate::userspace::plum::account as acc;
 use super::SyscallError as E;
 
 pub fn account(op: u64, req: u64, req_len: u64, out: u64, out_cap: u64) -> i64 {
+    if op == 10 {
+        let Some(user) = rights::ssh_password_user() else { return E::PermissionDenied as i64; };
+        const MAX_PASSWORD: u64 = 256;
+        if req_len > MAX_PASSWORD || out_cap != 0 { return E::InvalidArgument as i64; }
+        if req_len == 0 {
+            return if acc::has_password(&user.name) { 0 } else { E::PermissionDenied as i64 };
+        }
+        let mut bytes = [0u8; MAX_PASSWORD as usize];
+        let input = &mut bytes[..req_len as usize];
+        let result = match usercopy::copy_from_user(input, req) {
+            Err(error) => E::from(error) as i64,
+            Ok(()) => match core::str::from_utf8(input) {
+                Ok(password) if !input.contains(&0) && acc::check(&user.name, password) => 0,
+                _ => E::PermissionDenied as i64,
+            },
+        };
+        // Clear even if copying failed after writing part of the buffer.
+        for byte in &mut bytes { unsafe { core::ptr::write_volatile(byte, 0); } }
+        return result;
+    }
     if op == 9 {
         let Some(user) = rights::user().filter(|_| !rights::changes_system()) else {
             return E::PermissionDenied as i64;

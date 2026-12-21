@@ -333,6 +333,8 @@ pub fn check(name: &str, password: &str) -> bool {
 
 pub fn has_no_password(name: &str) -> bool { find(name).is_some_and(|a| a.hash.is_empty()) }
 
+pub(crate) fn has_password(name: &str) -> bool { find(name).is_some_and(|a| !a.hash.is_empty()) }
+
 /// May `name` with this password approve a change of the system? An administrator only.
 pub fn approves(name: &str, password: &str) -> bool {
     let ok = check(name, password);

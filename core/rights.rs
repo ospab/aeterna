@@ -109,6 +109,8 @@ pub struct Rights {
     grants: Vec<Grant>,
     /// The whole network.
     net: bool,
+    /// Only the installed SSH daemon can verify its own user's password.
+    ssh_password: bool,
     /// Without `net`: only these hosts (`net example.com`; a subdomain counts) and the addresses
     /// they resolved to.
     hosts: Vec<String>,
@@ -386,12 +388,16 @@ pub(crate) fn for_service(path: &str, argv: &[&str], envp: &[&str], user: User) 
 
 fn for_program_from(path: &str, argv: &[&str], envp: &[&str], parent: Arc<Rights>) -> Arc<Rights> {
     let path = clean(path);
-    if under_any(&path, &SYSTEM_DIRS) { return parent; }
+    if under_any(&path, &SYSTEM_DIRS) {
+        if !parent.ssh_password { return parent; }
+        return Arc::new(Rights { ssh_password: false, ..(*parent).clone() });
+    }
     let env = |k: &str| envp.iter().find_map(|e| e.strip_prefix(k)?.strip_prefix('='));
     let cwd = env("PWD").unwrap_or("/");
     let name = path.rsplit('/').next().unwrap_or("");
 
     let mut r = Rights { prog: key_of(&path), user: parent.user.clone(), system: parent.system, ..Rights::default() };
+    r.ssh_password = path == "/usr/bin/aeterna-sshd";
     r.grant(path.clone(), false, false);
     for p in COMMON { r.grant(p.into(), false, true); }
     r.grant(format!("/tmp/{}", name), true, true);
@@ -546,6 +552,12 @@ pub fn resolved(ip: [u8; 4]) {
 
 /// Only for the session: commands of the kernel, questions of other programs.
 pub fn full() -> bool { scheduler::current_rights().full }
+
+/// A daemon is bound to the identity that launched it. Its shell cannot inherit this grant.
+pub(crate) fn ssh_password_user() -> Option<Arc<User>> {
+    let rights = scheduler::current_rights();
+    if rights.ssh_password && !rights.changes_system() { rights.user.clone() } else { None }
+}
 
 /// End another program. One's own children are always allowed, processes of other users only to
 /// administrators.

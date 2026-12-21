@@ -2,14 +2,14 @@
 
 `aeterna-sshd` uses libssh for SSH-2 and starts `/bin/sh` under the AETERNA account
 that launched it. The SSH login name must match that account. The server requires
-one authorized public key. It accepts both remote commands and an interactive
+one authorized public key by default. It accepts both remote commands and an interactive
 session with a private terminal. It serves one connection at a time.
 The package grants access to the account's home. Use a public key from a
 client you trust with that account.
 
 Build the kernel and C SDK from the same checkout, then build
 `bash ports/port.sh build aeterna-sshd`. The host needs CMake. Install
-`aeterna-sshd-0.2.0.tmt` with Tomato on the guest running the new kernel.
+`aeterna-sshd-0.3.0.tmt` with Tomato on the guest running the new kernel.
 The guest needs RDRAND for key generation. For QEMU, use `-cpu max`.
 
 ## Configuration and startup
@@ -22,7 +22,17 @@ address = 192.168.56.101
 port = 2222
 host_key = host_key
 authorized_key = authorized_key
+password_authentication = no
 ```
+
+Password sign-in is off by default. To enable it, first set a nonempty password
+for the daemon's local account with `passwd`, then set `password_authentication = yes`
+and restart the daemon. The SSH login must still match that account. The same
+account password is verified by the kernel without changing or unlocking the local
+session. Passwords are not stored in the SSH configuration. If an authorized
+public-key file is present, key sign-in still works; an absent file is allowed
+only when password authentication is enabled. A client gets at most three
+password attempts on a connection. Prefer key sign-in for exposed listeners.
 
 Omitted settings use these defaults, with `127.0.0.1` for the address.
 Relative key paths are relative to the config directory. Absolute paths and
@@ -67,5 +77,5 @@ respective accounts. Other computers cannot reach the guest on a host-only
 network unless the host has explicitly enabled routing.
 
 The server runs in the foreground. Stop it with Ctrl+C in the guest console.
-The package does not provide password login, forwarding or file-transfer
+The package does not provide forwarding or file-transfer
 subsystems.

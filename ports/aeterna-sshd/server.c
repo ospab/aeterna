@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 enum { BUFFER_SIZE = 4096, LOGIN_TIMEOUT = 30, FINISH_TIMEOUT = 5 };
+enum { VERIFY_OWN_PASSWORD = 10, MAX_PASSWORD = 256, MAX_PASSWORD_ATTEMPTS = 3 };
 enum { TTY_SET_FG = 3, TTY_INTERRUPT = 4, TTY_SET_SIZE = 7 };
 
 struct settings {
@@ -31,6 +32,7 @@ struct settings {
     char address[INET_ADDRSTRLEN];
     int port;
     ssh_key allowed;
+    bool password_authentication;
 };
 
 struct buffer {
@@ -48,6 +50,7 @@ struct connection {
     int input, output, error, tty;
     int columns, rows;
     bool authenticated, pty;
+    unsigned password_attempts;
 };
 
 static void close_fd(int *fd)
@@ -169,6 +172,12 @@ static int load_config(struct settings *s)
             } else if (strcmp(name, "authorized_key") == 0) {
                 setting = 8;
                 valid = key_path(s, s->authorized_key, sizeof s->authorized_key, value);
+            } else if (strcmp(name, "password_authentication") == 0) {
+                setting = 16;
+                if (strcmp(value, "yes") == 0 || strcmp(value, "no") == 0) {
+                    s->password_authentication = strcmp(value, "yes") == 0;
+                    valid = 0;
+                }
             }
         }
         if (valid == 0 && (seen & setting) == 0) {
@@ -323,7 +332,8 @@ static int authenticate(ssh_session session, const char *user, ssh_key key,
 {
     (void)session;
     struct connection *c = data;
-    if (user == NULL || key == NULL || strcmp(user, c->settings->user) != 0 ||
+    if (user == NULL || key == NULL || c->settings->allowed == NULL ||
+        strcmp(user, c->settings->user) != 0 ||
         ssh_key_cmp(key, c->settings->allowed, SSH_KEY_CMP_PUBLIC) != 0)
         return SSH_AUTH_DENIED;
     if (signature == SSH_PUBLICKEY_STATE_VALID) {
@@ -332,6 +342,24 @@ static int authenticate(ssh_session session, const char *user, ssh_key key,
     }
     /* A key probe receives PK_OK. Only a valid signature authenticates. */
     return signature == SSH_PUBLICKEY_STATE_NONE ? SSH_AUTH_SUCCESS : SSH_AUTH_DENIED;
+}
+
+static int authenticate_password(ssh_session session, const char *user,
+                                 const char *password, void *data)
+{
+    (void)session;
+    struct connection *c = data;
+    if (!c->settings->password_authentication || c->password_attempts >= MAX_PASSWORD_ATTEMPTS)
+        return SSH_AUTH_DENIED;
+    ++c->password_attempts;
+    if (user == NULL || password == NULL || strcmp(user, c->settings->user) != 0)
+        return SSH_AUTH_DENIED;
+    size_t length = strnlen(password, MAX_PASSWORD + 1);
+    if (length == 0 || length > MAX_PASSWORD ||
+        oos_syscall5(OOS_SYS_ACCOUNT, VERIFY_OWN_PASSWORD, (long)password, length, 0, 0) != 0)
+        return SSH_AUTH_DENIED;
+    c->authenticated = true;
+    return SSH_AUTH_SUCCESS;
 }
 
 static int request_pty(ssh_session session, ssh_channel channel, const char *term,
@@ -466,10 +494,12 @@ static void serve_session(ssh_session session, const struct settings *s)
     struct ssh_server_callbacks_struct callbacks = {
         .userdata = &c,
         .auth_pubkey_function = authenticate,
+        .auth_password_function = authenticate_password,
         .channel_open_request_session_function = open_session,
     };
     ssh_callbacks_init(&callbacks);
-    ssh_set_auth_methods(session, SSH_AUTH_METHOD_PUBLICKEY);
+    ssh_set_auth_methods(session, (s->allowed ? SSH_AUTH_METHOD_PUBLICKEY : 0) |
+                                  (s->password_authentication ? SSH_AUTH_METHOD_PASSWORD : 0));
     if (ssh_set_server_callbacks(session, &callbacks) != SSH_OK) goto disconnect;
 
     time_t deadline = monotonic_now() + LOGIN_TIMEOUT;
@@ -536,7 +566,14 @@ disconnect:
 
 static int listen_for_clients(struct settings *s)
 {
-    if (ssh_pki_import_pubkey_file(s->authorized_key, &s->allowed) != SSH_OK) {
+    if (s->password_authentication &&
+        oos_syscall5(OOS_SYS_ACCOUNT, VERIFY_OWN_PASSWORD, 0, 0, 0, 0) != 0) {
+        fputs("Password authentication requires a supported kernel and a local account password.\n", stderr);
+        return 1;
+    }
+    struct stat key_stat;
+    bool key_optional = s->password_authentication && stat(s->authorized_key, &key_stat) < 0 && errno == ENOENT;
+    if (!key_optional && ssh_pki_import_pubkey_file(s->authorized_key, &s->allowed) != SSH_OK) {
         fprintf(stderr, "Cannot read an SSH public key from %s\n", s->authorized_key);
         return 1;
     }
