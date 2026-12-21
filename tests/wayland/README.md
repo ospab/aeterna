@@ -128,3 +128,52 @@ shared backing storage, with correct rights, size and lifetime. Keep
 native `liboos::mem::MemoryRegion` as a distinct capability API until the
 POSIX FD bridge really provides those guarantees. Until then, no
 `wl_shm` global should be advertised based on a successful `mmap` call.
+
+## Positive native region control and a future FD-backed seam
+
+The built-in `selftest=mem` group already tests the **native** sharing API.
+On exact `cece058`, boot offline from the verified original ISO and press
+`e` on the Live entry, append ` selftest=mem` and press Enter. This is a
+one-time in-memory command-line edit; no disk or writable virtual media is
+needed. The relevant expected serial evidence:
+
+- `[memtest client] all checks passed`
+- `[RING3] mem share: client exit Some(0), server exit Some(42)`
+- `[RING3] mem: write to read-only map killed: pass`
+- `[RING3] mem frames: 0 not returned after the mem tests`
+
+`src/main.rs` creates a kernel Channel and launches two ring-3 processes
+with opposite bootstrap endpoint rights. `user/memtest/src/main.rs` checks
+a zero-initialized two-page MemoryRegion, sends separate writable and
+read-only duplicates by native handle IPC, verifies live updates in both
+directions, and verifies that a mapping remains after the receiver closes
+its handle. It rejects a writable map from a read-only handle and an
+interior address unmap; the distinct write-to-read-only process checks the
+actual hardware page permission. This exercises the real implementation,
+not a new mock or a userspace backing file.
+
+**Smallest future bridge, not yet implemented:** make a distinct anonymous
+shared-memory FD backed by a ref-counted MemoryRegion of an immutable size,
+rather than treating a pathname-backed file or a copied map as a shared
+object. A dedicated open-file kind could hold an object reference and an
+attenuated access mask; converting an allowed FD to a mapping must look up
+that reference and mask within the current process's kernel FD table.
+Never interpret an integer supplied by the receiver as an object ID or
+reuse a generic file's pathname to find the backing pages. The starting
+page and view extent, including any page-rounding, must be checked against
+the backing size before allocating address space. The native object
+already owns the pages and pins a reference for each full view
+(`core/object.rs::mem_map`/ `mem_unmap`); a future ranged FD view needs
+its own tracked extent and TLB teardown before dropping its reference.
+Deny unsupported resize/protection combinations rather than acknowledging
+an operation with no effect. Wayland should not advertise resize or claim
+general file mapping from this initial object design.
+
+Before using the FD bridge for `wl_shm`, prove that a later exported
+read-only view cannot be mapped writable, independently mapped overlapping
+ranges agree only on their intersection, out-of-bounds offset/length is
+rejected with no partial state, and closing an FD leaves existing views
+alive until their final unmap/exit without leaking frames. These are future
+tests at the POSIX FD seam. The current native control does not check
+arbitrary offset/length views or POSIX shared mapping, and moving a native
+Channel handle is not `SCM_RIGHTS` support.
