@@ -1,0 +1,10 @@
+[package]
+name = "desktop-files-host-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+oos-ui = { path = "../../../../gui" }

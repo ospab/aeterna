@@ -113,6 +113,36 @@ impl Files {
         self.refresh(cx);
     }
 
+    fn back(&mut self, cx: &mut Ctx) {
+        if let Some(p) = self.back.pop() {
+            self.forward.push(core::mem::replace(&mut self.dir, p));
+            self.refresh(cx);
+        }
+    }
+
+    fn forward(&mut self, cx: &mut Ctx) {
+        if let Some(p) = self.forward.pop() {
+            self.back.push(core::mem::replace(&mut self.dir, p));
+            self.refresh(cx);
+        }
+    }
+
+    fn focus_path(&self, cx: &mut Ctx, win: WinId) {
+        if let Some(ui) = cx.ui(win) {
+            ui.set_focus(Some(self.path));
+            ui.select_all(self.path);
+        }
+    }
+
+    fn cancel_path(&self, cx: &mut Ctx, win: WinId) {
+        if let Some(ui) = cx.ui(win) {
+            if ui.focused() == Some(self.path) {
+                ui.set_text(self.path, &self.dir);
+                ui.set_focus(Some(self.list));
+            }
+        }
+    }
+
     fn selected(&self, cx: &mut Ctx) -> Option<String> {
         let i = cx.ui(self.win).and_then(|u| u.selected(self.list))?;
         self.items.get(i).map(|e| e.name.clone())
@@ -182,7 +212,7 @@ impl Application for Files {
         self.b_back = ui.icon_button(bar, Icon::ChevronLeft);
         self.b_fwd = ui.icon_button(bar, Icon::ChevronRight);
         self.b_up = ui.icon_button(bar, Icon::ArrowUp);
-        self.path = ui.text_field(bar, &self.dir, "Path");
+        self.path = ui.text_field(bar, &self.dir, "Path (Ctrl+L)");
         ui.width(self.path, Length::Fill(1));
         self.b_new = ui.button(bar, "New folder", ButtonKind::Secondary);
         self.b_rename = ui.button(bar, "Rename", ButtonKind::Secondary);
@@ -210,15 +240,9 @@ impl Application for Files {
             AppEvent::Action(Action::Clicked(n)) => {
                 let n = *n;
                 if n == self.b_back {
-                    if let Some(p) = self.back.pop() {
-                        self.forward.push(core::mem::replace(&mut self.dir, p));
-                        self.refresh(cx);
-                    }
+                    self.back(cx);
                 } else if n == self.b_fwd {
-                    if let Some(p) = self.forward.pop() {
-                        self.back.push(core::mem::replace(&mut self.dir, p));
-                        self.refresh(cx);
-                    }
+                    self.forward(cx);
                 } else if n == self.b_up {
                     let p = self.parent();
                     if p != self.dir { self.go(cx, &p, true); }
@@ -240,6 +264,10 @@ impl Application for Files {
                 if let Some(ui) = cx.ui(win) { ui.set_focus(Some(self.list)); }
             }
             AppEvent::Key(Event::KeyDown { key, mods, .. }) => match key {
+                Key::Char(c) if *mods == Modifiers::CTRL && c.eq_ignore_ascii_case(&'l') => self.focus_path(cx, win),
+                Key::Escape if *mods == Modifiers::NONE => self.cancel_path(cx, win),
+                Key::Left if mods.alt && !mods.shift && !mods.ctrl && !mods.meta => self.back(cx),
+                Key::Right if mods.alt && !mods.shift && !mods.ctrl && !mods.meta => self.forward(cx),
                 Key::Backspace => { let p = self.parent(); if p != self.dir { self.go(cx, &p, true); } }
                 Key::Enter => {
                     let sel = cx.ui(win).and_then(|u| u.selected(self.list));

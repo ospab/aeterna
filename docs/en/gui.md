@@ -47,6 +47,13 @@ in `apps/desktop/src/shell.rs`).
 Ctrl+C is an ordinary key in the desktop: it copies, or ends the command in a terminal window.
 The desktop is a superprogram ([System calls](syscall-abi.md), `superprogram`).
 
+### Files from the keyboard
+
+Use **Ctrl+L** to select the current path, type a folder and press **Enter**.
+**Esc** cancels an unsubmitted path and returns to the file list. From the list,
+**Alt+Left** and **Alt+Right** go back and forward through visited folders.
+The arrow keys still move the caret while editing an address.
+
 ## Style
 
 Settings > Look changes the style. It applies at once and is saved in
