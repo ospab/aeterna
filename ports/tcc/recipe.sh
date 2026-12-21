@@ -3,7 +3,7 @@
 # libtcc1.a is built here by clang: the tcc built here runs only in ospab.os.
 
 VERSION=0.9.27
-REV=0
+REV=1
 DESCRIPTION="Tiny C Compiler"
 LICENSE=LGPL-2.1
 HOMEPAGE=https://bellard.org/tcc/

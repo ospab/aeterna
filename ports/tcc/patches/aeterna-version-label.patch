@@ -1,0 +1,14 @@
+Report the actual target OS for the native AETERNA compiler without changing
+other upstream target names or predefined macros.
+
+--- a/tcc.c
++++ b/tcc.c
+@@ -160,6 +160,8 @@ static const char version[] =
+         " Windows"
+ #elif defined(TCC_TARGET_MACHO)
+         " Darwin"
++#elif defined(__ospab__)
++        " AETERNA"
+ #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__)
+         " FreeBSD"
+ #else
