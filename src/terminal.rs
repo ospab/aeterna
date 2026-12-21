@@ -814,7 +814,15 @@ fn execute_command(line: &str) {
     ospab_os::core::rights::command_scope(|| {
         let direct = !needs_shell(line) && is_console_command(command);
         if direct {
+            // Tomato reports failure through Plum's I/O status. Keep the
+            // console's command approval while updating the shell's $?.
+            if command == "tomato" {
+                ospab_os::plum::io::begin_command();
+            }
             dispatch_console(command, args);
+            if command == "tomato" {
+                ospab_os::plum::set_exit_code(ospab_os::plum::io::end_command());
+            }
         } else {
             ospab_os::plum::run_line(line);
         }
