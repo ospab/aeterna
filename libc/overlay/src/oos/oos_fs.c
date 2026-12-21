@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <termios.h>
@@ -33,6 +34,7 @@
 
 #define K_STAT_FILE 1
 #define K_STAT_DIR 2
+#define K_STAT_NULL 3
 
 /* ---- working directory and paths ---- */
 
@@ -293,7 +295,7 @@ static long do_open(int dirfd, const char *path, int flags)
 		mode = 0;
 	} else {
 		/* 1 empties the file, but such a descriptor cannot read */
-		mode = (flags & O_TRUNC) && acc == O_WRONLY ? 1 : 2;
+		mode = acc == O_WRONLY && ((flags & O_TRUNC) || strcmp(abs, "/dev/null") == 0) ? 1 : 2;
 		if (flags & O_APPEND) mode += 4;
 	}
 	if (flags & O_CLOEXEC) mode |= OOS_OPEN_CLOEXEC;
@@ -450,6 +452,10 @@ static int info(const char *path, long len, struct stat *st)
 	if (e < 0 && !(path && len == 1 && path[0] == '/')) return oos_ret(e, EIO);
 	memset(st, 0, sizeof *st);
 	st->st_mode = r[1] == K_STAT_DIR ? (S_IFDIR | 0755) : (S_IFREG | 0644);
+	if (r[1] == K_STAT_NULL) {
+		st->st_mode = S_IFCHR | 0666;
+		st->st_rdev = makedev(1, 3);
+	}
 	st->st_nlink = 1;
 	st->st_size = r[0];
 	st->st_blksize = 4096;
@@ -476,7 +482,7 @@ int __fstat(int fd, struct stat *st)
 	}
 	long kind = __oos_fdkind(fd);
 	if (kind < 0) { errno = EBADF; return -1; }
-	if (kind == OOS_KIND_FILE) return info(0, fd, st);
+	if (kind == OOS_KIND_FILE || kind == OOS_KIND_NULL) return info(0, fd, st);
 	memset(st, 0, sizeof *st);
 	if (is_terminal(kind)) st->st_mode = S_IFCHR | 0620;
 	else if (kind == OOS_KIND_SOCKET || kind == OOS_KIND_PAIR) st->st_mode = S_IFSOCK | 0600;

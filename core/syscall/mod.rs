@@ -744,6 +744,12 @@ fn syscall_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
         Kind::PipeWrite(p) => pipe_write(&p.pipe, buf_ptr, len, ofd.nonblock()),
         Kind::Pair { write, .. } => pipe_write(&write.pipe, buf_ptr, len, ofd.nonblock()),
         Kind::Socket(s) => sockfd::write(s, buf_ptr, len as u64, ofd.nonblock(), 0),
+        Kind::Null { writable, .. } => {
+            if !writable { return SyscallError::BadHandle as i64; }
+            if !can_fs_write() { return SyscallError::PermissionDenied as i64; }
+            if !crate::mm::usercopy::range_ok(buf_ptr, len) { return SyscallError::BadAddress as i64; }
+            len as i64
+        }
         Kind::File(f) => {
             if !f.writable {
                 return SyscallError::BadHandle as i64;
@@ -806,6 +812,12 @@ fn syscall_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
         Kind::Tty(t) => crate::core::tty::read(t, buf_ptr, len, ofd.nonblock()),
         Kind::Pair { read, .. } => pipe_read(&read.pipe, buf_ptr, len, ofd.nonblock()),
         Kind::Socket(s) => sockfd::read(s, buf_ptr, len as u64, ofd.nonblock(), false, 0),
+        Kind::Null { readable, .. } => {
+            if !readable { return SyscallError::BadHandle as i64; }
+            if !can_fs_read() { return SyscallError::PermissionDenied as i64; }
+            if !crate::mm::usercopy::range_ok(buf_ptr, len) { return SyscallError::BadAddress as i64; }
+            0
+        }
         Kind::File(f) => {
             if !f.readable {
                 return SyscallError::BadHandle as i64;
@@ -939,6 +951,10 @@ fn syscall_seek(fd: u64, offset: u64, whence: u64) -> i64 {
         None => return SyscallError::BadHandle as i64,
     };
     match &ofd.kind {
+        Kind::Null { .. } => {
+            if !can_fs_read() { return SyscallError::PermissionDenied as i64; }
+            0
+        }
         Kind::File(f) => {
             if !can_fs_read() {
                 return SyscallError::PermissionDenied as i64;

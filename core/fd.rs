@@ -73,6 +73,8 @@ pub enum Kind {
     Stdout,
     Stderr,
     File(VfsFile),
+    /// /dev/null has no backing storage or file offset.
+    Null { readable: bool, writable: bool, append: AtomicBool },
     PipeRead(PipeEnd),
     PipeWrite(PipeEnd),
     /// The slave side of a terminal served by a ring-3 console server (core/tty.rs).
@@ -118,6 +120,7 @@ pub const KIND_PIPE_WRITE: i64 = 4;
 pub const KIND_TTY: i64 = 5;
 pub const KIND_SOCKET: i64 = 6;
 pub const KIND_PAIR: i64 = 7;
+pub const KIND_NULL: i64 = 8;
 
 impl Ofd {
     pub fn new(kind: Kind) -> Arc<Ofd> {
@@ -134,6 +137,18 @@ impl Ofd {
         }))
     }
 
+    pub fn null(readable: bool, writable: bool, append: bool) -> Arc<Ofd> {
+        Ofd::new(Kind::Null { readable, writable, append: AtomicBool::new(append) })
+    }
+
+    pub fn null_append(&self) -> bool {
+        matches!(&self.kind, Kind::Null { append, .. } if append.load(Ordering::Relaxed))
+    }
+
+    pub fn set_null_append(&self, on: bool) {
+        if let Kind::Null { append, .. } = &self.kind { append.store(on, Ordering::Relaxed); }
+    }
+
     pub fn nonblock(&self) -> bool {
         self.nonblock.load(Ordering::Relaxed)
     }
@@ -146,6 +161,7 @@ impl Ofd {
         match self.kind {
             Kind::Stdin | Kind::Stdout | Kind::Stderr => KIND_CONSOLE,
             Kind::File(_) => KIND_FILE,
+            Kind::Null { .. } => KIND_NULL,
             Kind::PipeRead(_) => KIND_PIPE_READ,
             Kind::PipeWrite(_) => KIND_PIPE_WRITE,
             Kind::Tty(_) => KIND_TTY,
@@ -160,6 +176,11 @@ impl Ofd {
             Kind::Stdin | Kind::PipeRead(_) => 0,
             Kind::Stdout | Kind::Stderr | Kind::PipeWrite(_) => 1,
             Kind::Tty(_) | Kind::Socket(_) | Kind::Pair { .. } => 2,
+            Kind::Null { readable, writable, .. } => match (*readable, *writable) {
+                (true, true) => 2,
+                (false, true) => 1,
+                _ => 0,
+            },
             Kind::File(f) => match (f.readable, f.writable) {
                 (true, true) => 2,
                 (false, true) => 1,

@@ -168,7 +168,7 @@ impl RamFs {
             );
 
             // /dev entries
-            for dev in &["/dev/null", "/dev/zero", "/dev/console", "/dev/ttyS0", "/dev/fb0", "/dev/mem"] {
+            for dev in &["/dev/zero", "/dev/console", "/dev/ttyS0", "/dev/fb0", "/dev/mem"] {
                 tree.insert(String::from(*dev), RamNode::File(Vec::new()));
             }
         }

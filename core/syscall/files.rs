@@ -82,14 +82,22 @@ fn from_unix(t: i64) -> i64 {
     crate::time::from_unix(t.div_euclid(NS), t.rem_euclid(NS) as u32)
 }
 
-/// 418: 48 bytes to `out`: size, kind (1 file, 2 directory), number of the file, time of the last
+/// 418: 48 bytes to `out`: size, kind (1 file, 2 directory, 3 null device), number of the file, time of the last
 /// change, of the last access, of the last change of the entry (8 bytes each). The number is
 /// made of the path: the same file has the same one until it is renamed.
 pub fn info(path: u64, len: u64, out: u64) -> i64 {
     if !super::can_fs_read() { return E::PermissionDenied as i64; }
-    let p = match target(path, len) { Ok((p, _)) => p, Err(e) => return e };
+    let p = if path == 0 && super::current_ofd(len).is_some_and(|ofd| matches!(ofd.kind, Kind::Null { .. })) {
+        String::from(fs::NULL_DEVICE)
+    } else {
+        match target(path, len) { Ok((p, _)) => p, Err(e) => return e }
+    };
     let Some(st) = fs::stat(&p) else { return E::NotFound as i64 };
-    let dir = st.node_type == fs::NodeType::Directory;
+    let kind = match st.node_type {
+        fs::NodeType::Directory => 2,
+        fs::NodeType::CharDevice if p == fs::NULL_DEVICE => 3,
+        _ => 1,
+    };
     // An open file was allowed when it was opened.
     let (size, t) = if path == 0 || rights::details(&p) {
         (st.size as u64, fs::times(&p).map_or([0; 3], |t| [to_unix(t.mtime), to_unix(t.atime), to_unix(t.ctime)]))
@@ -98,7 +106,7 @@ pub fn info(path: u64, len: u64, out: u64) -> i64 {
     };
     let number = p.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) >> 1 | 1;
     let mut rec = [0u8; 48];
-    for (i, v) in [size, if dir { 2 } else { 1 }, number, t[0] as u64, t[1] as u64, t[2] as u64].into_iter().enumerate() {
+    for (i, v) in [size, kind, number, t[0] as u64, t[1] as u64, t[2] as u64].into_iter().enumerate() {
         rec[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
     }
     usercopy::copy_to_user(out, &rec).map_or_else(|e| E::from(e) as i64, |_| 0)

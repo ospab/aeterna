@@ -117,7 +117,7 @@ file. Times are nanoseconds since 1970-01-01 UTC (i64).
 | No. | Call | Arguments → result |
 |---|---|---|
 | 417 | truncate | path*, length, size → 0. Cuts the file or extends it with zeros. InvalidArgument for a descriptor that is not open for writing, WrongType for a directory |
-| 418 | file_info | path*, length, out* → 0; 48 bytes, 8 each: size, kind (1 file, 2 directory), number, time of the last change, of the last access, of the last change of the entry. The number is made of the path: it stays until the file is renamed. Size and times are 0 for a file that the program may see but not read |
+| 418 | file_info | path*, length, out* → 0; 48 bytes, 8 each: size, kind (1 file, 2 directory, 3 null device), number, time of the last change, of the last access, of the last change of the entry. The number is made of the path: it stays until the file is renamed. Size and times are 0 for a file that the program may see but not read |
 | 419 | set_times | path*, length, atime, mtime → 0. The smallest i64 leaves a time as it is. NotSupported where the filesystem keeps no times |
 
 AeternaFS and files in memory keep all three times. FAT keeps the time of the last change in steps

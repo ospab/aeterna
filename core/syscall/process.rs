@@ -128,6 +128,7 @@ const F_DUPFD_CLOEXEC: u64 = 1030;
 const F_OOS_KIND: u64 = 1024;
 const FD_CLOEXEC: u64 = 1;
 const O_NONBLOCK: u64 = 0o4000;
+const O_APPEND: u64 = 0o2000;
 
 // 403: fcntl(fd, cmd, arg)
 pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
@@ -161,9 +162,12 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
                 None => return E::BadHandle as i64,
             };
             match cmd {
-                F_GETFL => ofd.access_mode() | if ofd.nonblock() { O_NONBLOCK as i64 } else { 0 },
+                F_GETFL => ofd.access_mode()
+                    | if ofd.nonblock() { O_NONBLOCK as i64 } else { 0 }
+                    | if ofd.null_append() { O_APPEND as i64 } else { 0 },
                 F_SETFL => {
                     ofd.set_nonblock(arg & O_NONBLOCK != 0);
+                    ofd.set_null_append(arg & O_APPEND != 0);
                     0
                 }
                 _ => ofd.kind_code(),

@@ -318,6 +318,11 @@ pub fn register_userspace_fs(path: &str, server_pid: u32, channel_id: u32) -> bo
 /// Returns (filesystem ref, relative path within that FS).
 /// Uses longest-prefix matching.
 fn resolve(path: &str) -> Option<(&'static dyn FileSystem, String)> {
+    // The device is a leaf. It is not a backing filesystem that can
+    // accept children or a hidden on-disk implementation of the device.
+    if path == NULL_DEVICE || path.strip_prefix(NULL_DEVICE).is_some_and(|rest| rest.starts_with('/')) {
+        return None;
+    }
     let mounts = MOUNTS.lock();
     for m in mounts.iter() {
         if path == m.path {
@@ -347,8 +352,15 @@ fn resolve(path: &str) -> Option<(&'static dyn FileSystem, String)> {
 
 use crate::core::rights::allowed;
 
+pub const NULL_DEVICE: &str = "/dev/null";
+
+fn null_entry() -> DirEntry {
+    DirEntry { name: String::from("null"), node_type: NodeType::CharDevice, size: 0 }
+}
+
 /// The caller checks access through a descriptor or a directory path.
 pub fn sync_path(path: &str) -> Option<Result<(), ()>> {
+    if path == NULL_DEVICE { return None; }
     let (fs, rel) = resolve(path)?;
     fs.sync_path(&rel)
 }
@@ -356,6 +368,7 @@ pub fn sync_path(path: &str) -> Option<Result<(), ()>> {
 /// Read the entire contents of a file. Returns None if not found.
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
     if !allowed(path, false) { return None; }
+    if path == NULL_DEVICE { return Some(Vec::new()); }
     let (fs, rel) = resolve(path)?;
     fs.read_file(&rel)
 }
@@ -364,6 +377,7 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
 /// Special path: /dev/audio → routed directly to HDA DMA ring buffer.
 pub fn write_file(path: &str, data: &[u8]) -> bool {
     if !allowed(path, true) { return false; }
+    if path == NULL_DEVICE { return true; }
     // /dev/audio: bypass RamFS, stream directly to audio driver
     if path == "/dev/audio" {
         crate::drivers::audio::write_pcm(data);
@@ -378,6 +392,7 @@ pub fn write_file(path: &str, data: &[u8]) -> bool {
 /// Append data to a file. Returns true on success.
 pub fn append_file(path: &str, data: &[u8]) -> bool {
     if !allowed(path, true) { return false; }
+    if path == NULL_DEVICE { return true; }
     match resolve(path) {
         Some((fs, rel)) => fs.append_file(&rel, data),
         None => false,
@@ -388,12 +403,18 @@ pub fn append_file(path: &str, data: &[u8]) -> bool {
 pub fn readdir(path: &str) -> Option<Vec<DirEntry>> {
     if !allowed(path, false) { return None; }
     let (fs, rel) = resolve(path)?;
-    fs.readdir(&rel)
+    let mut entries = fs.readdir(&rel)?;
+    if path == "/dev" || path == "/dev/" {
+        entries.retain(|entry| entry.name != "null");
+        entries.push(null_entry());
+    }
+    Some(entries)
 }
 
 /// Create a directory. Returns true on success.
 pub fn mkdir(path: &str) -> bool {
     if !allowed(path, true) { return false; }
+    if path == NULL_DEVICE { return false; }
     match resolve(path) {
         Some((fs, rel)) => fs.mkdir(&rel),
         None => false,
@@ -403,6 +424,7 @@ pub fn mkdir(path: &str) -> bool {
 /// Create an empty file (touch). Returns true on success.
 pub fn touch(path: &str) -> bool {
     if !allowed(path, true) { return false; }
+    if path == NULL_DEVICE { return true; }
     match resolve(path) {
         Some((fs, rel)) => fs.touch(&rel),
         None => false,
@@ -411,6 +433,7 @@ pub fn touch(path: &str) -> bool {
 
 /// Check if a path exists
 pub fn exists(path: &str) -> bool {
+    if path == NULL_DEVICE { return true; }
     match resolve(path) {
         Some((fs, rel)) => fs.exists(&rel),
         None => false,
@@ -419,6 +442,7 @@ pub fn exists(path: &str) -> bool {
 
 /// Get file/directory info
 pub fn stat(path: &str) -> Option<DirEntry> {
+    if path == NULL_DEVICE { return Some(null_entry()); }
     let (fs, rel) = resolve(path)?;
     fs.stat(&rel)
 }
@@ -435,6 +459,7 @@ pub fn times(path: &str) -> Option<Times> {
 /// Set the times of a path. False: not allowed, or the filesystem does not keep them.
 pub fn set_times(path: &str, atime: i64, mtime: i64) -> bool {
     if !allowed(path, true) { return false; }
+    if path == NULL_DEVICE { return false; }
     resolve(path).map_or(false, |(fs, rel)| fs.set_times(&rel, atime, mtime))
 }
 
@@ -446,12 +471,14 @@ pub fn truncate(path: &str, size: usize) -> bool {
 
 /// [`truncate`] for a file that is open for writing: the right was checked then.
 pub fn truncate_open(path: &str, size: usize) -> bool {
+    if path == NULL_DEVICE { return false; }
     resolve(path).map_or(false, |(fs, rel)| fs.truncate(&rel, size))
 }
 
 /// Remove a file
 pub fn remove(path: &str) -> bool {
     if !allowed(path, true) { return false; }
+    if path == NULL_DEVICE { return false; }
     match resolve(path) {
         Some((fs, rel)) => fs.remove(&rel),
         None => false,
@@ -461,6 +488,7 @@ pub fn remove(path: &str) -> bool {
 /// Rename/move a file or directory
 pub fn rename(from: &str, to: &str) -> bool {
     if !allowed(from, true) || !allowed(to, true) { return false; }
+    if from == NULL_DEVICE || to == NULL_DEVICE { return false; }
     match resolve(from) {
         Some((fs, rel_from)) => {
             // Only within one filesystem; a move to another one is a copy (mv does it).
@@ -512,6 +540,7 @@ pub fn open_file(path: &str, flags: u64) -> Option<Arc<Ofd>> {
     if readable && !allowed(path, false) || writable && !allowed(path, true) {
         return None;
     }
+    if path == NULL_DEVICE { return Some(Ofd::null(readable, writable, append)); }
 
     if !exists(path) {
         if !writable || !touch(path) {
@@ -683,6 +712,7 @@ pub fn sys_read(fd: usize, buf: &mut [u8]) -> i64 {
     match current_ofd(fd) {
         Some(o) => match &o.kind {
             Kind::File(f) => file_read(f, buf),
+            Kind::Null { readable: true, .. } => 0,
             _ => -1,
         },
         None => -1,
@@ -703,6 +733,7 @@ pub fn sys_write(fd: usize, data: &[u8]) -> i64 {
     match current_ofd(fd) {
         Some(o) => match &o.kind {
             Kind::File(f) => file_write(f, data),
+            Kind::Null { writable: true, .. } => data.len() as i64,
             _ => -1,
         },
         None => -1,
@@ -733,6 +764,7 @@ pub fn sys_seek(fd: usize, offset: i64, whence: i32) -> i64 {
     match current_ofd(fd) {
         Some(o) => match &o.kind {
             Kind::File(f) => file_seek(f, offset, whence),
+            Kind::Null { .. } if (0..=2).contains(&whence) => 0,
             _ => -1,
         },
         None => -1,

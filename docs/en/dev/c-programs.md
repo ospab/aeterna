@@ -156,6 +156,14 @@ inode open across a rename, deletion, or mount replacement. Symlinks,
 remain unsupported. Builds using older kernels keep the former process-local
 libc directory, which is not inherited.
 
+### Null device
+
+`/dev/null` is a character device, not a file in RAM. Reads return EOF and
+writes discard the data. A seek with a supported origin returns zero. Opening
+it still uses the normal file rights and capability checks. A package that
+needs to write to the device can request just `write /dev/null`, not access to
+all of `/dev`. Test with the native `tests/dev-cycle/null-probe.c`.
+
 ## What is missing
 
 These return -1 with `errno` = `ENOSYS` (or do nothing, where noted):
