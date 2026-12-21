@@ -3,8 +3,8 @@ version = "0.4.2"
 description = "Surf: web browser for ospab.os with tabs, bookmarks, history, tracker blocking, PNG images (ru/en)"
 arch = "x86_64"
 gui = "both"
-depends = []
-rights = ["net", "read /home/surf"]
+depends = ["surf-transport"]
+rights = ["net", "read /home/surf", "read /etc/ssl/cert.pem"]
 
 [[files]]
 src = "../target/x86_64-unknown-oos/release/surf"

@@ -6,7 +6,7 @@ keys are published here.
 
 Do not upload any ISO or TMT produced by this preview to a distribution
 repository. Keep Surf and its standalone QuickJS worker in disposable test
-machines until the browser's verified HTTPS and script integration are ready.
+machines until the public-site checks and script integration are ready.
 Keep the repository signing key on the authorized signing machine.
 
 ## Build the two application packages
@@ -27,14 +27,21 @@ The app workspace still resolves its declared dependencies and may need a
 network connection or a populated Cargo cache, even when building two
 packages. Do not remove the native target or replace it with a Linux build.
 
+Surf also needs the native `surf-transport` and `ca-certificates`
+packages at runtime. Build them from the repository root with
+`bash ports/port.sh build surf-transport` after building the native
+C SDK. See [Surf's transport notes](../../../apps/surf/transport/README.md)
+for the dependencies and isolated HTTPS regression test.
+
 ## Check the exact packages in a disposable QEMU ISO
 
 Use the checkout and package hashes recorded by the native build. Obtain those
 hashes before assembling the ISO; a hash of whatever happens to be in
 `apps/dist` does not identify a build. Return to the root of a clean checkout
 and set `PREVIEW_COMMIT`, `DESKTOP_SHA256` and `SURF_SHA256` from that record.
-This example uses the two package versions documented below and intentionally
-does not include the JavaScript worker.
+This example checks Desktop and Surf startup offline. It intentionally does
+not include the transport packages or JavaScript worker, so it only exercises
+browser-internal pages, not networking or JavaScript.
 
 ```bash
 set -euo pipefail
@@ -92,9 +99,11 @@ OVMF separately if needed. No live sites, TLS or JavaScript are exercised here.
 - Desktop 0.4.6 adds a real running-window panel, improved pointer ownership,
   Files sorting and refresh, keyboard navigation in Settings, and a rendering
   fix for thin outlines.
-- Surf 0.4.2 launches in AETERNA. It does **not** run page JavaScript. The
-  existing browser network path is not a verified HTTPS transport. Do not use
-  this preview to enter credentials or handle private browsing data.
+- Surf 0.4.2 launches in AETERNA. With the transport packages installed, it
+  validates certificates and rejects HTTPS-to-HTTP redirects. This was
+  tested against an isolated server; public HTTPS browsing and website
+  JavaScript are not confirmed. Do not use this preview to enter credentials
+  or handle private browsing data.
 - `ports/surf-js` is a separately built and tested worker for controlled
   scripts; installing it alone does not enable JavaScript in the browser.
   To exercise the one built-in demo, build the native C SDK, run

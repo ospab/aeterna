@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Verify the exact packaged Surf worker in a disposable BIOS guest.
+
+The caller supplies separately built Surf and surf-transport packages with
+the production code, a host packer, and the mkiso script/boot artifact
+variables. This script makes a separate fixture ISO; never release it.
+"""
+import argparse
+import contextlib
+import http.server
+import os
+from pathlib import Path
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+BODY = b"Verified Surf test body\n"
+TCP = ["good", "wrong", "unknown", "plain"]
+TYPE = {
+    " ": "spc", "-": "minus", "/": "slash", ".": "dot",
+    ":": "shift-semicolon", ";": "semicolon", "$": "shift-4",
+    "?": "shift-slash", "\n": "ret",
+}
+
+
+def certificate(pki, name, ip=None, signer=None):
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=pki, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if signer is None:
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-subj", f"/CN=Disposable Surf test {name} CA", "-keyout", f"{name}.key",
+                "-out", f"{name}.pem")
+        return
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={ip}",
+            "-keyout", f"{name}.key", "-out", f"{name}.csr")
+    (pki / "ext").write_text(f"subjectAltName=IP:{ip}\nextendedKeyUsage=serverAuth\n")
+    openssl("x509", "-req", "-days", "1", "-in", f"{name}.csr", "-CA", f"{signer}.pem",
+            "-CAkey", f"{signer}.key", "-CAcreateserial", "-extfile", "ext", "-out", f"{name}.pem")
+
+
+class Fixture(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        self.server.requests.append(self.path)
+        if self.path in self.server.redirects:
+            self.send_response(302)
+            self.send_header("Location", self.server.redirects[self.path])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(BODY)))
+        self.end_headers()
+        self.wfile.write(BODY)
+
+
+class LoopbackServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, address):
+        if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, ssl.SSLError)):
+            super().handle_error(request, address)
+
+
+def serve(pki, name):
+    s = LoopbackServer(("127.0.0.1", 0), Fixture)
+    s.redirects, s.requests = {}, []
+    if name != "plain":
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(pki / f"{name}.pem", pki / f"{name}.key")
+        s.socket = tls.wrap_socket(s.socket, server_side=True)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s
+
+
+def boot(qemu, firmware, iso, scratch, nic, cases):
+    serial = scratch / "fixture.serial"
+    serial.unlink(missing_ok=True)
+    args = [qemu, "-L", firmware, "-cpu", "max", "-m", "512", "-netdev", nic,
+            "-device", "e1000,netdev=nic", "-cdrom", iso, "-boot", "d", "-display", "none",
+            "-serial", f"file:{serial}", "-monitor", "stdio", "-no-reboot"]
+    with (scratch / "monitor.log").open("w") as log:
+        q = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+
+        def monitor(cmd):
+            q.stdin.write((cmd + "\n").encode())
+            q.stdin.flush()
+
+        def wait(marker, timeout=50):
+            until = time.monotonic() + timeout
+            while time.monotonic() < until:
+                data = serial.read_text(errors="replace") if serial.exists() else ""
+                if marker in data:
+                    return data
+                if q.poll() is not None:
+                    raise RuntimeError("guest exited")
+                time.sleep(.25)
+            raise RuntimeError(f"serial marker missing: {marker}")
+
+        def type_keys(s):
+            for c in s + "\n":
+                monitor(f"sendkey {TYPE.get(c, c)} 40")
+                time.sleep(.07)
+
+        try:
+            wait("prompt drawn")
+            time.sleep(2)
+            for name, address, code in cases:
+                type_keys(f"surf --fetch {address}; echo surf-{name}-$?")
+                wait(f"surf-{name}-", 20)
+                monitor(f"screendump {scratch / ('test-' + name + '.ppm')}")
+                time.sleep(.2)
+            data = serial.read_text(errors="replace")
+            assert all(re.search(rf"^surf-{name}-{code}$", data, re.M)
+                       for name, _, code in cases), data[-3000:]
+            assert data.count(BODY.decode().strip()) >= 3
+            assert data.count("the server certificate is not trusted for this address") >= 2
+            assert "to an unsafe destination" in data
+        finally:
+            if q.poll() is None:
+                monitor("quit")
+                q.wait(timeout=8)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("scratch", "mkiso", "tmt", "surf", "worker"):
+        parser.add_argument(key, type=Path)
+    args = parser.parse_args()
+    scratch = args.scratch.resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    pkg = scratch / "fixture-only-packages"
+    pkg.mkdir(exist_ok=True)
+    for path in (args.surf, args.worker):
+        shutil.copyfile(path, pkg / path.name)
+    with tempfile.TemporaryDirectory(prefix="ephemeral-test-pki-", dir=scratch) as temp:
+        pki = Path(temp)
+        for ca in ("trusted", "untrusted"):
+            certificate(pki, ca)
+        certificate(pki, "good", "10.0.2.100", "trusted")
+        certificate(pki, "wrong", "10.0.2.101", "trusted")
+        certificate(pki, "unknown", "10.0.2.100", "untrusted")
+        (pki / "fixture-ca.toml").write_text(
+            'name = "ca-certificates"\nversion = "0.0.1"\narch = "x86_64"\n'
+            'description = "Fixture CA. Do not release."\n\n'
+            '[[files]]\nsrc = "trusted.pem"\ndest = "/etc/ssl/cert.pem"\n')
+        subprocess.run([args.tmt.resolve(), "pack", pki / "fixture-ca.toml", "-o", pkg], check=True)
+        iso = scratch / "surf-fixture-only.iso"
+        cfg = scratch / "fixture.cfg"
+        shutil.copyfile(os.environ["CFG"], cfg)
+        env = dict(os.environ, ISO_PACKAGES="ca-certificates surf-transport surf",
+                   ISO_ROOT=str(scratch / "fixture-iso-stage"), PKG_DIR=str(pkg),
+                   CFG=str(cfg), TMT_BIN=str(args.tmt.resolve()))
+        subprocess.run(["bash", args.mkiso.resolve(), iso], env=env, check=True)
+        with contextlib.ExitStack() as context:
+            good, wrong, unknown, plain = [context.enter_context(serve(pki, name)) for name in TCP]
+            loc = lambda port, scheme="https": f"{scheme}://10.0.2.100:{port}"
+            good.redirects.update({"/redirect": "/page", "/down": loc(8446, "http") + "/leak"})
+            plain.redirects["/upgrade"] = loc(8443) + "/page"
+            cases = [("plain", loc(8446, "http") + "/page", 0),
+                     ("trusted", loc(8443) + "/redirect", 0),
+                     ("wrong", loc(8444) + "/page", 1),
+                     ("untrusted", loc(8445) + "/page", 1),
+                     ("down", loc(8443) + "/down", 1),
+                     ("upgrade", loc(8446, "http") + "/upgrade", 0)]
+            relay = Path(__file__).with_name("test-loopback-relay.py").resolve()
+            nic = "user,id=nic,restrict=on"
+            for port, server in enumerate((good, wrong, unknown, plain), start=8443):
+                nic += f",guestfwd=tcp:10.0.2.100:{port}-cmd:{sys.executable} {relay} {server.server_port}"
+            boot(os.environ["AETERNA_QEMU"], os.environ["AETERNA_QEMU_FIRMWARE"], iso, scratch, nic, cases)
+            assert good.requests == ["/redirect", "/page", "/down", "/page"]
+            assert not wrong.requests and not unknown.requests
+            assert plain.requests == ["/page", "/upgrade"], plain.requests
+            print("PASS: native plain HTTP, verified HTTPS, safe redirects, hostname and CA rejection,"
+                  " HTTPS downgrade refused; rejected destinations received no HTTP.")
+
+
+if __name__ == "__main__":
+    main()
