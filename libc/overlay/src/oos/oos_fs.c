@@ -247,6 +247,15 @@ static long do_open(int dirfd, const char *path, int flags)
 	char abs[OOS_PATH_MAX];
 	long r = at_resolve(dirfd, path, abs);
 	if (r < 0) return r;
+	/* A program can reopen the terminal inherited on stdin.
+	 * A pipe or the kernel console cannot provide terminal mode changes. */
+	if (strcmp(abs, "/dev/tty") == 0) {
+		if (__oos_fdkind(STDIN_FILENO) != OOS_KIND_TTY) return -ENXIO;
+		if (flags & O_DIRECTORY) return -ENOTDIR;
+		int cmd = flags & O_CLOEXEC ? F_DUPFD_CLOEXEC : F_DUPFD;
+		int fd = fcntl(STDIN_FILENO, cmd, 0);
+		return fd < 0 ? -errno : fd;
+	}
 	unsigned long long size = 0;
 	int kind = __oos_kstat(abs, &size);
 	int acc = flags & O_ACCMODE;

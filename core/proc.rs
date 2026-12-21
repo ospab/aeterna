@@ -240,6 +240,7 @@ pub struct SpawnSpec {
     /// `fd_map`, under the same number.
     pub inherit: bool,
     pub caps: Vec<Capability>,
+    pub service_user: Option<crate::core::rights::User>,
 }
 
 /// Start a program as a child of the calling task. Returns the pid.
@@ -279,7 +280,10 @@ pub fn spawn(spec: SpawnSpec) -> Result<u32, i64> {
     let argv: Vec<&str> = spec.argv.iter().map(|s| s.as_str()).collect();
     let envp: Vec<&str> = spec.envp.iter().map(|s| s.as_str()).collect();
     let me = scheduler::current_process_id();
-    let rights = crate::core::rights::for_program(&spec.path, &argv, &envp);
+    let rights = match spec.service_user {
+        Some(user) => crate::core::rights::for_service(&spec.path, &argv, &envp, user),
+        None => crate::core::rights::for_program(&spec.path, &argv, &envp),
+    };
     elf::spawn_ex(SpawnOpts {
         name,
         image: &image,

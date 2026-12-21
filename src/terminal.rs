@@ -97,17 +97,8 @@ fn resolve_path(path: &str) -> String {
     ospab_os::plum::resolve_path(path)
 }
 
-/// Hostname from /etc/hostname, or "ospab".
 fn hostname() -> String {
-    if let Some(data) = fs::read_file("/etc/hostname") {
-        if let Ok(text) = core::str::from_utf8(&data) {
-            let t = text.trim();
-            if !t.is_empty() {
-                return String::from(t);
-            }
-        }
-    }
-    String::from("ospab")
+    ospab_os::userspace::plum::hostname()
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -1359,6 +1350,7 @@ fn cmd_hostname(args: &str) {
         err_print("hostname: failed to write /etc/hostname\n");
         return;
     }
+    ospab_os::userspace::plum::setenv("HOSTNAME", trimmed);
     puts("hostname set to ");
     puts(trimmed);
     puts("\n");

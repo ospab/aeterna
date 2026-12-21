@@ -31,6 +31,8 @@ Versions are the ones in `apps/pkg/`. This list does not say what is uploaded to
 | `lua` | 5.4.7-1 | Lua interpreter, built from a recipe ([Port recipes](dev/ports.md)) |
 | `cpython` | 3.14.11 | static bootstrap Python interpreter, without `pip`, thread creation or dynamic extensions |
 | `curl`, `wget` | 8.24.0-1, 1.25.0-1 | upstream downloaders; depend on the shared CA package ([Port recipes](dev/ports.md)) |
+| `openssh` | 10.6p2 | SSH client for IPv4 with password login ([Port recipes](dev/ports.md)) |
+| `aeterna-sshd` | 0.2.0 | SSH server for a local account with public-key login ([SSH server](dev/ssh-server.md)) |
 | `ca-certificates` | 2026.12.3 | shared TLS trust bundle in `/etc/ssl/cert.pem` |
 | `zlib`, `pngcheck` | 1.4, 4.0.1 | native static compression library and upstream PNG checking utility |
 | `libpng` | 1.6.59 | native static PNG library and headers; uses zlib |

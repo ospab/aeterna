@@ -190,7 +190,6 @@ fn init_shell(args: &liboos::Args) {
         ("HOME", "/home/live"),
         ("PWD", "/"),
         ("USER", "live"),
-        ("HOSTNAME", "ospab"),
         ("TERM", "ospab"),
         ("PS1", "\\u@\\h:\\w$ "),
     ] {
@@ -198,6 +197,15 @@ fn init_shell(args: &liboos::Args) {
             vars.insert(String::from(k), String::from(v));
             exported.insert(String::from(k));
         }
+    }
+    if !vars.contains_key("HOSTNAME") {
+        let host = liboos::fs::read_file("/etc/hostname")
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|name| String::from(name.trim()))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| String::from("aeterna"));
+        vars.insert(String::from("HOSTNAME"), host);
+        exported.insert(String::from("HOSTNAME"));
     }
     // The shell's own commands (coreutils and the kcmd bridge) live in /usr/lib/sh/bin, so they
     // do not shadow plum's commands in /bin when plum is the console. Searched last.

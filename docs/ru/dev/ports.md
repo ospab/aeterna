@@ -30,6 +30,8 @@ ports/port.sh build all
 | `cpython` | 3.14.11-1 | PSF-2.0 |
 | `tcc` | 0.9.27 | LGPL-2.1 |
 | `openssl` | 3.5.10 | Apache-2.0 |
+| `openssh` | 10.6p2 | OpenSSH |
+| `aeterna-sshd` | 0.2.0 | AGPL-3.0-only, libssh LGPL-2.1-or-later |
 | `zlib` | 1.4 | Zlib |
 | `zstd` | 1.6.0 | BSD-3-Clause |
 | `libpng` | 1.6.59 | libpng-2.0 |
@@ -50,6 +52,19 @@ bash ports/port.sh build curl wget libpng pngcheck
 в `/etc/ssl/cert.pem`. Для частного CA укажите его публичный сертификат через
 `curl --cacert ФАЙЛ` или `wget --ca-certificate=ФАЙЛ`. В этих сборках нет IPv6.
 См. [заметки о порте Wget](../../../ports/wget/PORT-NOTES.md) (англ.).
+
+Соберите клиент SSH командой `bash ports/port.sh build openssh`. Пакет устанавливает
+`/usr/bin/ssh` со статически слинкованным OpenSSL. Для ввода пароля загрузите Live
+с параметром `shell=ring3`. В QEMU используйте `-cpu max`, чтобы гостевая система
+могла получить случайные данные. Создайте `~/.ssh` и добавьте в `~/.ssh/known_hosts`
+ключ сервера, сверенный по доверенному каналу. Проверьте подключение командой
+`ssh -4 -T -o StrictHostKeyChecking=yes user@host uname -s`.
+
+Порт поддерживает IPv4 и вход по паролю. Для входа по закрытому ключу нужна
+поддержка прав доступа к файлам, совместимая с проверками OpenSSH. В пакет входит
+только клиент `ssh`.
+
+Для входящих подключений к AETERNA см. [Сервер SSH](ssh-server.md).
 
 Сборка `zlib` кладёт `libz.a`, заголовки и `zlib.pc` в `$OOS_WORK/zlib/dest/usr`
 (по умолчанию `/tmp/oos-ports/zlib/dest/usr`). `pngcheck` и `libpng` используют эту целевую

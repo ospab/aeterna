@@ -668,7 +668,7 @@ fn start_seed() -> Option<u32> {
         }
         let caps = alloc::vec![
             Capability::Serial, Capability::FsRead, Capability::FsWrite,
-            Capability::Spawn, Capability::Framebuf, Capability::Net,
+            Capability::Spawn, Capability::Framebuf, Capability::Net, Capability::ServiceLaunch,
         ];
         let args = ["/usr/sbin/seed", "--console-watchdog-test"];
         let test = ospab_os::arch::x86_64::boot::cmdline_get("shell") == "ring3"

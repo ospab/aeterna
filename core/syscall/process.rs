@@ -197,6 +197,7 @@ struct SpawnReq {
 }
 
 const SPAWN_INHERIT: u64 = 1;
+const SPAWN_AS_USER: u64 = 2;
 const MAX_ARGV_BYTES: usize = 16 * 1024;
 const MAX_ENVP_BYTES: usize = 32 * 1024;
 const MAX_STRINGS: u64 = 512;
@@ -223,7 +224,7 @@ fn read_strings(ptr: u64, len: u64, count: u64, max: usize) -> Result<Vec<String
 }
 
 // 404: spawn(req*) -> pid of the child
-pub fn spawn(req_ptr: u64) -> i64 {
+pub fn spawn(req_ptr: u64, user_ptr: u64, user_len: u64) -> i64 {
     if !scheduler::has_capability(Capability::Spawn) && !scheduler::has_capability(Capability::System) {
         return E::PermissionDenied as i64;
     }
@@ -238,7 +239,7 @@ pub fn spawn(req_ptr: u64) -> i64 {
     if let Err(e) = usercopy::copy_from_user(rb, req_ptr) {
         return uerr(e);
     }
-    if req.flags & !SPAWN_INHERIT != 0 || req.fdmap_count > MAX_FDS as u64 {
+    if req.flags & !(SPAWN_INHERIT | SPAWN_AS_USER) != 0 || req.fdmap_count > MAX_FDS as u64 {
         return E::InvalidArgument as i64;
     }
     let path = match usercopy::read_user_str(req.path_ptr, req.path_len as usize, 256) {
@@ -252,9 +253,33 @@ pub fn spawn(req_ptr: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let envp = match read_strings(req.envp_ptr, req.envp_len, req.envc, MAX_ENVP_BYTES) {
+    let mut envp = match read_strings(req.envp_ptr, req.envp_len, req.envc, MAX_ENVP_BYTES) {
         Ok(v) => v,
         Err(e) => return e,
+    };
+    let service_user = if req.flags & SPAWN_AS_USER != 0 {
+        if !scheduler::has_capability(Capability::ServiceLaunch)
+            || req.flags & SPAWN_INHERIT != 0 || !path.starts_with("/usr/bin/")
+        {
+            return E::PermissionDenied as i64;
+        }
+        let name = match usercopy::read_user_str(user_ptr, user_len as usize, 32) {
+            Ok(name) => name,
+            Err(e) => return uerr(e),
+        };
+        let Some(user) = crate::userspace::plum::account::service_user(&name) else {
+            return E::NotFound as i64;
+        };
+        envp.retain(|entry| !["HOME=", "PWD=", "USER=", "LOGNAME="].iter().any(|key| entry.starts_with(*key)));
+        for key in ["HOME", "PWD"] {
+            envp.push(alloc::format!("{key}=/home/{}", user.name));
+        }
+        for key in ["USER", "LOGNAME"] {
+            envp.push(alloc::format!("{key}={}", user.name));
+        }
+        Some(user)
+    } else {
+        None
     };
     let mut fd_map = Vec::new();
     if req.fdmap_count > 0 {
@@ -277,7 +302,12 @@ pub fn spawn(req_ptr: u64) -> i64 {
         envp,
         fd_map,
         inherit: req.flags & SPAWN_INHERIT != 0,
-        caps: proc::child_caps(req.caps),
+        caps: if service_user.is_some() {
+            proc::child_caps(0).into_iter().filter(|cap| *cap != Capability::Framebuf).collect()
+        } else {
+            proc::child_caps(req.caps)
+        },
+        service_user,
     };
     match proc::spawn(spec) {
         Ok(pid) => pid as i64,

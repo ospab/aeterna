@@ -182,8 +182,10 @@ kernel subsystems; it does not control the services of the ring-3 `seed`
 ([Architecture](architecture.md), "Processes").
 
 `/etc/seed.conf` lists the services that `seed` starts at boot, one per line:
-`name policy path [arguments...]`, with the policy `once`, `restart` or `restart:N`. The kernel
-parameter `seed=off` skips `seed`.
+`name policy path [arguments...]`, with the policy `once`, `restart`, `restart:N` or
+`watchdog:N`. Append `@username` to run a program in `/usr/bin` under that existing
+account, for example `ssh restart@alice /usr/bin/aeterna-sshd`. The kernel parameter
+`seed=off` skips `seed`.
 
 `help` lists the user commands in groups; `help <command>` explains one command.
 

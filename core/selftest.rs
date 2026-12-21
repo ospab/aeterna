@@ -128,11 +128,13 @@ extern "C" fn leaf() -> ! {
 
 extern "C" fn worker() -> ! {
     // File descriptors are per task: every worker's first file is fd 3, whatever the others do.
+    let expected = crate::fs::read_file("/etc/hostname").unwrap_or_default();
     let a = crate::fs::sys_open("/etc/hostname", 0);
     let b = crate::fs::sys_open("/etc/os-release", 0);
     let mut buf = [0u8; 6];
     let n = crate::fs::sys_read(a as usize, &mut buf);
-    let mut ok = a == 3 && b == 4 && n == 6 && &buf == b"ospab\n";
+    let len = expected.len().min(buf.len());
+    let mut ok = a == 3 && b == 4 && len != 0 && n == len as i64 && buf[..len] == expected[..len];
     ok &= crate::fs::sys_seek(a as usize, 1, 0) == 1;
     ok &= crate::fs::sys_close(a as usize) == 0;
     ok &= crate::fs::sys_close(a as usize) == -1; // already closed

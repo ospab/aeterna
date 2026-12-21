@@ -65,7 +65,7 @@ const COMMON: [&str; 11] = [
 const SYSTEM_FILES: [&str; 9] = ["/etc", "/usr", "/bin", "/sbin", "/boot", "/var", "/proc", "/dev", "/lib"];
 
 /// Only a program with full rights writes here, even if the path was named in its command.
-const GUARDED: [&str; 6] = [USER_DIR, DECLARED_DIR, SHADOW, "/etc/passwd", "/etc/login.conf", "/var/lib/tomato"];
+const GUARDED: [&str; 7] = [USER_DIR, DECLARED_DIR, SHADOW, "/etc/passwd", "/etc/login.conf", "/etc/seed.conf", "/var/lib/tomato"];
 
 /// Whose session it is.
 #[derive(Clone, Debug, PartialEq)]
@@ -372,7 +372,19 @@ pub fn title(key: &str) -> String {
 
 /// Rights of the program at `path` started by the current process with these arguments.
 pub fn for_program(path: &str, argv: &[&str], envp: &[&str]) -> Arc<Rights> {
-    let parent = scheduler::current_rights();
+    for_program_from(path, argv, envp, scheduler::current_rights())
+}
+
+/// Seed starts a program with the selected account's package and user grants.
+pub(crate) fn for_service(path: &str, argv: &[&str], envp: &[&str], user: User) -> Arc<Rights> {
+    LIMITED_USERS.store(true, Ordering::Relaxed);
+    let parent = Arc::new(Rights { user: Some(Arc::new(user)), ..Rights::full() });
+    let mut rights = for_program_from(path, argv, envp, parent);
+    Arc::make_mut(&mut rights).full = false;
+    rights
+}
+
+fn for_program_from(path: &str, argv: &[&str], envp: &[&str], parent: Arc<Rights>) -> Arc<Rights> {
     let path = clean(path);
     if under_any(&path, &SYSTEM_DIRS) { return parent; }
     let env = |k: &str| envp.iter().find_map(|e| e.strip_prefix(k)?.strip_prefix('='));
@@ -402,7 +414,8 @@ pub fn for_program(path: &str, argv: &[&str], envp: &[&str]) -> Arc<Rights> {
         // A lone `/` may be a division sign: it shows the top directory and nothing in it.
         if p == "/" { r.grant(p, false, false) } else { r.grant(p, true, true) }
     }
-    for dir in [DECLARED_DIR, &user_dir()] {
+    let user_grants = format!("{}/{}", USER_DIR, parent.user.as_ref().map_or("live", |u| u.name.as_str()));
+    for dir in [DECLARED_DIR, user_grants.as_str()] {
         if let Some(text) = crate::fs::read_file(&format!("{}/{}", dir, r.prog)) {
             r.add_lines(&String::from_utf8_lossy(&text), &parent, env("HOME").unwrap_or(""));
         }

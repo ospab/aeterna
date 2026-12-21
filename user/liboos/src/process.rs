@@ -235,6 +235,16 @@ fn pack(strs: &[&str]) -> Vec<u8> {
 
 /// Start a program. Returns the child's pid; collect it with [`wait`].
 pub fn spawn_with(o: &SpawnOptions) -> Result<u32> {
+    spawn_request(o, "")
+}
+
+/// Start a boot service as an existing user. Only the system's seed can do this.
+pub fn spawn_as_user(o: &SpawnOptions, user: &str) -> Result<u32> {
+    if user.is_empty() { return Err(err::INVALID_ARGUMENT); }
+    spawn_request(o, user)
+}
+
+fn spawn_request(o: &SpawnOptions, user: &str) -> Result<u32> {
     let argv = pack(o.args);
     let envp = pack(o.env);
     let mut map: Vec<i32> = Vec::with_capacity(o.fd_map.len() * 2);
@@ -253,10 +263,10 @@ pub fn spawn_with(o: &SpawnOptions) -> Result<u32> {
         envc: o.env.len() as u64,
         fdmap_ptr: map.as_ptr() as u64,
         fdmap_count: o.fd_map.len() as u64,
-        flags: o.inherit as u64,
+        flags: u64::from(o.inherit) | (u64::from(!user.is_empty()) << 1),
         caps: o.caps,
     };
-    check(unsafe { sys::syscall1(nr::SPAWN, &req as *const Req as u64) }).map(|p| p as u32)
+    check(unsafe { sys::syscall3(nr::SPAWN, &req as *const Req as u64, user.as_ptr() as u64, user.len() as u64) }).map(|p| p as u32)
 }
 
 /// Start `path` with `args` and the console on 0, 1, 2 (the caller's own 0, 1, 2).

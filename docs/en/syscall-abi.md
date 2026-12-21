@@ -193,8 +193,13 @@ The request is twelve u64 fields (in this order):
 | argv_ptr, argv_len, argc | `argc` strings, each ended by a NUL byte, one after another (at most 16 KiB, 512 strings). They become argv; the program name is argv[0] and is not added |
 | envp_ptr, envp_len, envc | the same for the environment ("NAME=value"; at most 32 KiB) |
 | fdmap_ptr, fdmap_count | `count` pairs of i32 (descriptor in the child, descriptor in the caller), at most 64. The child gets these and nothing else; close-on-exec flags of the caller do not matter and the child's copies have the flag off |
-| flags | bit 0: also pass every descriptor of the caller that is not close-on-exec, under the same number (the map entries win) |
+| flags | bit 0: also pass every descriptor of the caller that is not close-on-exec, under the same number (the map entries win). Bit 1: boot service under a local account, with the account name in the second and third syscall arguments (pointer and length) |
 | caps | capabilities of the child as a bit mask: 1 Serial, 2 FsRead, 4 FsWrite, 8 Framebuf, 16 Net, 32 Spawn, 64 Device, 128 System. The child gets those of the mask the caller holds (a caller with System can give any). 0 = the caller's own, without Device and System. Serial is always there |
+
+Bit 1 requires ServiceLaunch, which only the boot instance of `seed` receives.
+The executable must be in `/usr/bin`, descriptor inheritance is disallowed, and
+the kernel replaces HOME, PWD, USER and LOGNAME. The child gets the account's
+program permissions with the caller's ordinary capabilities apart from Framebuf.
 
 The child has no handles and starts in a new address space with the stack set up as for a
 program the kernel starts: argc, argv, envp, auxv. Errors: NotFound (no such file),
@@ -234,7 +239,8 @@ Implementation: `core/tty.rs`, `core/syscall/kcmd.rs`; wrappers in `user/liboos/
 | 408 | tty_ctl | fd (a Tty descriptor), op, a, b → value |
 | 409 | kcmd | req*, req_len → exit status of the command. Needs Spawn or System, and the rights of the session |
 | 410 | rights | op, a, b, c → value. Needs the rights of the session ([Rights](rights.md)) |
-| 411 | account | op, req*, req_len, out*, out_cap → length of the answer. Needs the rights of the session ([Users and login](accounts.md)) |
+| 411 | account | op, req*, req_len, out*, out_cap → length of the answer. Operations 0–8 need the rights of the session ([Users and login](accounts.md)) |
+| 422 | pty_create | fds_out* (three u32) → 0. Allocates the same descriptors as 407 without registering a console server. The creator can use tty_ctl operations 4, 5 and 7 on this terminal |
 
 `account`: `req` holds the fields, separated by NUL bytes. If the answer is no, the result is -2 and
 `out` holds the reason, ended by a NUL byte.
@@ -250,6 +256,7 @@ Implementation: `core/tty.rs`, `core/syscall/kcmd.rs`; wrappers in `user/liboos/
 | 6 | name, own password | remove a user |
 | 7 | | lock: a shell that gets the console asks for the password |
 | 8 | | log in without a password where the settings allow it |
+| 9 | | return the current user's name in an ordinary session, including to a restricted program. Writes the name without a NUL terminator and returns its length. Requires enough output space |
 
 The slave works with `read`, `write`, `dup`, `spawn` (fd maps) like any descriptor. `read` sleeps
 until the console server has written input; it returns 0 at end of input (a flag set by op 5, or
