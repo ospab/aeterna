@@ -7,6 +7,7 @@ variables. This script makes a separate fixture ISO; never release it.
 """
 import argparse
 import contextlib
+import gzip
 import http.server
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import time
 
 BODY = b"Verified Surf test body\n"
 GUI_BODY = b"Verified native HTTPS page"
+GZIP_BODY = b"Verified gzip HTTPS page"
 TCP = ["good", "wrong", "unknown", "plain"]
 TYPE = {
     " ": "spc", "-": "minus", "/": "slash", ".": "dot",
@@ -58,14 +60,20 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        data, kind = BODY, "text/plain"
+        data, kind, encoding = BODY, "text/plain", None
         if self.path == "/gui":
             data = b"<!doctype html><title>" + GUI_BODY + b"</title><h1>" + GUI_BODY + b"</h1>"
             kind = "text/html"
         elif self.path == "/over-budget":
             data = b"x" * (1024 * 1024 + 1)
+        elif self.path in ("/gzip-good", "/gzip-too-large"):
+            raw = (b"<!doctype html><title>Compressed test</title><h1>" + GZIP_BODY + b"</h1>"
+                   if self.path == "/gzip-good" else b"x" * (16 * 1024 * 1024 + 1))
+            data, kind, encoding = gzip.compress(raw, mtime=0), "text/html", "gzip"
         self.send_response(200)
         self.send_header("Content-Type", kind)
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -88,7 +96,7 @@ def serve(pki, name):
     return s
 
 
-def boot(qemu, firmware, iso, scratch, nic, cases, graphical):
+def boot(qemu, firmware, iso, scratch, nic, cases, graphical, gzip_regression):
     serial = scratch / "fixture.serial"
     serial.unlink(missing_ok=True)
     args = [qemu, "-L", firmware, "-cpu", "max", "-m", "512", "-netdev", nic,
@@ -156,6 +164,14 @@ def boot(qemu, firmware, iso, scratch, nic, cases, graphical):
                 type_keys("https://10.0.2.100:8444/gui")
                 verify_screen("wrong", "certificate is not trusted")
                 print("PASS: Desktop Surf rendered the verified page and displayed certificate rejection.")
+                if gzip_regression:
+                    monitor("sendkey ctrl-l")
+                    type_keys("https://10.0.2.100:8443/gzip-good")
+                    verify_screen("gzip-good", GZIP_BODY.decode())
+                    monitor("sendkey ctrl-l")
+                    type_keys("https://10.0.2.100:8443/gzip-too-large")
+                    verify_screen("gzip-too-large", "exceeds the decompression limit")
+                    print("PASS: GUI decoded ordinary compressed HTML and declined expansion beyond 16 MiB.")
         finally:
             if q.poll() is None:
                 monitor("quit")
@@ -167,7 +183,10 @@ def main():
     for key in ("scratch", "mkiso", "tmt", "surf", "worker"):
         parser.add_argument(key, type=Path)
     parser.add_argument("--desktop", type=Path, help="also drive and check the Desktop Surf UI (tesseract required)")
+    parser.add_argument("--gzip-regression", action="store_true", help="check valid gzip and over-limit expansion in GUI")
     args = parser.parse_args()
+    if args.gzip_regression and not args.desktop:
+        parser.error("--gzip-regression requires --desktop")
     scratch = args.scratch.resolve()
     scratch.mkdir(parents=True, exist_ok=True)
     pkg = scratch / "fixture-only-packages"
@@ -216,12 +235,16 @@ def main():
                 nic += f",guestfwd=tcp:10.0.2.100:{port}-cmd:{sys.executable} {relay} {server.server_port}"
             try:
                 boot(os.environ["AETERNA_QEMU"], os.environ["AETERNA_QEMU_FIRMWARE"], iso, scratch, nic, cases,
-                     bool(args.desktop))
+                     bool(args.desktop), args.gzip_regression)
             finally:
                 for name, server in zip(TCP, (good, wrong, unknown, plain)):
                     print(f"{name} HTTP requests: {server.requests}", flush=True)
             expected = ["/redirect", "/page", "/down", "/page"] + ["/loop"] * 6 + ["/over-budget"]
-            assert good.requests == expected + (["/gui"] if args.desktop else [])
+            if args.desktop:
+                expected += ["/gui"]
+            if args.gzip_regression:
+                expected += ["/gzip-good", "/gzip-too-large"]
+            assert good.requests == expected
             assert not wrong.requests and not unknown.requests
             assert plain.requests == ["/page", "/upgrade"], plain.requests
             print("PASS: native plain HTTP, verified HTTPS, safe redirects, hostname and CA rejection,"
