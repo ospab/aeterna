@@ -177,6 +177,25 @@ fn client() -> i32 {
     check!(w, 12, a.unmap().is_ok() && b.read::<u8>(0) == 0xD5 && b.unmap().is_ok());
     println!("[memtest range] live overlap, bounded view, reduced rights, no execute, and lifetime passed");
 
+    // Exercise both object-owning FD and mapping references without leaking
+    // through the boot test's final frame/object baseline.
+    let rfd = match MemoryRegion::create(4096) { Ok(r) => r, Err(_) => return 13 };
+    let weak = match rfd.duplicate(Rights::MAP | Rights::READ) { Ok(h) => h, Err(_) => return 13 };
+    check!(w, 13, weak.export_fd(DataAccess::ReadOnly).err() == Some(Error::PermissionDenied));
+    drop(weak);
+    let rofd = match rfd.export_fd(DataAccess::ReadOnly) { Ok(fd) => fd, Err(_) => return 13 };
+    check!(w, 13, mem::map_fd_range(&rofd, 0, 4096, DataAccess::ReadWrite).err() == Some(Error::PermissionDenied));
+    let rwfd = match rfd.export_fd(DataAccess::ReadWrite) { Ok(fd) => fd, Err(_) => return 13 };
+    check!(w, 13, rfd.0.close().is_ok());
+    let rw = match mem::map_fd_range(&rwfd, 0, 4096, DataAccess::ReadWrite) { Ok(m) => m, Err(_) => return 13 };
+    let ro = match mem::map_fd_range(&rofd, 0, 4096, DataAccess::ReadOnly) { Ok(m) => m, Err(_) => return 13 };
+    drop(rwfd);
+    drop(rofd);
+    rw.write::<u8>(35, 0x5D);
+    check!(w, 13, ro.read::<u8>(35) == 0x5D);
+    check!(w, 13, rw.unmap().is_ok() && ro.read::<u8>(35) == 0x5D && ro.unmap().is_ok());
+    println!("[memtest memory-fd] transfer gate, read-only export and lifetime passed");
+
     // 9: done; the server exits 42
     let mut msg = Message::new(QUIT);
     let _ = chan.call(&mut msg);

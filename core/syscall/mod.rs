@@ -265,6 +265,8 @@ static DISPATCH_TABLE: &[(u64, SyscallFn)] = &[
     (244, |a| objects::mem_phys(a.arg1)),
     (245, |a| objects::mem_size(a.arg1)),
     (246, |a| objects::mem_map_range(a.arg1, a.arg2, a.arg3, a.arg4)),
+    (247, |a| objects::mem_fd_export(a.arg1, a.arg2)),
+    (248, |a| objects::mem_fd_map(a.arg1, a.arg2, a.arg3, a.arg4)),
     (250, |a| objects::irq_bind(a.arg1, a.arg2, a.arg3)),
     (251, |a| objects::irq_ack(a.arg1)),
     (252, |a| objects::ioport_enable(a.arg1)),
@@ -745,6 +747,7 @@ fn syscall_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
         Kind::PipeWrite(p) => pipe_write(&p.pipe, buf_ptr, len, ofd.nonblock()),
         Kind::Pair { write, .. } => pipe_write(&write.pipe, buf_ptr, len, ofd.nonblock()),
         Kind::Socket(s) => sockfd::write(s, buf_ptr, len as u64, ofd.nonblock(), 0),
+        Kind::MemoryData(_) => SyscallError::NotSupported as i64,
         Kind::Null { writable, .. } => {
             if !writable { return SyscallError::BadHandle as i64; }
             if !can_fs_write() { return SyscallError::PermissionDenied as i64; }
@@ -813,6 +816,7 @@ fn syscall_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
         Kind::Tty(t) => crate::core::tty::read(t, buf_ptr, len, ofd.nonblock()),
         Kind::Pair { read, .. } => pipe_read(&read.pipe, buf_ptr, len, ofd.nonblock()),
         Kind::Socket(s) => sockfd::read(s, buf_ptr, len as u64, ofd.nonblock(), false, 0),
+        Kind::MemoryData(_) => SyscallError::NotSupported as i64,
         Kind::Null { readable, .. } => {
             if !readable { return SyscallError::BadHandle as i64; }
             if !can_fs_read() { return SyscallError::PermissionDenied as i64; }
@@ -974,13 +978,19 @@ fn syscall_close(fd: u64) -> i64 {
     if fd >= crate::core::fd::MAX_FDS as u64 {
         return SyscallError::BadHandle as i64;
     }
-    // The entry is dropped here, after the table's lock is released.
-    let Some(closed) = crate::core::scheduler::with_current_fds(|t| t.close(fd as usize)) else {
-        return SyscallError::BadHandle as i64;
+    // Keep the detached sole owner on the stack only while preemption is off.
+    // Dropping an OFD may wake peers or release a memory reference: never
+    // do it under the descriptor-table lock.
+    let socket = match crate::core::sync::without_interrupts(|| {
+        let closed = crate::core::scheduler::with_current_fds(|t| t.close(fd as usize))?;
+        let socket = matches!(closed.ofd.kind, crate::core::fd::Kind::Socket(_));
+        record_locks::close(&closed);
+        drop(closed);
+        Some(socket)
+    }) {
+        Some(socket) => socket,
+        None => return SyscallError::BadHandle as i64,
     };
-    let socket = matches!(closed.ofd.kind, crate::core::fd::Kind::Socket(_));
-    record_locks::close(&closed);
-    drop(closed);
     // Send the end of the connection now.
     if socket { net::reap_orphans(); }
     0

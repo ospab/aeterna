@@ -104,17 +104,19 @@ pub fn dup3(old: u64, new: u64, flags: u64) -> i64 {
     if old >= MAX_FDS as u64 {
         return E::BadHandle as i64;
     }
-    let r = with_current_fds(|t| t.dup_to(old as usize, new as usize, flags & CLOEXEC != 0));
-    match r {
-        Ok(replaced) => {
-            if let Some(entry) = &replaced {
-                super::record_locks::close(entry);
+    crate::core::sync::without_interrupts(|| {
+        let r = with_current_fds(|t| t.dup_to(old as usize, new as usize, flags & CLOEXEC != 0));
+        match r {
+            Ok(replaced) => {
+                if let Some(entry) = &replaced {
+                    super::record_locks::close(entry);
+                }
+                drop(replaced); // closing the old object, outside the lock
+                new as i64
             }
-            drop(replaced); // closing the old object, outside the lock
-            new as i64
+            Err(e) => fd_err(e),
         }
-        Err(e) => fd_err(e),
-    }
+    })
 }
 
 /// fcntl commands (the numbers Linux and musl use) and an ospab.os extension.

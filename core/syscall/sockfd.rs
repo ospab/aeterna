@@ -213,6 +213,7 @@ fn state(fd: i32) -> u16 {
     let Ok(ofd) = ofd_of(fd as u64) else { return NVAL };
     match &ofd.kind {
         Kind::File(_) | Kind::Null { .. } => IN | OUT,
+        Kind::MemoryData(_) => 0,
         Kind::Stdin => if super::console_readable() { IN } else { 0 },
         Kind::Stdout | Kind::Stderr => OUT,
         Kind::PipeRead(p) => pipe_in(&p.pipe),

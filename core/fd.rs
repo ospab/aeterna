@@ -80,6 +80,8 @@ pub enum Kind {
     /// The slave side of a terminal served by a ring-3 console server (core/tty.rs).
     Tty(Arc<crate::core::tty::Tty>),
     Socket(SockEnd),
+    /// A native anonymous shared-data descriptor; never names a filesystem node.
+    MemoryData(crate::core::object::MemoryFd),
     Pair { read: PipeEnd, write: PipeEnd },
 }
 
@@ -121,6 +123,7 @@ pub const KIND_TTY: i64 = 5;
 pub const KIND_SOCKET: i64 = 6;
 pub const KIND_PAIR: i64 = 7;
 pub const KIND_NULL: i64 = 8;
+pub const KIND_MEMORY_DATA: i64 = 9;
 
 impl Ofd {
     pub fn new(kind: Kind) -> Arc<Ofd> {
@@ -162,6 +165,7 @@ impl Ofd {
             Kind::Stdin | Kind::Stdout | Kind::Stderr => KIND_CONSOLE,
             Kind::File(_) => KIND_FILE,
             Kind::Null { .. } => KIND_NULL,
+            Kind::MemoryData(_) => KIND_MEMORY_DATA,
             Kind::PipeRead(_) => KIND_PIPE_READ,
             Kind::PipeWrite(_) => KIND_PIPE_WRITE,
             Kind::Tty(_) => KIND_TTY,
@@ -176,6 +180,7 @@ impl Ofd {
             Kind::Stdin | Kind::PipeRead(_) => 0,
             Kind::Stdout | Kind::Stderr | Kind::PipeWrite(_) => 1,
             Kind::Tty(_) | Kind::Socket(_) | Kind::Pair { .. } => 2,
+            Kind::MemoryData(mem) => if mem.writable() { 2 } else { 0 },
             Kind::Null { readable, writable, .. } => match (*readable, *writable) {
                 (true, true) => 2,
                 (false, true) => 1,

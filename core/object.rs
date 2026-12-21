@@ -1087,7 +1087,11 @@ pub fn mem_map_range(h: Handle, off: u64, len: u64, p: u32) -> Res<u64> {
 
 fn map_memory(h: Handle, p: u32, range: Option<(u64, u64)>) -> Res<u64> {
     let _g = OBJ.lock();
-    use crate::mm::r#virtual as vmm;
+    let (id, _) = lookup_mem(h, map_rights(p)?)?;
+    map_memory_locked(id, p, range)
+}
+
+fn map_rights(p: u32) -> Res<u32> {
     if p & !(prot::READ | prot::WRITE | prot::EXEC) != 0
         || p & prot::READ == 0
         || p & (prot::WRITE | prot::EXEC) == (prot::WRITE | prot::EXEC)
@@ -1101,7 +1105,71 @@ fn map_memory(h: Handle, p: u32, range: Option<(u64, u64)>) -> Res<u64> {
     if p & prot::EXEC != 0 {
         need |= EXEC;
     }
-    let (id, _) = lookup_mem(h, need)?;
+    Ok(need)
+}
+
+/// The open file description owns exactly one object reference. Field
+/// visibility makes the reference unforgeable outside this module.
+pub struct MemoryFd {
+    obj: ObjId,
+    rights: u32,
+}
+
+impl MemoryFd {
+    pub fn writable(&self) -> bool { self.rights & WRITE != 0 }
+}
+
+impl Drop for MemoryFd {
+    fn drop(&mut self) {
+        // FD table removal and final reap release OFDs outside SCHED.
+        let _g = OBJ.lock();
+        unref(self.obj, 0);
+    }
+}
+
+/// Export existing mapping authority as a descriptor that can be shared by
+/// the usual FD rules. TRANSFER is necessary even for a read-only export:
+/// an inherited descriptor could otherwise bypass nontransferable handles.
+pub fn mem_fd_export(h: Handle, p: u32) -> Res<usize> {
+    if p != prot::READ && p != (prot::READ | prot::WRITE) {
+        return Err(E::InvalidArgument as i64);
+    }
+    // Keep an extra object/OFD reference off a preemptible stack until
+    // ownership is installed in (or refused by) the caller's table.
+    crate::core::sync::without_interrupts(|| {
+        let mem = {
+            let _g = OBJ.lock();
+            let rights = map_rights(p)?;
+            let (obj, _) = lookup_mem(h, rights | TRANSFER)?;
+            if !matches!(mem_of(obj).backing, Backing::Pages(_)) {
+                return Err(E::NotSupported as i64);
+            }
+            ref_add(obj, 0);
+            MemoryFd { obj, rights }
+        };
+        let ofd = crate::core::fd::Ofd::new(crate::core::fd::Kind::MemoryData(mem));
+        // Keep an Arc outside the lock even when alloc fails (full table).
+        scheduler::with_current_fds(|t| t.alloc(ofd.clone(), true)).ok_or(E::TableFull as i64)
+    })
+}
+
+/// Only called with an OFD borrowed from the current FD table. A live OFD
+/// pins the backing object while this acquires the separate VMA reference.
+pub fn mem_fd_map(mem: &MemoryFd, off: u64, len: u64, p: u32) -> Res<u64> {
+    if p != prot::READ && p != (prot::READ | prot::WRITE) {
+        return Err(E::InvalidArgument as i64);
+    }
+    let need = map_rights(p)?;
+    if mem.rights & need != need {
+        return Err(E::PermissionDenied as i64);
+    }
+    let _g = OBJ.lock();
+    map_memory_locked(mem.obj, p, Some((off, len)))
+}
+
+/// Requires OBJ to be held; the caller holds a reference and checked rights.
+fn map_memory_locked(id: ObjId, p: u32, range: Option<(u64, u64)>) -> Res<u64> {
+    use crate::mm::r#virtual as vmm;
     let cr3 = scheduler::current_user_cr3().ok_or(E::NotSupported as i64)?;
     let m = mem_of(id);
     let (first, pages) = if let Some((off, len)) = range {

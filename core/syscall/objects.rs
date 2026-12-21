@@ -209,6 +209,28 @@ pub fn mem_map_range(h: u64, off: u64, len: u64, prot: u64) -> i64 {
     ret(object::mem_map_range(h as u32, off, len, prot as u32).map(|a| a as i64))
 }
 
+// 247: mem_fd_export(h, prot) -> close-on-exec descriptor
+pub fn mem_fd_export(h: u64, prot: u64) -> i64 {
+    if h > u32::MAX as u64 || prot > u32::MAX as u64 {
+        return SyscallError::InvalidArgument as i64;
+    }
+    ret(object::mem_fd_export(h as u32, prot as u32).map(|fd| fd as i64))
+}
+
+// 248: mem_fd_map(fd, off, len, prot) -> user address
+pub fn mem_fd_map(fd: u64, off: u64, len: u64, prot: u64) -> i64 {
+    if prot > u32::MAX as u64 {
+        return SyscallError::InvalidArgument as i64;
+    }
+    let Some(ofd) = super::current_ofd(fd) else {
+        return SyscallError::BadHandle as i64;
+    };
+    let crate::core::fd::Kind::MemoryData(mem) = &ofd.kind else {
+        return SyscallError::WrongType as i64;
+    };
+    ret(object::mem_fd_map(mem, off, len, prot as u32).map(|addr| addr as i64))
+}
+
 // 250: irq_bind(irq, notification, bits)
 pub fn irq_bind(irq: u64, notif: u64, bits: u64) -> i64 {
     ret_unit(object::irq_bind(irq as u32, notif as u32, bits as u32))

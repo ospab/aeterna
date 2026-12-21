@@ -177,3 +177,29 @@ alive until their final unmap/exit without leaking frames. These are future
 tests at the POSIX FD seam. The current native control does not check
 arbitrary offset/length views or POSIX shared mapping, and moving a native
 Channel handle is not `SCM_RIGHTS` support.
+
+## Opt-in native data descriptor (not POSIX memfd)
+
+Syscall 247 exports a view of existing anonymous MemoryRegion authority to a
+close-on-exec descriptor. Exports require TRANSFER, and an export cannot
+upgrade the original handle or become executable. Duplication and explicitly
+inherited descriptors share the same open-file object; it holds one
+MemoryRegion reference until final close or reaping. Each mapping through 248
+pins its own reference until unmap or reaping, with the same checked bounds
+and NX policy as the native handle range API. The FD comes from the current
+process's own FD table and has no pathname, socket or ordinary file
+read/write/seek/metadata interface.
+
+Build `m2-native-shared-fd.c` with `scripts/oos-cc` against the matching SDK
+and run the resulting `wlfd` from a disposable read-only disk in an offline
+QEMU guest of the matching kernel. It verifies CLOEXEC on export, initially
+sole FD ownership after closing the original MemoryRegion handle and
+unmapping the initial view, survival through dup and original FD close,
+explicit inherited spawn, a child update occurring after both processes
+close their respective descriptors, and parent lifetime after child exit.
+The opt-in boot `selftest=mem` also exercises write-right attenuation,
+forbids export without TRANSFER, and checks for final frames or object leaks.
+
+This bridge does not change public file `mmap(MAP_SHARED)`, add Unix
+`SCM_RIGHTS`, add a general memfd implementation, enable upstream
+libwayland, or provide Wayland peer credentials.

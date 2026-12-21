@@ -76,6 +76,8 @@ values in the receiver's table.
 | 244 | mem_phys | h (PHYS) → physical address (contiguous and MMIO regions) |
 | 245 | mem_size | h → size in bytes |
 | 246 | mem_map_range | h, byte offset, byte length, READ or READ&#124;WRITE → address (anonymous only, page-aligned, NX) |
+| 247 | mem_fd_export | h, READ or READ/WRITE → close-on-exec native data descriptor (requires TRANSFER) |
+| 248 | mem_fd_map | fd, byte offset, byte length, READ or READ/WRITE → anonymous data view (page-aligned, NX) |
 | 250 | irq_bind | irq (READ), notification (WRITE), bits → 0 |
 | 251 | irq_ack | irq (WRITE) → 0; unmasks the line |
 | 252 | ioport_enable | h (READ+WRITE) → 0; the ports become accessible to IN/OUT |

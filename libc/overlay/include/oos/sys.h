@@ -103,6 +103,7 @@ extern "C" {
 #define OOS_KIND_SOCKET        6
 #define OOS_KIND_PAIR          7
 #define OOS_KIND_NULL          8
+#define OOS_KIND_MEMORY_DATA 9
 
 /* descriptors of one process */
 #define OOS_MAX_FDS            64

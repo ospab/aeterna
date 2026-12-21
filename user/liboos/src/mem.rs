@@ -53,6 +53,15 @@ pub enum DataAccess {
     ReadWrite,
 }
 
+impl DataAccess {
+    fn prot(self) -> Prot {
+        match self {
+            Self::ReadOnly => Prot::READ,
+            Self::ReadWrite => Prot::RW,
+        }
+    }
+}
+
 impl MemoryRegion {
     /// New zeroed region of `size` bytes (rounded up to whole pages, at most 64 MiB).
     /// The handle has READ, WRITE, MAP, DUP and TRANSFER.
@@ -94,15 +103,28 @@ impl MemoryRegion {
     /// The kernel validates backing type, extent and existing MAP/READ/WRITE
     /// rights before installing an NX mapping of the shared backing pages.
     pub fn map_range(&self, off: usize, len: usize, access: DataAccess) -> Result<Mapping> {
-        let prot = match access {
-            DataAccess::ReadOnly => Prot::READ,
-            DataAccess::ReadWrite => Prot::RW,
-        };
+        let prot = access.prot();
         let r = unsafe {
             sys::syscall4(nr::MEM_MAP_RANGE, self.0.raw() as u64, off as u64, len as u64, prot.0 as u64)
         };
         check(r).map(|a| Mapping { addr: a as usize, size: len, prot })
     }
+
+    /// Export to a close-on-exec native descriptor. Requires TRANSFER as
+    /// descriptors can be inherited. The export can only attenuate access.
+    pub fn export_fd(&self, access: DataAccess) -> Result<crate::process::Fd> {
+        let r = unsafe { sys::syscall2(nr::MEM_FD_EXPORT, self.0.raw() as u64, access.prot().0 as u64) };
+        check(r).map(|fd| crate::process::Fd::from_raw(fd as i32))
+    }
+}
+
+/// Map a data-only range from an exported native memory descriptor.
+pub fn map_fd_range(fd: &crate::process::Fd, off: usize, len: usize, access: DataAccess) -> Result<Mapping> {
+    let prot = access.prot();
+    let r = unsafe {
+        sys::syscall4(nr::MEM_FD_MAP, fd.as_raw() as u64, off as u64, len as u64, prot.0 as u64)
+    };
+    check(r).map(|addr| Mapping { addr: addr as usize, size: len, prot })
 }
 
 /// A region mapped into this process. Unmapped on drop.
