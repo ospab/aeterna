@@ -14,6 +14,7 @@ mod editor;
 mod files;
 mod input;
 mod job;
+mod preferences;
 mod settings;
 mod shell;
 mod term;
@@ -41,12 +42,13 @@ use oos_ui::style::{self, Style};
 use oos_ui::theme::{Theme, DAY};
 
 use shell::{Act, App, Shell, Target, APPS};
+use preferences::{Snapshot, Status as PreferenceStatus, Store as PreferenceStore};
 
 liboos::entry!(main);
 
 /// The style of users who have not chosen one, and of the login form.
 const CONF: &str = "/etc/desktop.conf";
-fn own_conf() -> String { format!("{}/.config/desktop.conf", user::home()) }
+fn own_conf() -> Option<String> { user::me().map(|me| format!("{}/.config/desktop.conf", me.home())) }
 
 /// Exit status for "Console" at the login form (desktop_sessions in src/terminal.rs).
 const TO_CONSOLE: i32 = 3;
@@ -58,7 +60,7 @@ const SYSTEM_BUTTONS: [&str; 1] = ["Cancel"];
 
 enum Request {
     Open(Target),
-    Style(Style),
+    Style(String),
     /// The time or the time zone was changed: read the clock again.
     Clock,
 }
@@ -70,6 +72,33 @@ fn request(r: Request) { unsafe { REQUESTS.push(r); } }
 fn jobs() -> &'static mut job::Jobs { unsafe { JOBS.get_or_insert_with(job::Jobs::default) } }
 
 struct System;
+
+impl PreferenceStore for System {
+    fn snapshot(&mut self, path: &str) -> Snapshot {
+        let Some(info) = liboos::fs::stat(path) else { return Snapshot::Missing };
+        if info.is_dir || info.size > preferences::MAX_BYTES as u64 { return Snapshot::Unavailable; }
+        let fd = liboos::open(path, liboos::O_READ);
+        if fd < 0 { return Snapshot::Unavailable; }
+        let fd = fd as u64;
+        // Bound the read even if another editor replaces or grows the file after stat.
+        let mut bytes = alloc::vec![0; preferences::MAX_BYTES + 1];
+        let mut size = 0;
+        let snapshot = loop {
+            if size == bytes.len() { break Snapshot::Unavailable; }
+            match liboos::read(fd, &mut bytes[size..]) {
+                n if n < 0 => break Snapshot::Unavailable,
+                0 => { bytes.truncate(size); break Snapshot::Contents(bytes); }
+                n => size += n as usize,
+            }
+        };
+        liboos::close(fd);
+        snapshot
+    }
+
+    fn write(&mut self, path: &str, data: &[u8]) -> bool { liboos::fs::write_file(path, data) }
+    fn replace(&mut self, from: &str, to: &str) -> bool { liboos::fs::rename(from, to) }
+    fn remove_staging(&mut self, path: &str) { let _ = liboos::fs::remove(path); }
+}
 
 impl Platform for System {
     fn list_dir(&mut self, path: &str) -> Option<Vec<DirItem>> {
@@ -93,9 +122,10 @@ impl Platform for System {
             if arg == Some("clock") {
                 request(Request::Clock);
             } else {
-                let mut s = style::current();
-                if !arg.and_then(|a| a.strip_prefix("style ")).is_some_and(|l| s.set(l)) { return false; }
-                request(Request::Style(s));
+                let Some(line) = arg.and_then(|a| a.strip_prefix("style ")) else { return false };
+                let mut valid = style::DEFAULT;
+                if !valid.set(line) { return false; }
+                request(Request::Style(line.into()));
             }
         } else if app.starts_with('/') {
             request(Request::Open(shell::program(app)));
@@ -161,6 +191,8 @@ struct Desk {
     theme: Theme,
     fb: Fb,
     shell: Shell,
+    /// What this session loaded or last saved, for detecting an outside edit.
+    appearance: Snapshot,
     /// The exit status, once the session is over.
     end: Option<i32>,
     /// The display driver reports the gap between two pictures.
@@ -230,7 +262,7 @@ impl Desk {
                 self.session.desktop.drop_place();
                 match act {
                     Act::Overview => self.session.desktop.toggle_overview(),
-                    Act::SwitchTheme => self.set_style(Style { night: !self.shell.night, ..style::current() }, true),
+                    Act::SwitchTheme => self.change_style(if self.shell.night { "theme=day" } else { "theme=night" }),
                     Act::Lock => self.lock(),
                     Act::LogOut if !windows => self.end = Some(0),
                     Act::LogOut | Act::Restart | Act::PowerOff => {
@@ -271,22 +303,40 @@ impl Desk {
         }
     }
 
-    fn set_style(&mut self, s: Style, save: bool) {
+    fn set_style(&mut self, s: Style) {
         let to = s.theme();
         self.session.retheme(&self.theme, &to);
         self.theme = to;
         self.session.desktop.set_style(s);
         self.shell.night = s.night;
         style::set_current(s);
-        if save && !liboos::fs::write_file(&own_conf(), s.to_text().as_bytes()) {
-            self.session.desktop.say(&format!("The style could not be saved to {}", own_conf()));
+    }
+
+    fn change_style(&mut self, line: &str) {
+        // Resolve each queued setting against the style already applied by earlier actions.
+        let mut style = style::current();
+        if !style.set(line) { return; }
+        self.set_style(style);
+        let status = if let Some(path) = own_conf() {
+            let id = format!("{}-{}", liboos::getpid(), screen::clock_ns());
+            preferences::save(&mut System, &mut self.appearance, &path, &id, style.to_text().as_bytes())
+        } else {
+            PreferenceStatus::Failed
+        };
+        preferences::set_status(status);
+        if matches!(status, PreferenceStatus::Failed | PreferenceStatus::ChangedOutsideDesktop) {
+            self.session.desktop.say(status.text());
         }
     }
 
     /// The style of the user, or the common one.
     fn load_style(&mut self) {
-        let conf = liboos::fs::read_file(&own_conf()).or_else(|| liboos::fs::read_file(CONF)).unwrap_or_default();
-        self.set_style(Style::parse(&String::from_utf8_lossy(&conf)), false);
+        let mut store = System;
+        self.appearance = own_conf().map_or(Snapshot::Unavailable, |p| store.snapshot(&p));
+        let common = if self.appearance.bytes().is_none() { store.snapshot(CONF) } else { Snapshot::Unavailable };
+        let bytes = self.appearance.bytes().or_else(|| common.bytes()).unwrap_or_default();
+        self.set_style(Style::parse(&String::from_utf8_lossy(bytes)));
+        preferences::set_status(PreferenceStatus::Ready);
     }
 
     /// Nobody is logged in: ask who it is.
@@ -505,6 +555,7 @@ fn main(_args: liboos::Args) -> i32 {
         theme: DAY,
         fb: Fb { fb },
         shell: Shell::new(),
+        appearance: Snapshot::Unavailable,
         end: None,
         vsync: true,
         clock: None,
@@ -539,7 +590,7 @@ fn main(_args: liboos::Args) -> i32 {
             busy = true;
             match r {
                 Request::Open(t) => d.open(t),
-                Request::Style(s) => d.set_style(s, true),
+                Request::Style(line) => d.change_style(&line),
                 Request::Clock => d.next_date = 0,
             }
         }

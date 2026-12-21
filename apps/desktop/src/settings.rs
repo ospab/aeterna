@@ -12,6 +12,7 @@ use oos_ui::app::prelude::*;
 use oos_ui::backdrop::Background;
 use oos_ui::style::{self, Style};
 use oos_ui::theme::ACCENTS;
+use crate::preferences::{self, Status as PreferenceStatus};
 
 /// The desktop itself as a launch target: `style <key>=<value>` (see `oos_ui::style`), `clock`.
 pub const DESK: &str = "org.ospab.desktop";
@@ -89,6 +90,8 @@ pub struct Settings {
     place: NodeId,
     /// The style the controls show.
     style: Option<Style>,
+    appearance_note: NodeId,
+    appearance_shown: Option<PreferenceStatus>,
 
     link: NodeId,
     address: NodeId,
@@ -127,7 +130,7 @@ fn value(ui: &mut Ui, parent: NodeId, key: &str) -> NodeId {
     v
 }
 
-/// Ask the desktop for another style. It is applied at once and saved.
+/// Ask the desktop for another style. The note reports the file-save result.
 fn change(cx: &mut Ctx, key: &str, value: &str) { cx.platform().launch(DESK, Some(&format!("style {}={}", key, value))); }
 
 /// The word after `key` in a command's output.
@@ -271,8 +274,14 @@ impl Settings {
     /// Show the style in use. It also changes outside this window, from the prompt.
     fn show_style(&mut self, cx: &mut Ctx) {
         let s = style::current();
-        if self.style == Some(s) { return; }
+        let saved = preferences::status();
+        if self.style == Some(s) && self.appearance_shown == Some(saved) { return; }
         let Some(ui) = cx.ui(self.win) else { return };
+        if self.appearance_shown != Some(saved) {
+            ui.set_text(self.appearance_note, saved.text());
+            self.appearance_shown = Some(saved);
+        }
+        if self.style == Some(s) { return; }
         self.style = Some(s);
         ui.set_selected(self.theme, Some(s.night as usize));
         for (i, &b) in self.accents.iter().enumerate() { ui.set_button_kind(b, ButtonKind::Swatch(Color::hex(ACCENTS[i].fill), i == s.accent)); }
@@ -331,6 +340,9 @@ impl Application for Settings {
         ui.label(p, "Coordinates and scale in the corner", TextRole::Secondary);
         self.place = ui.tabs(p, &["Show", "Hide"], 0);
         ui.width(self.place, Length::Px(180));
+        gap(&mut ui, p, 10);
+        self.appearance_note = ui.label(p, "", TextRole::Secondary);
+        ui.width(self.appearance_note, Length::Fill(1));
         self.pages.push(p);
 
         // Network
