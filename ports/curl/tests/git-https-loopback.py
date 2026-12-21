@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise stock Git Smart HTTP through verified TLS on loopback only."""
+import argparse
 import http.server
+import json
 import os
 from pathlib import Path
 import ssl
@@ -80,7 +82,25 @@ class Backend(http.server.BaseHTTPRequestHandler):
     do_POST = serve_git
 
 
+def report_client_children(trace_path, operation):
+    print(f"{operation}:")
+    for line in trace_path.read_text().splitlines():
+        record = json.loads(line)
+        if record.get("event") != "child_start":
+            continue
+        argv = record["argv"]
+        # Print executable and subcommand only: no URL, repository, or path.
+        program = Path(argv[0]).name
+        if program == "git" and len(argv) > 1 and not argv[1].startswith("-"):
+            program += " " + argv[1]
+        print(f"  {program} ({'explicit' if record.get('cd') else 'inherited'} cwd)")
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--trace-client", action="store_true",
+                        help="report transport and pack helper processes used by clone and push")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aeterna-git-https-") as tmp:
         root = Path(tmp)
         # Keep host Git config and credentials out of the acceptance fixture.
@@ -109,7 +129,7 @@ def main():
         git("push", str(root / "test.git"), "main", cwd=root / "seed")
 
         with LoopbackServer(("127.0.0.1", 0), Backend) as server:
-            server.git_env = env
+            server.git_env = env.copy()
             server.root = root
             server.backend = Path(git("--exec-path").stdout.decode().strip()) / "git-http-backend"
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -126,13 +146,26 @@ def main():
                 bad_name = git(*tls, "ls-remote", f"https://127.0.0.1:{port}/test.git", ok=False)
                 assert bad_name.returncode and (b"certificate" in bad_name.stderr.lower()
                                                 or b"name" in bad_name.stderr.lower())
+                trace_path = root / "git-client-trace.json"
+                if args.trace_client:
+                    env["GIT_TRACE2_EVENT"] = str(trace_path)
                 git(*tls, "clone", url, "client")
+                if args.trace_client:
+                    report_client_children(trace_path, "clone")
+                    trace_path.unlink()
+                    del env["GIT_TRACE2_EVENT"]
                 client = root / "client"
                 assert (client / "hello.txt").read_text() == "before\n"
                 (client / "hello.txt").write_text("after\n")
                 git("add", "hello.txt", cwd=client)
                 git(*identity, "commit", "-m", "Edit over TLS fixture", cwd=client)
+                if args.trace_client:
+                    env["GIT_TRACE2_EVENT"] = str(trace_path)
                 git(*tls, "push", "origin", "main", cwd=client)
+                if args.trace_client:
+                    report_client_children(trace_path, "push")
+                    trace_path.unlink()
+                    del env["GIT_TRACE2_EVENT"]
                 git(*tls, "clone", url, "verify")
                 assert (root / "verify" / "hello.txt").read_text() == "after\n"
                 assert git("rev-parse", "HEAD", cwd=client).stdout == git(

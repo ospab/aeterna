@@ -29,3 +29,12 @@ temporary CA and disposable Git repository. It must reject both an
 untrusted certificate chain and an incorrect hostname, then clone,
 commit, push and verify the resulting commit in a second clone.
 This does not establish that the Git port runs in AETERNA.
+
+Use the fixture's optional `--trace-client` to see which child commands
+stock Git uses. On the tested Git build, clone uses the HTTPS helper,
+`index-pack` and `rev-list`; push uses the HTTPS helper, `send-pack` and
+`pack-objects`. They inherit the parent's working directory in this test.
+Consequently the native port needs working-directory inheritance as well as
+pipe actions and wait status; launching the remote helper alone does not
+exercise pack processing. The current libc's per-process working directory
+starts at `/`, and its spawn file actions do not yet implement chdir.
