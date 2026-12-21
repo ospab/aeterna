@@ -533,6 +533,18 @@ impl Desktop {
         self.damage_win(id);
     }
 
+    /// An intentional move translates the pending restore position as well.
+    /// Reflow and fill use `set_place` directly: rearranging windows to fit
+    /// the display must not move the original restore position.
+    fn move_window(&mut self, id: WinId, to: Rect) {
+        let Some(i) = self.idx(id) else { return };
+        let w = &mut self.windows[i];
+        if let Some(saved) = w.saved.as_mut() {
+            *saved = saved.offset(to.x - w.rect.x, to.y - w.rect.y);
+        }
+        self.set_place(id, to);
+    }
+
     fn move_focused(&mut self, dir: Direction) {
         let Some(id) = self.focused().map(|f| self.owner(f)) else { return };
         let Some(r) = self.window(id).map(|w| w.rect) else { return };
@@ -545,7 +557,7 @@ impl Desktop {
                 Direction::Down => r.offset(0, 5 * CELL),
             },
         };
-        self.set_place(id, to);
+        self.move_window(id, self.nearest_free(to, id));
         if !self.overview() { self.go_to(id); }
     }
 
@@ -575,16 +587,30 @@ impl Desktop {
 
     /// Change the screen size.
     pub fn resize_screen(&mut self, w: i32, h: i32, bus: &mut Bus) {
+        // A camera following the focused filled window is attached to its
+        // top-left corner, not its center. Keep that alignment on reflow;
+        // don't pull back a camera the user has panned or zoomed away.
+        let follow = self.focused().map(|id| self.owner(id)).filter(|&id| {
+            self.window(id).is_some_and(|win| win.saved.is_some()
+                && self.to_inv == 1.0
+                && self.to_cx == (win.rect.x + self.width / 2) as f32
+                && self.to_cy == (win.rect.y + self.height / 2) as f32)
+        });
         self.width = w;
         self.height = h;
         self.back = Surface::new(w, h);
         self.backdrop_old = true;
         let (vw, vh) = self.fill_size();
-        let filled: Vec<(WinId, Rect)> = self.windows.iter().filter(|w| w.saved.is_some()).map(|w| (w.id, w.rect)).collect();
-        for (id, r) in filled {
-            let r = self.nearest_free(Rect::new(r.x, r.y, vw, vh), id);
-            self.configure(id, r, bus);
+        let filled: Vec<_> = self.windows.iter().filter(|w| w.saved.is_some())
+            .map(|w| (w.id, w.rect, w.min)).collect();
+        for (id, old, (mw, mh)) in filled {
+            let size = (vw.max(mw), vh.max(mh));
+            if size != (old.w, old.h) {
+                let r = self.nearest_free(Rect::new(old.x, old.y, size.0, size.1), id);
+                self.configure(id, r, bus);
+            }
         }
+        if let Some(id) = follow { self.go_to(id); }
         self.cursor = Point::new(self.cursor.x.min(w - 1), self.cursor.y.min(h - 1));
         self.invalidate_all();
     }
@@ -598,6 +624,9 @@ impl Desktop {
             match self.windows.iter().rev().find(|w| w.parent == Some(id)) { Some(c) => id = c.id, None => break }
         }
         if self.idx(id).is_none() { return; }
+        // Explicit activation ends a switcher session. The switcher itself
+        // stores its snapshot again after calling activate.
+        self.cycle = None;
         let owner = self.owner(id);
         self.order.retain(|&o| o != id && o != owner);
         self.order.push(owner);
@@ -1011,8 +1040,11 @@ impl Desktop {
 
     fn key_up(&mut self, key: Key, mods: Modifiers, bus: &mut Bus) {
         if Direction::of(key).is_some() && Direction::of(key) == self.held_dir { self.held_dir = None; }
-        if key == Key::Meta || key == Key::Alt { self.cycle = None; }
+        if matches!(key, Key::Meta | Key::Alt) && !mods.meta && !mods.alt { self.cycle = None; }
         if key == Key::Meta {
+            // The input reports the aggregate modifier state after release.
+            // Releasing one side is not the end of a two-key hold.
+            if mods.meta { return; }
             let tap = self.aet_down && !self.aet_combo;
             self.aet_down = false;
             if tap {
@@ -1166,7 +1198,7 @@ impl Desktop {
             Some(Grab::Move { id, moving: true, .. }) => if let Some(r) = self.window(id).map(|w| w.rect) {
                 let snap = |v: i32| (v + CELL / 4).div_euclid(CELL / 2) * (CELL / 2);
                 let to = self.nearest_free(Rect::new(snap(r.x), snap(r.y), r.w, r.h), id);
-                self.set_place(id, to);
+                self.move_window(id, to);
             },
             Some(Grab::Move { id, .. }) => if self.overview() { self.go_to(id) },
             Some(Grab::Resize { id, .. }) => if let Some(r) = self.window(id).map(|w| w.rect) {
@@ -1216,7 +1248,7 @@ impl Desktop {
                 if !moving { self.grab = Some(Grab::Move { id, wx, wy, px: x0, py: y0, moving: true }); }
                 let (x, y) = self.to_desk(px, py);
                 if let Some(r) = self.window(id).map(|w| w.rect) {
-                    self.set_place(id, Rect::new(math::round(x - wx), math::round(y - wy), r.w, r.h));
+                    self.move_window(id, Rect::new(math::round(x - wx), math::round(y - wy), r.w, r.h));
                 }
             }
             Grab::Resize { id, edges, start, px: x0, py: y0 } => {
@@ -1307,6 +1339,7 @@ impl Desktop {
     fn destroy(&mut self, id: WinId, bus: &mut Bus) {
         let Some(i) = self.idx(id) else { return };
         let gone = self.windows.remove(i);
+        self.cycle = None;
         self.order.retain(|&o| o != id);
         if self.capture == Some(id) { self.capture = None; }
         if self.hover_win == Some(id) { self.hover_win = None; }
@@ -1680,6 +1713,9 @@ mod tests {
                 self.d.handle(&ev, &mut self.bus, &mut self.text, &DAY);
             }
         }
+        fn release(&mut self, key: Key, mods: Modifiers) {
+            self.d.handle(&Event::KeyUp { key, mods }, &mut self.bus, &mut self.text, &DAY);
+        }
         fn click(&mut self, p: Point) {
             for ev in [Event::PointerMove { x: p.x, y: p.y }, Event::PointerDown { x: p.x, y: p.y, button: MouseButton::Left },
                        Event::PointerUp { x: p.x, y: p.y, button: MouseButton::Left }] {
@@ -1773,6 +1809,99 @@ mod tests {
         t.d.toggle_fill(w, &mut t.bus);
         let r = t.d.window(w).unwrap().rect;
         assert_eq!((r.w, r.h), (600, 400));
+    }
+
+    #[test]
+    fn focused_fill_tracks_display_size_and_preserves_client_minimum_and_restore() {
+        let mut t = Rig::new();
+        let w = t.open(600, 400, None);
+        let original = t.d.window(w).unwrap().rect;
+        let i = t.d.idx(w).unwrap();
+        t.d.windows[i].min = (540, 380);
+        t.key(Key::Enter, Modifiers::AET);
+        t.settle();
+        for (size, want) in [((900, 600), (900, 600 - FILL_BAR)), ((420, 300), (540, 380)), ((1280, 800), (1280, 800 - FILL_BAR))] {
+            t.bus.to_client.clear();
+            t.d.resize_screen(size.0, size.1, &mut t.bus);
+            assert!(t.bus.to_client.iter().any(|e| matches!(e, ToClient::Configure { id, w: cw, h: ch } if *id == w && (*cw, *ch) == want)));
+            t.settle();
+            let win = t.d.window(w).unwrap();
+            let r = t.d.window_screen_rect(win);
+            assert_eq!(r, Rect::new(0, 0, want.0, want.1));
+            assert_eq!(win.saved, Some(original));
+        }
+        t.key(Key::Enter, Modifiers::AET);
+        assert_eq!(t.d.window(w).unwrap().rect, original);
+    }
+
+    #[test]
+    fn display_reflow_does_not_steal_a_panned_camera() {
+        let mut t = Rig::new();
+        let w = t.open(600, 400, None);
+        t.d.toggle_fill(w, &mut t.bus);
+        t.settle();
+        let (x, y) = (t.d.to_cx + 80.0, t.d.to_cy - 55.0);
+        t.d.fly(x, y, 1.0);
+        t.settle();
+        t.d.resize_screen(1024, 750, &mut t.bus);
+        assert_eq!((t.d.to_cx, t.d.to_cy, t.d.to_inv), (x, y, 1.0));
+    }
+
+    #[test]
+    fn a_filled_window_restores_at_the_place_where_it_was_moved() {
+        let mut t = Rig::new();
+        let w = t.open(600, 400, None);
+        let original = t.d.window(w).unwrap().rect;
+        t.key(Key::Enter, Modifiers::AET);
+        t.settle();
+        let before = t.d.window(w).unwrap().rect;
+        t.key(Key::Right, Modifiers { shift: true, ..Modifiers::AET });
+        t.settle();
+        let moved = t.d.window(w).unwrap().rect;
+        assert_ne!(before, moved);
+        let shift = |from: Rect, to: Rect, saved: Rect| saved.offset(to.x - from.x, to.y - from.y);
+        assert_eq!(t.d.window(w).unwrap().saved, Some(shift(before, moved, original)));
+        // Æ+drag, including grid snap on release, must move the same restore
+        // point. Use the actual pointer event path, not a direct state edit.
+        t.d.handle(&Event::KeyDown { key: Key::Meta, mods: Modifiers::AET, text: None }, &mut t.bus, &mut t.text, &DAY);
+        for ev in [Event::PointerDown { x: 200, y: 120, button: MouseButton::Left },
+                   Event::PointerMove { x: 261, y: 161 },
+                   Event::PointerUp { x: 261, y: 161, button: MouseButton::Left }] {
+            t.d.handle(&ev, &mut t.bus, &mut t.text, &DAY);
+        }
+        t.release(Key::Meta, Modifiers::NONE);
+        let dragged = t.d.window(w).unwrap().rect;
+        assert_ne!(moved, dragged);
+        let saved = shift(before, dragged, original);
+        assert_eq!(t.d.window(w).unwrap().saved, Some(saved));
+        t.key(Key::Enter, Modifiers::AET);
+        assert_eq!(t.d.window(w).unwrap().rect, saved);
+        assert!(!t.d.prompt_open());
+    }
+
+    #[test]
+    fn opposite_modifier_release_keeps_prompt_and_switcher_held() {
+        let mut t = Rig::new();
+        let a = t.open(700, 500, None);
+        let b = t.open(700, 500, None);
+        let c = t.open(700, 500, None);
+        for _ in 0..2 {
+            t.d.handle(&Event::KeyDown { key: Key::Meta, mods: Modifiers::AET, text: None }, &mut t.bus, &mut t.text, &DAY);
+        }
+        t.release(Key::Meta, Modifiers::AET);
+        assert!(!t.d.prompt_open());
+        t.release(Key::Meta, Modifiers::NONE);
+        assert!(t.d.prompt_open());
+        t.d.close_prompt();
+        let alt = Modifiers { alt: true, ..Modifiers::NONE };
+        assert_eq!(t.d.focused(), Some(c));
+        t.key(Key::Tab, alt);
+        assert_eq!(t.d.focused(), Some(b));
+        t.release(Key::Alt, alt);
+        t.key(Key::Tab, alt);
+        assert_eq!(t.d.focused(), Some(a));
+        t.release(Key::Alt, Modifiers::NONE);
+        assert!(t.d.cycle.is_none());
     }
 
     #[test]
