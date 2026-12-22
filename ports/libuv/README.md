@@ -18,13 +18,15 @@ OOS_SYSROOT=/path/to/sysroot OOS_WORK=/tmp/aeterna-libuv-work \
 ```
 
 The package installs `/usr/lib/libuv.a`, public headers, the upstream
-licenses, and `/usr/bin/libuv-smoke`. Build clients with `scripts/oos-cc`,
+licenses. Build clients with `scripts/oos-cc`,
 add the installed header directory to the include path, define
 `__ospab__`, and pass the static archive after the client objects.
 The compiler wrapper's section garbage collection keeps code for unused
 APIs out of the executable.
 
-After booting an ISO that includes the package, run `libuv-smoke`.
+Copy `$OOS_WORK/libuv/src/libuv-smoke` from the build host to `/tmp` in a
+disposable guest and run `/tmp/libuv-smoke`. The library package no longer
+installs the smoke program.
 The guest must print `libuv-smoke 1.51.0: timer, pipe readiness, close OK`.
 The program checks a blocking timer with no registered descriptors, checks
 that a nonblocking iteration leaves work pending, observes a real byte on a

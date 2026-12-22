@@ -36,10 +36,16 @@ This does not change `os.path.realpath` or add symlink support.
 python3 -V
 python3 -I -B -S -c 'print(42)'
 /usr/bin/python3 -I -B -S -c 'import sysconfig; print(sysconfig.get_config_var("MACHDEP"))'
-/usr/bin/python3 -I -B -S /usr/share/cpython/bootstrap-smoke.py
-/usr/bin/python3 -I -B -S /usr/share/cpython/mmap-smoke.py
-/usr/bin/python3 -I -B -S /usr/share/cpython/subprocess-smoke.py
-/usr/bin/python3 -I -B -S /usr/share/cpython/socket-smoke.py
+```
+
+For the port smoke checks, copy the four `*-smoke.py` files from this recipe
+directory into `/tmp` in a disposable guest; they are not installed with Python.
+
+```sh
+/usr/bin/python3 -I -B -S /tmp/bootstrap-smoke.py
+/usr/bin/python3 -I -B -S /tmp/mmap-smoke.py
+/usr/bin/python3 -I -B -S /tmp/subprocess-smoke.py
+/usr/bin/python3 -I -B -S /tmp/socket-smoke.py
 ```
 
 The package installs one executable, `/usr/bin/python3`. Its version is

@@ -14,6 +14,28 @@ bash ports/port.sh build curl wget libpng pngcheck
 Install the package in ospab.os with `tomato install` and run the recipe's guest check. For a
 library, run a consumer or a small test program linked against that library.
 
+### Run port checks separately
+
+Do not stage port-only smoke binaries or scripts in ordinary packages. The
+optional Testbox package is for system diagnostics; port-specific checks stay
+next to their port recipes. After a successful build, native link checks are
+available in the build tree (`OOS_WORK` defaults to `/tmp/oos-ports`):
+
+| Port | Test inputs outside the package |
+| --- | --- |
+| Expat | `$OOS_WORK/expat/src/expat-smoke` |
+| libuv | `$OOS_WORK/libuv/src/libuv-smoke` |
+| SDL2 | `$OOS_WORK/sdl2/src/sdl2-smoke` |
+| SQLite | `$OOS_WORK/sqlite/src/sdk-smoke` and `ports/sqlite/smoke.sql` |
+| CPython | `ports/cpython/*-smoke.py` |
+
+For guest validation, copy only the checks you need into a disposable guest
+and run them there against the matching build. Do not copy them into the
+release package. The new revisions omit them on fresh install. Tomato
+currently does not remove dropped paths during an in-place upgrade; when
+replacing an older revision, remove it before installing the new one if
+dependencies allow, or use a clean test guest.
+
 Save the guest output of `rights log PROGRAM` and run
 `bash ports/rights-audit.sh PROGRAM guest.log /home/live` on the build host.
 Review its suggested `RIGHTS` before using them in a recipe. The script reports

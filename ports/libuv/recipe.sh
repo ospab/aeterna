@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
 VERSION=1.51.0
-REV=0
+REV=1
 DESCRIPTION="libuv native event loop bring-up (static library)"
 LICENSE=MIT
 HOMEPAGE=https://libuv.org/
 URL=https://dist.libuv.org/dist/v1.51.0/libuv-v1.51.0-dist.tar.gz
 SHA256=2ceca1a7577633cf92794db5bf5512370f6cd45a5746d6e14f8c20aeab0a547b
-TRY=libuv-smoke
 
 build() {
     local source object header
@@ -34,7 +33,6 @@ build() {
     for header in include/uv/*.h; do
         put "$header" "/usr/$header"
     done
-    put -x libuv-smoke /usr/bin/libuv-smoke
     put LICENSE /usr/share/licenses/libuv/LICENSE
     put LICENSE-extra /usr/share/licenses/libuv/LICENSE-extra
 }

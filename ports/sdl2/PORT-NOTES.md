@@ -1,6 +1,7 @@
 # SDL2 on AETERNA
 
-The package installs SDL2 headers, the static library, and `/usr/bin/sdl2-smoke`.
+The package installs SDL2 headers and the static library. The test binary is
+kept in `$OOS_WORK/sdl2/src/sdl2-smoke` on the build host.
 Build consumers with the AETERNA C SDK. Include `/usr/include/SDL2` and link
 `-lSDL2 -lm`. The library registers `aeterna` for video and playback.
 
@@ -17,9 +18,10 @@ pthread-capable libc and kernel. The backend accepts mono or stereo at
 for applications that request a different format. QEMU can expose an AC97
 device for playback.
 
-Run `/usr/bin/sdl2-smoke --input` in the guest. The app paints a blue and
+Copy the test binary into `/tmp` in a disposable guest and run
+`/tmp/sdl2-smoke --input`. The app paints a blue and
 green pattern and queues a short tone. At `INPUT READY`, press and release
 `A`, move the mouse, and click the left button. The app reports each stage
 and exits with status 0 on success. Run
-`/usr/bin/sdl2-smoke --video-only --input` on kernels without pthread support
+`/tmp/sdl2-smoke --video-only --input` on kernels without pthread support
 to check the framebuffer and raw input separately.

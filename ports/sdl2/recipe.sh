@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 VERSION=2.32.10
-REV=0
+REV=1
 DESCRIPTION="SDL2 static library with AETERNA video, input and audio"
 LICENSE=Zlib
 HOMEPAGE=https://libsdl.org/
 URL=https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz
 SHA256=5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165
 GUI=both
-TRY='/usr/bin/sdl2-smoke'
 
 build() {
     local headers
@@ -25,6 +24,5 @@ build() {
         "$DEST/usr/lib/libSDL2_test.la"
     headers="$DEST/usr/include/SDL2"
     $CC $CFLAGS -I"$headers" "$PORT/smoke.c" "$DEST/usr/lib/libSDL2.a" -lm -o sdl2-smoke
-    put -x sdl2-smoke /usr/bin/sdl2-smoke
     put LICENSE.txt /usr/share/licenses/sdl2/LICENSE.txt
 }
